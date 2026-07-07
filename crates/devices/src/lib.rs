@@ -33,6 +33,8 @@ pub mod uart;
 pub mod kbc;
 pub mod pci;
 pub mod ide;
+pub mod lapic;
+pub mod ioapic;
 
 pub use pic::Pic;
 pub use pit::Pit;
@@ -40,3 +42,5 @@ pub use uart::Uart16550;
 pub use kbc::Kbc8042;
 pub use pci::{IntelHostBridge, PciDevice, PciHostBridge};
 pub use ide::IdeController;
+pub use lapic::Lapic;
+pub use ioapic::IoApic;
