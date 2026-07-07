@@ -1081,13 +1081,28 @@ impl CpuBackend for Interpreter {
                 }
             }
             0xCF => {
-                // IRET: pop IP, CS, flags
-                let new_ip = self.pop16(bus);
-                let new_cs = self.pop16(bus);
-                let flags = self.pop16(bus);
-                self.regs.set_sreg(1, new_cs);
-                self.regs.rip = new_ip as u64;
-                self.regs.rflags = (self.regs.rflags & !0xFFFF) | flags as u64;
+                // IRET: pop IP/EIP, CS, flags. In protected mode with 32-bit
+                // operand size, pop 32-bit values. Phase 2: no privilege-level
+                // change or error-code popping yet.
+                if self.regs.protected_mode() && osize == 4 {
+                    let new_eip = self.pop32(bus);
+                    let new_cs = self.pop32(bus) as u16;
+                    let eflags = self.pop32(bus);
+                    self.load_segment(bus, 1, new_cs)?;
+                    self.regs.rip = new_eip as u64;
+                    self.regs.rflags = (self.regs.rflags & !0xFFFFFFFF) | eflags as u64;
+                } else {
+                    let new_ip = self.pop16(bus);
+                    let new_cs = self.pop16(bus);
+                    let flags = self.pop16(bus);
+                    if self.regs.protected_mode() {
+                        self.load_segment(bus, 1, new_cs)?;
+                    } else {
+                        self.regs.set_sreg(1, new_cs);
+                    }
+                    self.regs.rip = new_ip as u64;
+                    self.regs.rflags = (self.regs.rflags & !0xFFFF) | flags as u64;
+                }
             }
             0xD7 => {
                 // XLAT: AL = [DS:BX+AL]
@@ -1692,8 +1707,8 @@ impl Interpreter {
     }
 
     /// `INT n`: if a BIOS handler is installed and handles the vector, done.
-    /// Otherwise, push flags/CS/IP; load CS:IP from the real-mode IVT; clear
-    /// IF/TF.
+    /// In protected mode, dispatch through the IDT (gate descriptors).
+    /// In real mode, dispatch through the IVT.
     fn do_int(
         &mut self,
         bus: &mut dyn Bus,
@@ -1706,17 +1721,81 @@ impl Interpreter {
                 return Ok(());
             }
         }
-        let flags = self.regs.rflags as u16;
-        self.push16(bus, flags);
-        self.push16(bus, self.regs.sreg(1)); // CS
-        self.push16(bus, self.regs.rip as u16); // IP
-        let vec = n as u64 * 4;
-        let new_ip = bus.read16(vec);
-        let new_cs = bus.read16(vec + 2);
-        self.regs.set_sreg(1, new_cs);
-        self.regs.rip = new_ip as u64;
-        self.regs.set_flag(IF, false);
-        self.regs.set_flag(TF, false);
+
+        if self.regs.protected_mode() {
+            // Protected mode: read the IDT gate descriptor.
+            let idt_addr = self.regs.idtr_base as u64 + (n as u64) * 8;
+            let b0 = bus.read8(idt_addr) as u32;
+            let b1 = bus.read8(idt_addr + 1) as u32;
+            let b2 = bus.read8(idt_addr + 2) as u32;
+            let b3 = bus.read8(idt_addr + 3) as u32;
+            let _b4 = bus.read8(idt_addr + 4) as u32;
+            let b5 = bus.read8(idt_addr + 5) as u32;
+            let b6 = bus.read8(idt_addr + 6) as u32;
+            let b7 = bus.read8(idt_addr + 7) as u32;
+
+            let offset_low = b0 | (b1 << 8);
+            let selector = (b2 | (b3 << 8)) as u16;
+            let access = b5 as u8;
+            let offset_high = b6 | (b7 << 8);
+            let offset = offset_low | (offset_high << 16);
+
+            // Determine if this is a trap gate (bit 8 of access = 1) or
+            // interrupt gate (bit 8 = 0). Trap gates preserve IF; interrupt
+            // gates clear IF.
+            let is_trap = access & 0x08 != 0; // bit 3 in the access byte
+
+            // Push EFLAGS, CS, EIP (32-bit protected mode).
+            let eflags = self.regs.rflags as u32;
+            let cs = self.regs.seg.cs;
+            let eip = self.regs.rip as u32;
+            self.push32(bus, eflags);
+            self.push32(bus, cs as u32);
+            self.push32(bus, eip);
+
+            // Load CS from the gate's selector.
+            self.load_segment(bus, 1, selector)?;
+            self.regs.rip = offset as u64;
+
+            // Clear IF for interrupt gates; preserve for trap gates.
+            if !is_trap {
+                self.regs.set_flag(IF, false);
+            }
+            self.regs.set_flag(TF, false);
+        } else {
+            // Real mode: IVT dispatch.
+            let flags = self.regs.rflags as u16;
+            self.push16(bus, flags);
+            self.push16(bus, self.regs.sreg(1)); // CS
+            self.push16(bus, self.regs.rip as u16); // IP
+            let vec = n as u64 * 4;
+            let new_ip = bus.read16(vec);
+            let new_cs = bus.read16(vec + 2);
+            self.regs.set_sreg(1, new_cs);
+            self.regs.rip = new_ip as u64;
+            self.regs.set_flag(IF, false);
+            self.regs.set_flag(TF, false);
+        }
+        Ok(())
+    }
+
+    /// Deliver a CPU exception (e.g. #GP, #PF, #UD). In protected mode, pushes
+    /// an error code (if applicable) after the standard INT frame. The error
+    /// code is 0 for most exceptions; #PF pushes CR2-related bits.
+    pub fn exception(
+        &mut self,
+        bus: &mut dyn Bus,
+        pio: &mut dyn PioBus,
+        vector: u8,
+        error_code: Option<u32>,
+    ) -> Result<(), CpuError> {
+        // Exceptions use the same dispatch as INT but push an error code.
+        self.do_int(bus, pio, vector)?;
+        if self.regs.protected_mode() {
+            if let Some(code) = error_code {
+                self.push32(bus, code);
+            }
+        }
         Ok(())
     }
 }
@@ -2516,5 +2595,82 @@ mod tests {
         assert_eq!(cpu.regs.seg_cache.ds.base, 0);
         // Verify: memory was written at 0x100000.
         assert_eq!(bus.read32(0x100000), 0xDEADBEEF, "memory write should work");
+    }
+
+    // ---- Phase 2d: protected-mode IDT dispatch and IRET ----
+
+    #[test]
+    fn pm_idt_dispatch_and_iret() {
+        // Set up a GDT with flat code+data segments and an IDT with an
+        // interrupt gate at vector 0x20. Enter protected mode, trigger INT 0x20,
+        // the handler sets EAX=0x42 and IRETs. Back in the main code, HLT.
+        let mut bus = MockBus::new(0x200000);
+
+        // GDT at 0:
+        // Entry 0: null
+        // Entry 1: flat code (base=0, limit=0xFFFFF, G=1, D=1, 0x9A)
+        bus.write16(8, 0xFFFF); bus.write16(10, 0); bus.write8(12, 0); bus.write8(13, 0x9A); bus.write8(14, 0xCF); bus.write8(15, 0);
+        // Entry 2: flat data (base=0, limit=0xFFFFF, G=1, D=1, 0x92)
+        bus.write16(16, 0xFFFF); bus.write16(18, 0); bus.write8(20, 0); bus.write8(21, 0x92); bus.write8(22, 0xCF); bus.write8(23, 0);
+
+        // IDT at 0x1000:
+        // Entry for vector 0x20 (offset 0x1000 + 0x20*8 = 0x1100):
+        // Interrupt gate: selector=0x08, offset=0x7E00, type=0x8E (present, DPL=0, 386 interrupt gate)
+        let idt_vec_addr = 0x1100u64;
+        bus.write16(idt_vec_addr, 0x7E00);       // offset low
+        bus.write16(idt_vec_addr + 2, 0x0008);   // selector (code segment)
+        bus.write8(idt_vec_addr + 4, 0);          // reserved
+        bus.write8(idt_vec_addr + 5, 0x8E);       // access: P=1, DPL=0, 386 int gate
+        bus.write16(idt_vec_addr + 6, 0x0000);   // offset high
+
+        // GDT descriptor at 0x8000: limit=23, base=0
+        bus.write16(0x8000, 23); bus.write32(0x8002, 0);
+        // IDT descriptor at 0x8010: limit=0x7FF, base=0x1000
+        bus.write16(0x8010, 0x7FF); bus.write32(0x8012, 0x1000);
+
+        // Handler at 0x7E00: mov eax, 0x42 ; iret
+        bus.write_bytes(0x7E00, &[
+            0xB8, 0x42, 0x00, 0x00, 0x00, // mov eax, 0x42
+            0xCF,                          // iret
+        ]);
+
+        // Main code at 0x7C00:
+        let prog: &[u8] = &[
+            0x0F, 0x01, 0x16, 0x00, 0x80,   // LGDT [0x8000]
+            0x0F, 0x01, 0x1E, 0x10, 0x80,   // LIDT [0x8010]
+            0x0F, 0x20, 0xC0,               // MOV EAX, CR0
+            0x66, 0x0D, 0x01, 0x00, 0x00, 0x00, // OR EAX, 1
+            0x0F, 0x22, 0xC0,               // MOV CR0, EAX
+            // Far JMP 0x08:pm_code — pm_code is at offset 27 = 0x7C1B
+            0xEA, 0x1B, 0x7C, 0x08, 0x00,
+            // pm_code (0x7C16, 32-bit mode):
+            0x66, 0xB8, 0x10, 0x00,         // MOV AX, 0x10 (data selector)
+            0x8E, 0xD8,                     // MOV DS, AX
+            0x8E, 0xD0,                     // MOV SS, AX
+            0xBC, 0x00, 0x00, 0x10, 0x00,   // MOV ESP, 0x100000
+            0x31, 0xC0,                     // XOR EAX, EAX (clear EAX)
+            0xCD, 0x20,                     // INT 0x20
+            // After IRET, EAX should be 0x42:
+            0xF4,                           // HLT
+        ];
+        bus.write_bytes(0x7C00, prog);
+
+        let mut cpu = Interpreter::new();
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.set_gpr16(4, 0x7C00);
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+
+        for _ in 0..1000 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                Ok(StopReason::Hlt) => break,
+                Err(e) => panic!("CPU error at rip={:#010x}: {}", cpu.regs.rip, e),
+            }
+        }
+
+        assert_eq!(cpu.regs.gpr32(0), 0x42, "handler should have set EAX=0x42");
+        assert!(cpu.regs.protected_mode());
     }
 }

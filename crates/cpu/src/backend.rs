@@ -49,6 +49,23 @@ impl std::fmt::Display for CpuError {
 
 impl std::error::Error for CpuError {}
 
+/// CPU exception vectors.
+pub const EX_DE: u8 = 0; // Divide Error
+pub const EX_DB: u8 = 1; // Debug
+pub const EX_NMI: u8 = 2; // NMI
+pub const EX_BP: u8 = 3; // Breakpoint
+pub const EX_OF: u8 = 4; // Overflow
+pub const EX_BR: u8 = 5; // BOUND Range Exceeded
+pub const EX_UD: u8 = 6; // Undefined Opcode
+pub const EX_NM: u8 = 7; // Device Not Available
+pub const EX_DF: u8 = 8; // Double Fault
+pub const EX_TS: u8 = 10; // Invalid TSS
+pub const EX_NP: u8 = 11; // Segment Not Present
+pub const EX_SS: u8 = 12; // Stack Segment Fault
+pub const EX_GP: u8 = 13; // General Protection
+pub const EX_PF: u8 = 14; // Page Fault
+pub const EX_AC: u8 = 17; // Alignment Check
+
 /// A pluggable CPU execution backend.
 pub trait CpuBackend {
     /// Execute one guest instruction, advancing the virtual clock by the
