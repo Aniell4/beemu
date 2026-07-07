@@ -4,10 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Device trait and (later) chipset devices"
+description = "Device trait, IRQ controller, and chipset devices (UART, PIC, PIT, KBC)"
 
 [dependencies]
 beemu-mem.workspace = true
+beemu-timing.workspace = true
 
 [lib]
 name = "beemu_devices"

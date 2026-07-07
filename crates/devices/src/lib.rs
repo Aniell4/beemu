@@ -1,15 +1,14 @@
-//! The richer [`Device`] trait, layered on top of [`beemu_mem::Mmio`].
+//! Device traits and chipset devices.
 //!
-//! Phase 0 defines only the trait. Concrete devices (8259 PIC, IOAPIC, LAPIC,
-//! 8253 PIT, HPET, 16550 UART, 8042 PS/2 KBC, RTC/CMOS, ...) arrive in their
-//! named phases and implement both `Mmio` (low-level bus access) and `Device`
-//! (lifecycle, naming, reset).
+//! [`Device`] provides identity and lifecycle (name, reset). It is intentionally
+//! *not* coupled to [`beemu_mem::Mmio`] or [`beemu_mem::Pio`] — a device may be
+//! memory-mapped, port-mapped, or both. The bus registration traits handle the
+//! access path. Concrete devices live in submodules.
 
-use beemu_mem::Mmio;
-
-/// A guest-visible device. All devices implement [`Mmio`] for bus access;
-/// `Device` adds identity and lifecycle on top.
-pub trait Device: Mmio {
+/// A guest-visible device. Provides identity and lifecycle. A device
+/// additionally implements [`beemu_mem::Mmio`] and/or [`beemu_mem::Pio`] for
+/// bus access, depending on how it is mapped.
+pub trait Device {
     /// Human-readable name, for diagnostics.
     fn name(&self) -> &str {
         "unnamed"
@@ -17,3 +16,23 @@ pub trait Device: Mmio {
     /// Reset to power-on state.
     fn reset(&mut self) {}
 }
+
+/// Interrupt controller interface. The run loop calls [`ack_interrupt`] between
+/// guest instructions; if an interrupt is pending (and IF=1), the run loop
+/// delivers it to the CPU via `cpu.interrupt(vec, ...)`.
+///
+/// `ack_interrupt` both checks *and* acknowledges (consumes) the highest-
+/// priority pending IRQ, mirroring the CPU's INTA cycle.
+pub trait IrqController {
+    fn ack_interrupt(&mut self) -> Option<u8>;
+}
+
+pub mod pic;
+pub mod pit;
+pub mod uart;
+pub mod kbc;
+
+pub use pic::Pic;
+pub use pit::Pit;
+pub use uart::Uart16550;
+pub use kbc::Kbc8042;
