@@ -21,10 +21,8 @@ use beemu_timing::VirtualClock;
 
 use bios::BiosServices;
 
-/// Embedded Phase-2 kernel, assembled from `firmware/mbr/phase2.S` by
-/// build.rs. This is a 32-bit protected-mode kernel that reads a disk sector,
-/// prints it, and runs a simple shell.
-const PHASE2_MBR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/phase2.bin"));
+/// Embedded Phase-3 kernel: 64-bit long-mode test with LAPIC.
+const PHASE3_MBR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/phase3.bin"));
 
 /// Real-mode MBR load address.
 const MBR_LOAD: u64 = 0x7C00;
@@ -39,16 +37,16 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 fn main() {
     let profile = MachineProfile::intel_q370_coffee_lake();
     println!("beemu: target profile = {}", profile.name);
-    println!("beemu: Phase 2 — 32-bit protected mode, paging, PCI, disk");
+    println!("beemu: Phase 3 — 64-bit long mode, LAPIC, HPET");
 
     assert!(
-        PHASE2_MBR.len() == 512,
+        PHASE3_MBR.len() == 512,
         "MBR must be exactly 512 bytes, got {}",
-        PHASE2_MBR.len()
+        PHASE3_MBR.len()
     );
 
-    // 1 MiB of flat RAM.
-    let mut bus = PhysBus::new(1024 * 1024);
+    // 4 MB of RAM (enough for page tables and MMIO regions).
+    let mut bus = PhysBus::new(4 * 1024 * 1024);
 
     // VGA text device at 0xB8000.
     let vga: Rc<RefCell<VgaText>> = VgaText::shared();
@@ -100,7 +98,16 @@ fn main() {
     bus.register_mmio(Hpet::BASE, 0x1000, hpet.clone());
 
     // Load the MBR and set the BIOS-standard real-mode entry state.
-    bus.load_ram(MBR_LOAD, PHASE2_MBR);
+    bus.load_ram(MBR_LOAD, PHASE3_MBR);
+
+    // Set up PAE page tables for long mode (identity-map first 2MB).
+    // PML4 at 0x10000, PDP at 0x11000, PD at 0x12000.
+    let pml4e = (0x11000u64 | 0x03).to_le_bytes();
+    let pdpe = (0x12000u64 | 0x03).to_le_bytes();
+    let pde = (0x83u64).to_le_bytes(); // 2MB page, P=1, R/W=1, PS=1
+    bus.load_ram(0x10000, &pml4e);
+    bus.load_ram(0x11000, &pdpe);
+    bus.load_ram(0x12000, &pde);
     let mut cpu = Interpreter::new();
     cpu.regs.seg.cs = 0;
     cpu.regs.rip = MBR_LOAD;

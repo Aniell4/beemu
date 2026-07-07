@@ -24,4 +24,5 @@ fn main() {
     assemble("hello.S", "hello.bin");
     assemble("phase1.S", "phase1.bin");
     assemble("phase2.S", "phase2.bin");
+    assemble("phase3.S", "phase3.bin");
 }

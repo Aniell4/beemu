@@ -835,7 +835,7 @@ impl Interpreter {
             8 => (0xFF, 0x80),
             16 => (0xFFFF, 0x8000),
             32 => (0xFFFFFFFF, 0x80000000),
-            _ => unreachable!(),
+            _ => (0xFFFFFFFF, 0x80000000), // 64-bit: use 32-bit mask (64-bit ALU handled separately)
         }
     }
     fn set_szp(&mut self, r: u32, width: u8) {
@@ -1093,6 +1093,7 @@ impl CpuBackend for Interpreter {
         self.rep = None;
         self.opsize_32 = false;
         self.addr_32 = false;
+        self.rex = 0;
         self.page_fault = None;
 
         // ---- prefixes ----
@@ -1299,18 +1300,27 @@ impl CpuBackend for Interpreter {
             }
 
             // ---- push/pop reg (0x50-0x5F) ----
+            // In 64-bit mode, PUSH/POP always use 8-byte stack operations
+            // regardless of the operand-size prefix (but 0x66 can make them
+            // 16-bit). The default is 64-bit (not 32-bit like other insns).
             0x50..=0x57 => {
                 let reg = if self.rex != 0 {
                     (op & 7) | ((self.rex & 0x01) << 3)
                 } else {
                     op & 7
                 };
-                if osize == 8 {
-                    self.push64(bus, self.regs.gpr64(reg));
-                } else if osize == 4 {
-                    self.push32(bus, self.regs.gpr32(reg & 7));
-                } else {
+                if osize == 2 {
                     self.push16(bus, self.regs.gpr16(reg & 7));
+                } else {
+                    // 64-bit (long mode default or REX.W) or 32-bit without 0x66
+                    // In long mode: always 64-bit. In 32-bit: use osize.
+                    if self.regs.long_mode_active() {
+                        self.push64(bus, self.regs.gpr64(reg));
+                    } else if osize == 4 {
+                        self.push32(bus, self.regs.gpr32(reg & 7));
+                    } else {
+                        self.push16(bus, self.regs.gpr16(reg & 7));
+                    }
                 }
             }
             0x58..=0x5F => {
@@ -1319,7 +1329,10 @@ impl CpuBackend for Interpreter {
                 } else {
                     op & 7
                 };
-                if osize == 8 {
+                if osize == 2 {
+                    let v = self.pop16(bus);
+                    self.regs.set_gpr16(reg & 7, v);
+                } else if self.regs.long_mode_active() {
                     let v = self.pop64(bus);
                     self.regs.set_gpr64(reg, v);
                 } else if osize == 4 {
@@ -1598,7 +1611,8 @@ impl CpuBackend for Interpreter {
                 self.regs.set_gpr16(4, self.regs.gpr16(4).wrapping_add(imm));
             }
             0xC3 => {
-                if osize == 8 {
+                if self.regs.long_mode_active() {
+                    // In 64-bit mode, RET always pops 8 bytes.
                     self.regs.rip = self.pop64(bus);
                 } else if osize == 4 {
                     self.regs.rip = self.pop32(bus) as u64;
@@ -1741,8 +1755,10 @@ impl CpuBackend for Interpreter {
 
             // ---- call / jmp rel ----
             0xE8 => {
-                if osize == 8 {
-                    // 64-bit CALL: rel32 sign-extended, push 8-byte return
+                if self.regs.long_mode_active() {
+                    // In 64-bit mode, CALL always uses rel32 (sign-extended
+                    // to 64) and pushes an 8-byte return address, regardless
+                    // of the operand-size prefix.
                     let rel = self.fetch32(bus) as i32 as i64;
                     let ret = self.regs.rip;
                     self.regs.rip = self.regs.rip.wrapping_add(rel as u64);
