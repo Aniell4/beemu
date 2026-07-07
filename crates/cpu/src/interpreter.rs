@@ -2186,6 +2186,40 @@ impl CpuBackend for Interpreter {
                         // Accept and ignore DR writes.
                     }
 
+                    // ---- SYSCALL (0x0F 0x05) ----
+                    // Fast system call. Saves RIP to RCX, RFLAGS to R11,
+                    // loads RIP from IA32_LSTAR, loads CS/SS from IA32_STAR.
+                    0x05 => {
+                        self.regs.rcx = self.regs.rip;
+                        self.regs.r11 = self.regs.rflags;
+                        // Clear RFLAGS bits per IF_MASK (FMASK)
+                        self.regs.rflags &= !self.regs.fmask;
+                        // Load RIP from LSTAR
+                        self.regs.rip = self.regs.lstar;
+                        // Load CS from STAR[47:32], SS from STAR[63:48]
+                        // (SYSRET CS = STAR[47:32] + 16, SS = STAR[47:32] + 8)
+                        let star = self.regs.star;
+                        let sys_cs = ((star >> 32) & 0xFFFF) as u16;
+                        self.regs.seg.cs = sys_cs;
+                        self.regs.seg.ss = sys_cs + 8;
+                        // In long mode, segment bases are 0; just set selectors.
+                        // Clear IF (interrupts off in kernel)
+                        self.regs.set_flag(IF, false);
+                    }
+
+                    // ---- SYSRET (0x0F 0x07) ----
+                    // Return from system call. Restores RIP from RCX,
+                    // RFLAGS from R11, loads CS/SS from IA32_STAR.
+                    0x07 => {
+                        self.regs.rip = self.regs.rcx;
+                        self.regs.rflags = self.regs.r11;
+                        // Load CS from STAR[47:32] + 16, SS from STAR[47:32] + 8
+                        let star = self.regs.star;
+                        let user_cs_base = ((star >> 32) & 0xFFFF) as u16;
+                        self.regs.seg.cs = user_cs_base + 16;
+                        self.regs.seg.ss = user_cs_base + 8;
+                    }
+
                     // ---- RDMSR (0x0F 0x32) ----
                     0x32 => {
                         let addr = self.regs.gpr32(1); // ECX = MSR address
@@ -4277,5 +4311,98 @@ mod tests {
         assert_eq!(cpu.regs.rbx, 0xDEADBEEFCAFEBABE, "RBX should read back the value");
         assert_eq!(bus.read32(0x100000), 0xCAFEBABE, "physical 0x100000 should have low 32 bits");
         assert_eq!(bus.read32(0x100004), 0xDEADBEEF, "physical 0x100004 should have high 32 bits");
+    }
+
+    // ---- Phase 3d: SYSCALL/SYSRET ----
+
+    #[test]
+    fn syscall_sysret_roundtrip() {
+        // Test: in 64-bit long mode, SYSCALL saves RIP to RCX and RFLAGS to
+        // R11, jumps to LSTAR. The handler sets RAX=0x42 and SYSRETs.
+        // Back in the caller, RAX=0x42 and RIP is restored.
+        let mut bus = MockBus::new(0x400000);
+
+        // GDT
+        bus.write16(8, 0xFFFF); bus.write16(10, 0); bus.write8(12, 0); bus.write8(13, 0x9A); bus.write8(14, 0xA0); bus.write8(15, 0);
+        bus.write16(16, 0xFFFF); bus.write16(18, 0); bus.write8(20, 0); bus.write8(21, 0x92); bus.write8(22, 0xCF); bus.write8(23, 0);
+        bus.write16(0x8000, 23); bus.write32(0x8002, 0);
+
+        // PAE page tables: 2MB identity page
+        bus.write64(0x100000, 0x101000 | 0x01);
+        bus.write64(0x101000, 0x102000 | 0x01);
+        bus.write64(0x102000, 0x83);
+
+        // Handler at 0x8000 (physical, identity-mapped):
+        // MOV RAX, 0x42 ; SYSRET
+        bus.write_bytes(0x8000, &[
+            0x48, 0xC7, 0xC0, 0x42, 0x00, 0x00, 0x00, // MOV RAX, 0x42
+            0x0F, 0x07,                               // SYSRET
+        ]);
+
+        // Boot code
+        let mut p = Vec::new();
+        p.extend_from_slice(&[0x0F, 0x01, 0x16, 0x00, 0x80]); // LGDT
+        p.extend_from_slice(&[0x66, 0xB8, 0x20, 0x00, 0x00, 0x00]); // MOV EAX, 0x20
+        p.extend_from_slice(&[0x0F, 0x22, 0xE0]); // MOV CR4
+        p.extend_from_slice(&[0x66, 0xB9, 0x80, 0x00, 0x00, 0xC0]); // MOV ECX, MSR_EFER
+        p.extend_from_slice(&[0x66, 0xB8, 0x01, 0x01, 0x00, 0x00]); // MOV EAX, 0x101 (SCE | LME)
+        p.extend_from_slice(&[0x66, 0x31, 0xD2]); // XOR EDX
+        p.extend_from_slice(&[0x0F, 0x30]); // WRMSR
+        // Set STAR MSR: CS=0x08 (kernel), SS=0x10, user CS=0x1B, user SS=0x13
+        // STAR = (user_cs << 48) | (sysret_cs_base << 32) | (ss << 16) ...
+        // Actually STAR format: [63:48]=SYSRET CS base, [47:32]=SYSCALL CS base,
+        // [31:0]=reserved. SYSCALL CS = STAR[47:32], SS = that + 8.
+        // SYSRET CS = STAR[63:48] + 16, SS = STAR[63:48] + 8.
+        // Let's set STAR so SYSCALL CS=0x08, SS=0x10, SYSRET CS=0x1B, SS=0x13.
+        // STAR = 0x001B000800000000
+        // WRMSR: ECX=MSR_STAR, EAX=low32, EDX=high32
+        p.extend_from_slice(&[0x66, 0xB9, 0x81, 0x00, 0x00, 0xC0]); // MOV ECX, MSR_STAR
+        p.extend_from_slice(&[0x66, 0xB8, 0x00, 0x00, 0x00, 0x00]); // MOV EAX, 0 (low32=0)
+        p.extend_from_slice(&[0x66, 0xBA, 0x00, 0x00, 0x1B, 0x00]); // MOV EDX, 0x001B0008 (high32)
+        p.extend_from_slice(&[0x0F, 0x30]); // WRMSR
+        // Set LSTAR = 0x8000 (handler address)
+        p.extend_from_slice(&[0x66, 0xB9, 0x82, 0x00, 0x00, 0xC0]); // MOV ECX, MSR_LSTAR
+        p.extend_from_slice(&[0x66, 0xB8, 0x00, 0x80, 0x00, 0x00]); // MOV EAX, 0x8000
+        p.extend_from_slice(&[0x66, 0x31, 0xD2]); // XOR EDX
+        p.extend_from_slice(&[0x0F, 0x30]); // WRMSR
+        // CR3 + CR0
+        p.extend_from_slice(&[0x66, 0xB8, 0x00, 0x00, 0x10, 0x00]); // MOV EAX, 0x100000
+        p.extend_from_slice(&[0x0F, 0x22, 0xD8]); // MOV CR3
+        p.extend_from_slice(&[0x66, 0xB8, 0x01, 0x00, 0x00, 0x80]); // MOV EAX, 0x80000001
+        p.extend_from_slice(&[0x0F, 0x22, 0xC0]); // MOV CR0
+        // Far JMP
+        let pm_off = p.len() + 8;
+        let pm_addr = 0x7C00 + pm_off;
+        p.extend_from_slice(&[0x66, 0xEA]);
+        p.extend_from_slice(&(pm_addr as u32).to_le_bytes());
+        p.extend_from_slice(&[0x08, 0x00]);
+        // 64-bit code:
+        // XOR RAX, RAX (clear return value)
+        p.extend_from_slice(&[0x48, 0x31, 0xC0]);
+        // SYSCALL
+        p.extend_from_slice(&[0x0F, 0x05]);
+        // After SYSRET: RAX should be 0x42
+        // HLT
+        p.extend_from_slice(&[0xF4]);
+
+        bus.write_bytes(0x7C00, &p);
+
+        let mut cpu = Interpreter::new();
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.set_gpr16(4, 0x7000);
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+
+        for _ in 0..1000 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                Ok(StopReason::Hlt) => break,
+                Err(e) => panic!("CPU error at rip={:#018x}: {}", cpu.regs.rip, e),
+            }
+        }
+
+        assert!(cpu.regs.long_mode_active(), "should be in long mode");
+        assert_eq!(cpu.regs.rax, 0x42, "RAX should be 0x42 after SYSCALL/SYSRET");
     }
 }
