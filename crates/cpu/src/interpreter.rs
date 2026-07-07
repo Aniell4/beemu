@@ -1807,6 +1807,34 @@ impl CpuBackend for Interpreter {
                         self.write_rm8(bus, &m, val);
                     }
 
+                    // ---- MOVZX (0x0F 0xB6/0xB7) ----
+                    // B6: MOVZX r16/32, r/m8 (zero-extend byte)
+                    // B7: MOVZX r32, r/m16 (zero-extend word)
+                    0xB6 => {
+                        let m = self.decode_modrm_auto(bus, use_32addr);
+                        let v = self.read_rm8(bus, &m) as u32;
+                        self.regs.set_gpr(m.reg, osize, v);
+                    }
+                    0xB7 => {
+                        let m = self.decode_modrm_auto(bus, use_32addr);
+                        let v = self.read_rm16(bus, &m) as u32;
+                        self.regs.set_gpr32(m.reg, v);
+                    }
+
+                    // ---- MOVSX (0x0F 0xBE/0xBF) ----
+                    // BE: MOVSX r16/32, r/m8 (sign-extend byte)
+                    // BF: MOVSX r32, r/m16 (sign-extend word)
+                    0xBE => {
+                        let m = self.decode_modrm_auto(bus, use_32addr);
+                        let v = self.read_rm8(bus, &m) as i8 as i32 as u32;
+                        self.regs.set_gpr(m.reg, osize, v);
+                    }
+                    0xBF => {
+                        let m = self.decode_modrm_auto(bus, use_32addr);
+                        let v = self.read_rm16(bus, &m) as i16 as i32 as u32;
+                        self.regs.set_gpr32(m.reg, v);
+                    }
+
                     // ---- IMUL r, r/m, imm (0x0F 0x69/0x6B) ----
                     0x69 => {
                         // IMUL r32, r/m32, imm32
@@ -3375,5 +3403,108 @@ mod tests {
         // First read (EBX) should be 0, second read (EAX) should be 0xAA
         assert_eq!(cpu.regs.gpr32(3), 0, "first read should be 0");
         assert_eq!(cpu.regs.gpr32(0), 0xAA, "second read should be 0xAA");
+    }
+
+    // ---- Phase 2h: MOVZX / MOVSX tests ----
+
+    #[test]
+    fn movzx_r32_rm8() {
+        // 0x0F 0xB6 0xC0: MOVZX EAX, AL
+        // First: mov al, 0x42
+        let cpu = run(&[
+            0xB0, 0x42,             // MOV AL, 0x42
+            0x0F, 0xB6, 0xC0,       // MOVZX EAX, AL
+            0xF4,
+        ]);
+        assert_eq!(cpu.regs.gpr32(0), 0x42, "EAX should be zero-extended 0x42");
+    }
+
+    #[test]
+    fn movzx_zero_extends_high_bits() {
+        // Set EAX to 0xFFFFFF84, then 0x66 MOVZX EAX, AL should give 0x00000084
+        // Need 0x66 prefix for 32-bit destination in real mode.
+        let cpu = run(&[
+            0x66, 0xB8, 0x84, 0xFF, 0xFF, 0xFF, // MOV EAX, 0xFFFFFF84
+            0x66, 0x0F, 0xB6, 0xC0,             // MOVZX EAX, AL
+            0xF4,
+        ]);
+        assert_eq!(cpu.regs.gpr32(0), 0x84, "MOVZX should zero-extend");
+    }
+
+    #[test]
+    fn movsx_r32_rm8() {
+        // 0x66 0x0F 0xBE 0xC0: MOVSX EAX, AL (need 0x66 for 32-bit dest in real mode)
+        // mov al, 0xFF (=-1 signed) -> MOVSX -> EAX = 0xFFFFFFFF
+        let cpu = run(&[
+            0xB0, 0xFF,             // MOV AL, 0xFF
+            0x66, 0x0F, 0xBE, 0xC0, // MOVSX EAX, AL
+            0xF4,
+        ]);
+        assert_eq!(cpu.regs.gpr32(0), 0xFFFFFFFF, "MOVSX should sign-extend");
+    }
+
+    #[test]
+    fn movsx_positive_byte() {
+        // mov al, 0x42 -> MOVSX -> EAX = 0x00000042
+        let cpu = run(&[
+            0xB0, 0x42,
+            0x0F, 0xBE, 0xC0,
+            0xF4,
+        ]);
+        assert_eq!(cpu.regs.gpr32(0), 0x42);
+    }
+
+    #[test]
+    fn movzx_r32_rm16() {
+        // 0x0F 0xB7 0xC0: MOVZX EAX, AX
+        // mov ax, 0x1234 -> MOVZX EAX, AX -> EAX = 0x00001234
+        let _cpu = run(&[
+            0x66, 0xB8, 0x34, 0x12, // MOV AX, 0x1234 (0x66 for 16-bit in... wait, real mode default is 16-bit)
+            0x0F, 0xB7, 0xC0,       // MOVZX EAX, AX
+            0xF4,
+        ]);
+        // In real mode, 0xB8 without 0x66 is 16-bit MOV AX, imm16.
+        // Let me use plain B8 without 0x66.
+        let cpu = run(&[
+            0xB8, 0x34, 0x12,       // MOV AX, 0x1234
+            0x0F, 0xB7, 0xC0,       // MOVZX EAX, AX
+            0xF4,
+        ]);
+        assert_eq!(cpu.regs.gpr32(0), 0x1234);
+    }
+
+    #[test]
+    fn movsx_r32_rm16() {
+        // 0x0F 0xBF 0xC0: MOVSX EAX, AX
+        // mov ax, 0xFFFF (=-1 signed) -> MOVSX -> EAX = 0xFFFFFFFF
+        let cpu = run(&[
+            0xB8, 0xFF, 0xFF,       // MOV AX, 0xFFFF
+            0x0F, 0xBF, 0xC0,       // MOVSX EAX, AX
+            0xF4,
+        ]);
+        assert_eq!(cpu.regs.gpr32(0), 0xFFFFFFFF);
+    }
+
+    #[test]
+    fn movzx_rm8_from_memory() {
+        // MOVZX EAX, byte [0x8000] where [0x8000] = 0xAB
+        let mut bus = MockBus::new(0x100000);
+        bus.write8(0x8000, 0xAB);
+        // 0x0F 0xB6 0x06 0x00 0x80: MOVZX EAX, byte [0x8000]
+        // modrm 0x06 = mod=00 reg=000 rm=110 -> [disp16], reg=0 (EAX)
+        bus.write_bytes(0x7C00, &[0x0F, 0xB6, 0x06, 0x00, 0x80, 0xF4]);
+        let mut cpu = Interpreter::new();
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.set_gpr16(4, 0x7000);
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+        for _ in 0..100 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                _ => break,
+            }
+        }
+        assert_eq!(cpu.regs.gpr32(0), 0xAB);
     }
 }
