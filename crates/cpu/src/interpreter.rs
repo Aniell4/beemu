@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::backend::{BiosHandler, CpuBackend, CpuError, StopReason};
-use crate::modrm::Modrm16Full;
+use crate::modrm::{Modrm16Full, Modrm32Full};
 use crate::regs::{Regs, AF, CF, DF, IF, OF, PF, SF, TF, ZF};
 use crate::regs;
 
@@ -86,9 +86,13 @@ impl Interpreter {
         self.do_int(bus, pio, n)
     }
 
-    // ---- instruction fetch (CS:IP, little-endian) ----
+    // ---- instruction fetch (CS:IP/EIP, little-endian) ----
     fn fetch8(&mut self, bus: &dyn Bus) -> u8 {
-        let lin = self.regs.lin(1, self.regs.rip as u16);
+        let lin = if self.regs.protected_mode() {
+            self.regs.lin32(1, self.regs.rip as u32)
+        } else {
+            self.regs.lin16(1, self.regs.rip as u16)
+        };
         let b = bus.read8(lin);
         self.regs.rip = self.regs.rip.wrapping_add(1);
         b
@@ -115,6 +119,74 @@ impl Interpreter {
         self.seg_override.unwrap_or(default)
     }
 
+    /// Load a segment register from the GDT (protected mode). Reads the
+    /// 8-byte descriptor from the GDT at the selector's index and caches it.
+    fn load_segment(
+        &mut self,
+        bus: &dyn Bus,
+        sreg: u8,
+        selector: u16,
+    ) -> Result<(), CpuError> {
+        let ti = (selector >> 2) & 1; // TI bit: 0=GDT, 1=LDT
+        let index = (selector >> 3) as u32; // top 13 bits
+        let rpl = selector & 3; // RPL
+
+        if selector & 0xFFFC == 0 {
+            // Null selector: invalidate the cache.
+            self.regs.set_sreg(sreg, selector);
+            let cache = self.regs.seg_cache_mut(sreg);
+            cache.valid = false;
+            cache.selector = 0;
+            cache.base = 0;
+            cache.raw_limit = 0;
+            cache.access = 0;
+            cache.flags = 0;
+            return Ok(());
+        }
+
+        // Read the 8-byte descriptor from the GDT (or LDT).
+        let table_base = if ti == 0 {
+            self.regs.gdtr_base
+        } else {
+            // LDT base — Phase 2 uses GDT only for now.
+            self.regs.gdtr_base
+        };
+        let desc_addr = (table_base + index * 8) as u64;
+
+        let b0 = bus.read8(desc_addr) as u32;
+        let b1 = bus.read8(desc_addr + 1) as u32;
+        let b2 = bus.read8(desc_addr + 2) as u32;
+        let b3 = bus.read8(desc_addr + 3) as u32;
+        let b4 = bus.read8(desc_addr + 4) as u32;
+        let b5 = bus.read8(desc_addr + 5) as u32;
+        let b6 = bus.read8(desc_addr + 6) as u32;
+        let b7 = bus.read8(desc_addr + 7) as u32;
+
+        // Descriptor format (8 bytes):
+        // 0-1: limit low 16
+        // 2-3: base low 16
+        // 4: base mid 8
+        // 5: access byte
+        // 6: flags + limit high 4
+        // 7: base high 8
+        let raw_limit = (b0 | (b1 << 8)) | ((b6 & 0x0F) << 16);
+        let base = b2 | (b3 << 8) | (b4 << 16) | (b7 << 24);
+        let access = b5 as u8;
+        let flags = (b6 >> 4) as u8;
+
+        self.regs.set_sreg(sreg, selector);
+        let cache = self.regs.seg_cache_mut(sreg);
+        cache.base = base;
+        cache.raw_limit = raw_limit;
+        cache.access = access;
+        cache.flags = flags;
+        cache.valid = true;
+        cache.selector = selector;
+
+        let _ = rpl; // RPL stored in the selector itself
+        Ok(())
+    }
+
     // ---- control flow (real mode: IP is 16-bit, wrap at 16 bits) ----
     fn rel_jump(&mut self, rel: i16) {
         self.regs.rip = (self.regs.rip as u16).wrapping_add(rel as u16) as u64;
@@ -122,54 +194,138 @@ impl Interpreter {
 
     // ---- memory access via the bus ----
     fn read_mem8(&self, bus: &dyn Bus, seg: u8, off: u16) -> u8 {
-        bus.read8(self.regs.lin(seg, off))
+        bus.read8(self.regs.lin16(seg, off))
     }
     fn read_mem16(&self, bus: &dyn Bus, seg: u8, off: u16) -> u16 {
-        let lin = self.regs.lin(seg, off);
+        let lin = self.regs.lin16(seg, off);
         bus.read16(lin)
     }
     fn write_mem8(&mut self, bus: &mut dyn Bus, seg: u8, off: u16, v: u8) {
-        bus.write8(self.regs.lin(seg, off), v);
+        bus.write8(self.regs.lin16(seg, off), v);
     }
     fn write_mem16(&mut self, bus: &mut dyn Bus, seg: u8, off: u16, v: u16) {
-        bus.write16(self.regs.lin(seg, off), v);
+        bus.write16(self.regs.lin16(seg, off), v);
     }
     fn read_mem32(&self, bus: &dyn Bus, seg: u8, off: u16) -> u32 {
-        let lin = self.regs.lin(seg, off);
+        let lin = self.regs.lin16(seg, off);
         bus.read32(lin)
     }
     fn write_mem32(&mut self, bus: &mut dyn Bus, seg: u8, off: u16, v: u32) {
-        bus.write32(self.regs.lin(seg, off), v);
+        bus.write32(self.regs.lin16(seg, off), v);
+    }
+    /// 32-bit-offset memory read (protected mode with 32-bit addressing).
+    fn read_mem8_32(&self, bus: &dyn Bus, seg: u8, off: u32) -> u8 {
+        bus.read8(self.regs.lin32(seg, off))
+    }
+    fn read_mem16_32(&self, bus: &dyn Bus, seg: u8, off: u32) -> u16 {
+        bus.read16(self.regs.lin32(seg, off))
+    }
+    fn read_mem32_32(&self, bus: &dyn Bus, seg: u8, off: u32) -> u32 {
+        bus.read32(self.regs.lin32(seg, off))
+    }
+    fn write_mem8_32(&mut self, bus: &mut dyn Bus, seg: u8, off: u32, v: u8) {
+        bus.write8(self.regs.lin32(seg, off), v);
+    }
+    fn write_mem16_32(&mut self, bus: &mut dyn Bus, seg: u8, off: u32, v: u16) {
+        bus.write16(self.regs.lin32(seg, off), v);
+    }
+    fn write_mem32_32(&mut self, bus: &mut dyn Bus, seg: u8, off: u32, v: u32) {
+        bus.write32(self.regs.lin32(seg, off), v);
     }
 
-    // ---- stack (SS:SP) ----
+    // ---- stack (SS:SP/ESP) ----
     fn push16(&mut self, bus: &mut dyn Bus, v: u16) {
-        let sp = self.regs.gpr16(4).wrapping_sub(2);
-        self.regs.set_gpr16(4, sp);
-        self.write_mem16(bus, 2, sp, v);
+        if self.regs.protected_mode() {
+            let sp = self.regs.gpr32(4).wrapping_sub(2);
+            self.regs.set_gpr32(4, sp);
+            self.write_mem16_32(bus, 2, sp, v);
+        } else {
+            let sp = self.regs.gpr16(4).wrapping_sub(2);
+            self.regs.set_gpr16(4, sp);
+            self.write_mem16(bus, 2, sp, v);
+        }
     }
     fn pop16(&mut self, bus: &mut dyn Bus) -> u16 {
-        let sp = self.regs.gpr16(4);
-        let v = self.read_mem16(bus, 2, sp);
-        self.regs.set_gpr16(4, sp.wrapping_add(2));
-        v
+        if self.regs.protected_mode() {
+            let sp = self.regs.gpr32(4);
+            let v = self.read_mem16_32(bus, 2, sp);
+            self.regs.set_gpr32(4, sp.wrapping_add(2));
+            v
+        } else {
+            let sp = self.regs.gpr16(4);
+            let v = self.read_mem16(bus, 2, sp);
+            self.regs.set_gpr16(4, sp.wrapping_add(2));
+            v
+        }
     }
     fn push32(&mut self, bus: &mut dyn Bus, v: u32) {
-        let sp = self.regs.gpr16(4).wrapping_sub(4);
-        self.regs.set_gpr16(4, sp);
-        self.write_mem32(bus, 2, sp, v);
+        if self.regs.protected_mode() {
+            let sp = self.regs.gpr32(4).wrapping_sub(4);
+            self.regs.set_gpr32(4, sp);
+            self.write_mem32_32(bus, 2, sp, v);
+        } else {
+            let sp = self.regs.gpr16(4).wrapping_sub(4);
+            self.regs.set_gpr16(4, sp);
+            self.write_mem32(bus, 2, sp, v);
+        }
     }
     fn pop32(&mut self, bus: &mut dyn Bus) -> u32 {
-        let sp = self.regs.gpr16(4);
-        let v = self.read_mem32(bus, 2, sp);
-        self.regs.set_gpr16(4, sp.wrapping_add(4));
-        v
+        if self.regs.protected_mode() {
+            let sp = self.regs.gpr32(4);
+            let v = self.read_mem32_32(bus, 2, sp);
+            self.regs.set_gpr32(4, sp.wrapping_add(4));
+            v
+        } else {
+            let sp = self.regs.gpr16(4);
+            let v = self.read_mem32(bus, 2, sp);
+            self.regs.set_gpr16(4, sp.wrapping_add(4));
+            v
+        }
     }
 
     // ---- ModR/M operand access ----
     fn decode_modrm(&mut self, bus: &dyn Bus) -> Modrm16Full {
         let modrm = self.fetch8(bus);
         Modrm16Full::decode(modrm, || self.fetch8(bus))
+    }
+    /// Decode a ModR/M using the current address-size mode. When 32-bit
+    /// addressing is active, the 32-bit ModR/M is decoded and its effective
+    /// address is computed and stored as a direct [disp16] in a Modrm16Full,
+    /// so all existing instruction code works unchanged. (The 16-bit offset
+    /// truncation is acceptable for the low-1MB real-mode and identity-mapped
+    /// protected-mode cases we handle in Phase 2; full 32-bit addressing in
+    /// higher memory will require a proper unified path in Phase 2e.)
+    fn decode_modrm_auto(&mut self, bus: &dyn Bus, use_32addr: bool) -> Modrm16Full {
+        if !use_32addr {
+            return self.decode_modrm(bus);
+        }
+        // 32-bit addressing: decode, compute effective address, pack into
+        // Modrm16Full with eff_addr32 set so memory access uses the full
+        // 32-bit address.
+        let m32 = self.decode_modrm32(bus);
+        if !m32.is_mem {
+            return Modrm16Full {
+                reg: m32.reg,
+                is_mem: false,
+                rm_reg: m32.rm_reg,
+                seg: 0,
+                base_hi: crate::modrm::Reg::None,
+                base_lo: crate::modrm::Reg::None,
+                disp: 0,
+                eff_addr32: None,
+            };
+        }
+        let addr = self.rm_addr32(&m32);
+        Modrm16Full {
+            reg: m32.reg,
+            is_mem: true,
+            rm_reg: 0,
+            seg: m32.seg,
+            base_hi: crate::modrm::Reg::None,
+            base_lo: crate::modrm::Reg::None,
+            disp: 0,
+            eff_addr32: Some(addr),
+        }
     }
     fn rm_off(&self, m: &Modrm16Full) -> u16 {
         m.offset(
@@ -179,44 +335,173 @@ impl Interpreter {
             self.regs.gpr16(7),
         )
     }
+    /// Get the effective address for a ModR/M operand, handling both 16-bit
+    /// and 32-bit (pre-computed) addressing.
+    fn rm_off_auto(&self, m: &Modrm16Full) -> u32 {
+        if let Some(addr) = m.eff_addr32 {
+            addr
+        } else {
+            self.rm_off(m) as u32
+        }
+    }
+
+    // ---- 32-bit ModR/M decode and access ----
+    #[allow(dead_code)]
+    fn decode_modrm32(&mut self, bus: &dyn Bus) -> Modrm32Full {
+        let modrm = self.fetch8(bus);
+        // Fetch SIB if needed (rm=100 and mod!=3).
+        let needs_sib = (modrm & 7) == 4 && (modrm >> 6) != 3;
+        let sib = if needs_sib {
+            Some(self.fetch8(bus))
+        } else {
+            None
+        };
+        Modrm32Full::decode(modrm, sib, || self.fetch8(bus))
+    }
+    #[allow(dead_code)]
+    fn rm_addr32(&self, m: &Modrm32Full) -> u32 {
+        let gprs = [
+            self.regs.gpr32(0),
+            self.regs.gpr32(1),
+            self.regs.gpr32(2),
+            self.regs.gpr32(3),
+            self.regs.gpr32(4),
+            self.regs.gpr32(5),
+            self.regs.gpr32(6),
+            self.regs.gpr32(7),
+        ];
+        m.effective_addr(&gprs)
+    }
+    #[allow(dead_code)]
+    fn read_rm8_32(&self, bus: &dyn Bus, m: &Modrm32Full) -> u8 {
+        if m.is_mem {
+            self.read_mem8_32(bus, self.seg(m.seg), self.rm_addr32(m))
+        } else {
+            self.regs.gpr8(m.rm_reg)
+        }
+    }
+    #[allow(dead_code)]
+    fn write_rm8_32(&mut self, bus: &mut dyn Bus, m: &Modrm32Full, v: u8) {
+        if m.is_mem {
+            self.write_mem8_32(bus, self.seg(m.seg), self.rm_addr32(m), v);
+        } else {
+            self.regs.set_gpr8(m.rm_reg, v);
+        }
+    }
+    #[allow(dead_code)]
+    fn read_rm16_32(&self, bus: &dyn Bus, m: &Modrm32Full) -> u16 {
+        if m.is_mem {
+            self.read_mem16_32(bus, self.seg(m.seg), self.rm_addr32(m))
+        } else {
+            self.regs.gpr16(m.rm_reg)
+        }
+    }
+    #[allow(dead_code)]
+    fn write_rm16_32(&mut self, bus: &mut dyn Bus, m: &Modrm32Full, v: u16) {
+        if m.is_mem {
+            self.write_mem16_32(bus, self.seg(m.seg), self.rm_addr32(m), v);
+        } else {
+            self.regs.set_gpr16(m.rm_reg, v);
+        }
+    }
+    #[allow(dead_code)]
+    fn read_rm32_32(&self, bus: &dyn Bus, m: &Modrm32Full) -> u32 {
+        if m.is_mem {
+            self.read_mem32_32(bus, self.seg(m.seg), self.rm_addr32(m))
+        } else {
+            self.regs.gpr32(m.rm_reg)
+        }
+    }
+    #[allow(dead_code)]
+    fn write_rm32_32(&mut self, bus: &mut dyn Bus, m: &Modrm32Full, v: u32) {
+        if m.is_mem {
+            self.write_mem32_32(bus, self.seg(m.seg), self.rm_addr32(m), v);
+        } else {
+            self.regs.set_gpr32(m.rm_reg, v);
+        }
+    }
+    /// Generic 32-bit-address RM read by operand width.
+    #[allow(dead_code)]
+    fn read_rm32w(&self, bus: &dyn Bus, m: &Modrm32Full, width: u8) -> u32 {
+        match width {
+            1 => self.read_rm8_32(bus, m) as u32,
+            2 => self.read_rm16_32(bus, m) as u32,
+            4 => self.read_rm32_32(bus, m),
+            _ => unreachable!(),
+        }
+    }
+    /// Generic 32-bit-address RM write by operand width.
+    #[allow(dead_code)]
+    fn write_rm32w(&mut self, bus: &mut dyn Bus, m: &Modrm32Full, width: u8, v: u32) {
+        match width {
+            1 => self.write_rm8_32(bus, m, v as u8),
+            2 => self.write_rm16_32(bus, m, v as u16),
+            4 => self.write_rm32_32(bus, m, v),
+            _ => unreachable!(),
+        }
+    }
     fn read_rm8(&self, bus: &dyn Bus, m: &Modrm16Full) -> u8 {
         if m.is_mem {
-            self.read_mem8(bus, self.seg(m.seg), self.rm_off(m))
+            if let Some(addr) = m.eff_addr32 {
+                self.read_mem8_32(bus, self.seg(m.seg), addr)
+            } else {
+                self.read_mem8(bus, self.seg(m.seg), self.rm_off(m))
+            }
         } else {
             self.regs.gpr8(m.rm_reg)
         }
     }
     fn write_rm8(&mut self, bus: &mut dyn Bus, m: &Modrm16Full, v: u8) {
         if m.is_mem {
-            self.write_mem8(bus, self.seg(m.seg), self.rm_off(m), v);
+            if let Some(addr) = m.eff_addr32 {
+                self.write_mem8_32(bus, self.seg(m.seg), addr, v);
+            } else {
+                self.write_mem8(bus, self.seg(m.seg), self.rm_off(m), v);
+            }
         } else {
             self.regs.set_gpr8(m.rm_reg, v);
         }
     }
     fn read_rm16(&self, bus: &dyn Bus, m: &Modrm16Full) -> u16 {
         if m.is_mem {
-            self.read_mem16(bus, self.seg(m.seg), self.rm_off(m))
+            if let Some(addr) = m.eff_addr32 {
+                self.read_mem16_32(bus, self.seg(m.seg), addr)
+            } else {
+                self.read_mem16(bus, self.seg(m.seg), self.rm_off(m))
+            }
         } else {
             self.regs.gpr16(m.rm_reg)
         }
     }
     fn write_rm16(&mut self, bus: &mut dyn Bus, m: &Modrm16Full, v: u16) {
         if m.is_mem {
-            self.write_mem16(bus, self.seg(m.seg), self.rm_off(m), v);
+            if let Some(addr) = m.eff_addr32 {
+                self.write_mem16_32(bus, self.seg(m.seg), addr, v);
+            } else {
+                self.write_mem16(bus, self.seg(m.seg), self.rm_off(m), v);
+            }
         } else {
             self.regs.set_gpr16(m.rm_reg, v);
         }
     }
     fn read_rm32(&self, bus: &dyn Bus, m: &Modrm16Full) -> u32 {
         if m.is_mem {
-            self.read_mem32(bus, self.seg(m.seg), self.rm_off(m))
+            if let Some(addr) = m.eff_addr32 {
+                self.read_mem32_32(bus, self.seg(m.seg), addr)
+            } else {
+                self.read_mem32(bus, self.seg(m.seg), self.rm_off(m))
+            }
         } else {
             self.regs.gpr32(m.rm_reg)
         }
     }
     fn write_rm32(&mut self, bus: &mut dyn Bus, m: &Modrm16Full, v: u32) {
         if m.is_mem {
-            self.write_mem32(bus, self.seg(m.seg), self.rm_off(m), v);
+            if let Some(addr) = m.eff_addr32 {
+                self.write_mem32_32(bus, self.seg(m.seg), addr, v);
+            } else {
+                self.write_mem32(bus, self.seg(m.seg), self.rm_off(m), v);
+            }
         } else {
             self.regs.set_gpr32(m.rm_reg, v);
         }
@@ -421,10 +706,24 @@ impl CpuBackend for Interpreter {
 
         // Effective operand and address widths for this instruction.
         // Real mode: default 16-bit, 0x66 -> 32-bit operand, 0x67 -> 32-bit address.
-        // Protected mode (32-bit): default 32-bit, 0x66 -> 16-bit, 0x67 -> 16-bit.
-        // Phase 2a: we're still in real mode, so default is 16-bit.
-        let osize: u8 = if self.opsize_32 { 4 } else { 2 }; // operand width in bytes
-        let _asize: u8 = if self.addr_32 { 4 } else { 2 }; // address width (2a uses 16-bit addr)
+        // Protected mode (32-bit, D=1): default 32-bit, 0x66 -> 16-bit, 0x67 -> 16-bit.
+        // The D/B bit is bit 2 of the CS descriptor flags nibble.
+        let pm_32bit = self.regs.protected_mode()
+            && self.regs.seg_cache(1).flags & 0x04 != 0; // D/B bit
+        // osize: 4 = 32-bit, 2 = 16-bit
+        let osize: u8 = if self.opsize_32 {
+            if pm_32bit { 2 } else { 4 } // prefix inverts the default
+        } else if pm_32bit {
+            4
+        } else {
+            2
+        };
+        // Address size: true = 32-bit addressing
+        let use_32addr = if self.addr_32 {
+            !pm_32bit
+        } else {
+            pm_32bit
+        };
 
         // ---- ALU family 0x00-0x3D (forms 0-5; 6,7 handled separately) ----
         if op < 0x40 && (op & 7) < 6 {
@@ -437,7 +736,7 @@ impl CpuBackend for Interpreter {
             match op & 7 {
                 0 | 1 => {
                     // r/m, r
-                    let m = self.decode_modrm(bus);
+                    let m = self.decode_modrm_auto(bus, use_32addr);
                     let r = self.regs.gpr(m.reg, wbits / 8);
                     let a = self.read_rm(bus, &m, wbits / 8);
                     let res = self.alu_op(alu, a, r, wbits);
@@ -447,7 +746,7 @@ impl CpuBackend for Interpreter {
                 }
                 2 | 3 => {
                     // r, r/m
-                    let m = self.decode_modrm(bus);
+                    let m = self.decode_modrm_auto(bus, use_32addr);
                     let rm = self.read_rm(bus, &m, wbits / 8);
                     let a = self.regs.gpr(m.reg, wbits / 8);
                     let res = self.alu_op(alu, a, rm, wbits);
@@ -566,7 +865,7 @@ impl CpuBackend for Interpreter {
 
             // ---- group1 r/m, imm (0x80/0x81/0x83) ----
             0x80 | 0x82 => {
-                let m = self.decode_modrm(bus);
+                let m = self.decode_modrm_auto(bus, use_32addr);
                 let alu = Self::alu_from_bits(m.reg);
                 let imm = self.fetch8(bus) as u32;
                 let a = self.read_rm8(bus, &m) as u32;
@@ -576,7 +875,7 @@ impl CpuBackend for Interpreter {
                 }
             }
             0x81 => {
-                let m = self.decode_modrm(bus);
+                let m = self.decode_modrm_auto(bus, use_32addr);
                 let alu = Self::alu_from_bits(m.reg);
                 let imm = if osize == 4 {
                     self.fetch32(bus)
@@ -590,7 +889,7 @@ impl CpuBackend for Interpreter {
                 }
             }
             0x83 => {
-                let m = self.decode_modrm(bus);
+                let m = self.decode_modrm_auto(bus, use_32addr);
                 let alu = Self::alu_from_bits(m.reg);
                 let imm = self.fetch_s8(bus) as i32 as u32;
                 let a = self.read_rm(bus, &m, osize);
@@ -602,13 +901,13 @@ impl CpuBackend for Interpreter {
 
             // ---- test ----
             0x84 => {
-                let m = self.decode_modrm(bus);
+                let m = self.decode_modrm_auto(bus, use_32addr);
                 let r = self.regs.gpr8(m.reg);
                 let a = self.read_rm8(bus, &m) as u32;
                 self.alu_logic(a & r as u32, 8);
             }
             0x85 => {
-                let m = self.decode_modrm(bus);
+                let m = self.decode_modrm_auto(bus, use_32addr);
                 let r = self.regs.gpr(m.reg, osize);
                 let a = self.read_rm(bus, &m, osize);
                 self.alu_logic(a & r, osize * 8);
@@ -630,14 +929,14 @@ impl CpuBackend for Interpreter {
 
             // ---- xchg ----
             0x86 => {
-                let m = self.decode_modrm(bus);
+                let m = self.decode_modrm_auto(bus, use_32addr);
                 let r = self.regs.gpr8(m.reg);
                 let rm = self.read_rm8(bus, &m);
                 self.regs.set_gpr8(m.reg, rm);
                 self.write_rm8(bus, &m, r);
             }
             0x87 => {
-                let m = self.decode_modrm(bus);
+                let m = self.decode_modrm_auto(bus, use_32addr);
                 let r = self.regs.gpr(m.reg, osize);
                 let rm = self.read_rm(bus, &m, osize);
                 self.regs.set_gpr(m.reg, osize, rm);
@@ -750,7 +1049,7 @@ impl CpuBackend for Interpreter {
 
             // ---- mov r/m, imm (C6/C7) ----
             0xC6 => {
-                let m = self.decode_modrm(bus);
+                let m = self.decode_modrm_auto(bus, use_32addr);
                 if m.reg != 0 {
                     return Err(self.unimpl(op.into(), "mov r/m8, imm8 (bad reg)"));
                 }
@@ -758,7 +1057,7 @@ impl CpuBackend for Interpreter {
                 self.write_rm8(bus, &m, imm);
             }
             0xC7 => {
-                let m = self.decode_modrm(bus);
+                let m = self.decode_modrm_auto(bus, use_32addr);
                 if m.reg != 0 {
                     return Err(self.unimpl(op.into(), "mov r/m, imm (bad reg)"));
                 }
@@ -893,6 +1192,30 @@ impl CpuBackend for Interpreter {
                 self.rel_jump(rel);
             }
 
+            // ---- far JMP / far CALL (0xEA / 0x9A) ----
+            0xEA => {
+                // JMP far ptr16:16 or ptr16:32 (depending on osize)
+                if osize == 4 {
+                    let off = self.fetch32(bus);
+                    let sel = self.fetch16(bus);
+                    if self.regs.protected_mode() {
+                        self.load_segment(bus, 1, sel)?;
+                    } else {
+                        self.regs.set_sreg(1, sel);
+                    }
+                    self.regs.rip = off as u64;
+                } else {
+                    let off = self.fetch16(bus);
+                    let sel = self.fetch16(bus);
+                    if self.regs.protected_mode() {
+                        self.load_segment(bus, 1, sel)?;
+                    } else {
+                        self.regs.set_sreg(1, sel);
+                    }
+                    self.regs.rip = off as u64;
+                }
+            }
+
             // ---- flag ops ----
             0xF5 => {
                 let cf = self.regs.get_flag(CF);
@@ -907,7 +1230,7 @@ impl CpuBackend for Interpreter {
 
             // ---- group3 (F6/F7): test/not/neg; mul/div deferred ----
             0xF6 => {
-                let m = self.decode_modrm(bus);
+                let m = self.decode_modrm_auto(bus, use_32addr);
                 match m.reg {
                     0 | 1 => {
                         // test r/m8, imm8
@@ -930,7 +1253,7 @@ impl CpuBackend for Interpreter {
                 }
             }
             0xF7 => {
-                let m = self.decode_modrm(bus);
+                let m = self.decode_modrm_auto(bus, use_32addr);
                 match m.reg {
                     0 | 1 => {
                         let imm = if osize == 4 {
@@ -956,7 +1279,7 @@ impl CpuBackend for Interpreter {
 
             // ---- group4 (FE): inc/dec r/m8 ----
             0xFE => {
-                let m = self.decode_modrm(bus);
+                let m = self.decode_modrm_auto(bus, use_32addr);
                 let v = self.read_rm8(bus, &m) as u32;
                 let cf = self.regs.get_flag(CF);
                 let r = match m.reg {
@@ -970,7 +1293,7 @@ impl CpuBackend for Interpreter {
 
             // ---- group5 (FF): inc/dec/call/jmp/push r/m ----
             0xFF => {
-                let m = self.decode_modrm(bus);
+                let m = self.decode_modrm_auto(bus, use_32addr);
                 match m.reg {
                     0 | 1 => {
                         let v = self.read_rm(bus, &m, osize);
@@ -1013,47 +1336,51 @@ impl CpuBackend for Interpreter {
 
             // ---- mov (88-8F) ----
             0x88 => {
-                let m = self.decode_modrm(bus);
+                let m = self.decode_modrm_auto(bus, use_32addr);
                 let r = self.regs.gpr8(m.reg);
                 self.write_rm8(bus, &m, r);
             }
             0x89 => {
-                let m = self.decode_modrm(bus);
+                let m = self.decode_modrm_auto(bus, use_32addr);
                 let r = self.regs.gpr(m.reg, osize);
                 self.write_rm(bus, &m, osize, r);
             }
             0x8A => {
-                let m = self.decode_modrm(bus);
+                let m = self.decode_modrm_auto(bus, use_32addr);
                 let rm = self.read_rm8(bus, &m);
                 self.regs.set_gpr8(m.reg, rm);
             }
             0x8B => {
-                let m = self.decode_modrm(bus);
+                let m = self.decode_modrm_auto(bus, use_32addr);
                 let rm = self.read_rm(bus, &m, osize);
                 self.regs.set_gpr(m.reg, osize, rm);
             }
             0x8C => {
-                let m = self.decode_modrm(bus);
+                let m = self.decode_modrm_auto(bus, use_32addr);
                 let s = self.regs.sreg(m.reg);
                 self.write_rm16(bus, &m, s);
             }
             0x8D => {
                 // lea r, m
-                let m = self.decode_modrm(bus);
+                let m = self.decode_modrm_auto(bus, use_32addr);
                 if !m.is_mem {
                     return Err(self.unimpl(op.into(), "lea with register operand"));
                 }
-                let off = self.rm_off(&m);
-                self.regs.set_gpr(m.reg, osize, off as u32);
+                let off = self.rm_off_auto(&m);
+                self.regs.set_gpr(m.reg, osize, off);
             }
             0x8E => {
-                let m = self.decode_modrm(bus);
+                let m = self.decode_modrm_auto(bus, use_32addr);
                 let v = self.read_rm16(bus, &m);
-                self.regs.set_sreg(m.reg, v);
+                if self.regs.protected_mode() {
+                    self.load_segment(bus, m.reg, v)?;
+                } else {
+                    self.regs.set_sreg(m.reg, v);
+                }
             }
             0x8F => {
                 // pop r/m (reg field must be 0)
-                let m = self.decode_modrm(bus);
+                let m = self.decode_modrm_auto(bus, use_32addr);
                 if m.reg != 0 {
                     return Err(self.unimpl(op.into(), "8F group (bad reg)"));
                 }
@@ -1077,40 +1404,39 @@ impl CpuBackend for Interpreter {
                 match op2 {
                     // ---- LGDT / LIDT / SGDT / SIDT / LMSW / SMSW (0x0F 0x01) ----
                     0x01 => {
-                        let m = self.decode_modrm(bus);
+                        let m = self.decode_modrm_auto(bus, use_32addr);
                         match m.reg {
                             2 => {
-                                // LGDT m16&32 (or m16&64 in long mode — Phase 3)
-                                // Load 6 bytes: limit(16) + base(32)
-                                let off = self.rm_off(&m);
+                                // LGDT m16&32
+                                let off = self.rm_off_auto(&m);
                                 let seg = self.seg(m.seg);
-                                let limit = self.read_mem16(bus, seg, off);
-                                let base = self.read_mem32(bus, seg, off.wrapping_add(2));
+                                let limit = self.read_mem16_32(bus, seg, off);
+                                let base = self.read_mem32_32(bus, seg, off.wrapping_add(2));
                                 self.regs.gdtr_limit = limit;
                                 self.regs.gdtr_base = base;
                             }
                             3 => {
                                 // LIDT m16&32
-                                let off = self.rm_off(&m);
+                                let off = self.rm_off_auto(&m);
                                 let seg = self.seg(m.seg);
-                                let limit = self.read_mem16(bus, seg, off);
-                                let base = self.read_mem32(bus, seg, off.wrapping_add(2));
+                                let limit = self.read_mem16_32(bus, seg, off);
+                                let base = self.read_mem32_32(bus, seg, off.wrapping_add(2));
                                 self.regs.idtr_limit = limit;
                                 self.regs.idtr_base = base;
                             }
                             0 => {
-                                // SGDT m16&32 — store limit + base
-                                let off = self.rm_off(&m);
+                                // SGDT m16&32
+                                let off = self.rm_off_auto(&m);
                                 let seg = self.seg(m.seg);
-                                self.write_mem16(bus, seg, off, self.regs.gdtr_limit);
-                                self.write_mem32(bus, seg, off.wrapping_add(2), self.regs.gdtr_base);
+                                self.write_mem16_32(bus, seg, off, self.regs.gdtr_limit);
+                                self.write_mem32_32(bus, seg, off.wrapping_add(2), self.regs.gdtr_base);
                             }
                             1 => {
                                 // SIDT m16&32
-                                let off = self.rm_off(&m);
+                                let off = self.rm_off_auto(&m);
                                 let seg = self.seg(m.seg);
-                                self.write_mem16(bus, seg, off, self.regs.idtr_limit);
-                                self.write_mem32(bus, seg, off.wrapping_add(2), self.regs.idtr_base);
+                                self.write_mem16_32(bus, seg, off, self.regs.idtr_limit);
+                                self.write_mem32_32(bus, seg, off.wrapping_add(2), self.regs.idtr_base);
                             }
                             6 => {
                                 // LMSW r/m16 — load low 16 bits of CR0
@@ -1195,7 +1521,7 @@ impl CpuBackend for Interpreter {
 
                     // ---- SETcc r/m8 (0x0F 0x90-0x9F) ----
                     0x90..=0x9F => {
-                        let m = self.decode_modrm(bus);
+                        let m = self.decode_modrm_auto(bus, use_32addr);
                         let val: u8 = if self.cond(op2) { 1 } else { 0 };
                         self.write_rm8(bus, &m, val);
                     }
@@ -1203,7 +1529,7 @@ impl CpuBackend for Interpreter {
                     // ---- IMUL r, r/m, imm (0x0F 0x69/0x6B) ----
                     0x69 => {
                         // IMUL r32, r/m32, imm32
-                        let m = self.decode_modrm(bus);
+                        let m = self.decode_modrm_auto(bus, use_32addr);
                         let rm = self.read_rm(bus, &m, osize) as i64;
                         let imm = if osize == 4 {
                             self.fetch32(bus) as i32 as i64
@@ -1215,7 +1541,7 @@ impl CpuBackend for Interpreter {
                     }
                     0x6B => {
                         // IMUL r, r/m, imm8
-                        let m = self.decode_modrm(bus);
+                        let m = self.decode_modrm_auto(bus, use_32addr);
                         let rm = self.read_rm(bus, &m, osize) as i64;
                         let imm = self.fetch_s8(bus) as i64;
                         let result = (rm.wrapping_mul(imm)) as u32;
@@ -1224,7 +1550,7 @@ impl CpuBackend for Interpreter {
 
                     // ---- BT / BTS / BTR / BTC (0x0F 0xBA group) ----
                     0xBA => {
-                        let m = self.decode_modrm(bus);
+                        let m = self.decode_modrm_auto(bus, use_32addr);
                         let bit = self.fetch8(bus) as u32;
                         let val = self.read_rm(bus, &m, osize);
                         let bit_pos = bit & (if osize == 4 { 31 } else { 15 });
@@ -2068,5 +2394,127 @@ mod tests {
             0xF4,
         ]);
         assert_eq!(cpu.regs.gpr8(0), 1);
+    }
+
+    // ---- Phase 2c: protected-mode transition test ----
+
+    #[test]
+    fn protected_mode_flat_model() {
+        // This test sets up a GDT with a flat code and data segment, enters
+        // protected mode, loads segment registers, and executes 32-bit code
+        // that writes to memory using a 32-bit address.
+        let mut bus = MockBus::new(0x200000);
+
+        // GDT at 0x00000000 (base 0, limit will be set by LGDT).
+        // Entry 0: null descriptor (8 bytes of zeros).
+        // Entry 1: flat code segment (base=0, limit=0xFFFFF, G=1, D=1, type=0x9A).
+        // Entry 2: flat data segment (base=0, limit=0xFFFFF, G=1, D=1, type=0x92).
+        // Descriptor layout (8 bytes):
+        //   [limit_low(2), base_low(2), base_mid(1), access(1), flags+limit_high(1), base_high(1)]
+
+        // Entry 0 (null): all zeros — already zero.
+
+        // Entry 1 (code): base=0, limit=0xFFFFF, access=0x9A (present, DPL=0, code, readable)
+        //   flags=0xCF (G=1, D=1, upper limit nibble=0xF)
+        let gdt_base = 0u64;
+        // limit_low = 0xFFFF
+        bus.write16(gdt_base + 8, 0xFFFF);
+        // base_low = 0x0000
+        bus.write16(gdt_base + 10, 0x0000);
+        // base_mid = 0x00
+        bus.write8(gdt_base + 12, 0x00);
+        // access = 0x9A
+        bus.write8(gdt_base + 13, 0x9A);
+        // flags + limit_high = 0xCF (G=1, D/B=1, L=0, AVL=0, limit[19:16]=0xF)
+        bus.write8(gdt_base + 14, 0xCF);
+        // base_high = 0x00
+        bus.write8(gdt_base + 15, 0x00);
+
+        // Entry 2 (data): base=0, limit=0xFFFFF, access=0x92 (present, DPL=0, data, writable)
+        bus.write16(gdt_base + 16, 0xFFFF);
+        bus.write16(gdt_base + 18, 0x0000);
+        bus.write8(gdt_base + 20, 0x00);
+        bus.write8(gdt_base + 21, 0x92);
+        bus.write8(gdt_base + 22, 0xCF);
+        bus.write8(gdt_base + 23, 0x00);
+
+        // Program at 0x7C00:
+        // 1. LGDT [0x8000] — load the GDT register with base=0, limit=23.
+        // 2. MOV EAX, CR0 — read CR0
+        // 3. OR EAX, 1 — set PE bit
+        // 4. MOV CR0, EAX — enter protected mode
+        // 5. JMP 0x08:next — far jump to flush pipeline and load CS with selector 0x08
+        // 6. next: MOV AX, 0x10 — load data segment selector
+        // 7. MOV DS, AX — load DS with flat data segment
+        // 8. MOV ES, AX
+        // 9. MOV SS, AX
+        // 10. MOV ESP, 0x100000 — set up a stack
+        // 11. MOV dword [0x100000], 0xDEADBEEF — write to memory
+        // 12. HLT
+
+        // GDT descriptor at 0x8000: limit=23, base=0
+        bus.write16(0x8000, 23); // GDT limit (3 entries * 8 - 1 = 23)
+        bus.write32(0x8002, 0); // GDT base
+
+        let prog: &[u8] = &[
+            // LGDT [0x8000]
+            0x0F, 0x01, 0x16, 0x00, 0x80,
+            // MOV EAX, CR0
+            0x0F, 0x20, 0xC0,
+            // OR EAX, 1
+            0x66, 0x0D, 0x01, 0x00, 0x00, 0x00,
+            // MOV CR0, EAX (enter protected mode)
+            0x0F, 0x22, 0xC0,
+            // Far JMP 0x08:next — we need a far jump to load CS.
+            // The "next" label is at offset 22 (0x7C16) from 0x7C00.
+            // 0xEA 16 7C 08 00 — jmp 0x0008:0x7C16
+            0xEA, 0x16, 0x7C, 0x08, 0x00,
+            // next (offset 23 = 0x7C17): now in 32-bit protected mode.
+            // All instructions are now 32-bit by default (D=1 in the code seg).
+            // MOV AX, 0x10 — load data segment selector (0x10 = entry 2)
+            0x66, 0xB8, 0x10, 0x00, // 0x66 to use 16-bit operand in 32-bit mode
+            // MOV DS, AX
+            0x8E, 0xD8,
+            // MOV ES, AX
+            0x8E, 0xC0,
+            // MOV SS, AX
+            0x8E, 0xD0,
+            // MOV ESP, 0x100000
+            0xBC, 0x00, 0x00, 0x10, 0x00,
+            // MOV dword [0x100000], 0xDEADBEEF
+            // 0xC7 0x05 disp32 imm32: mov [disp32], imm32
+            0xC7, 0x05, 0x00, 0x00, 0x10, 0x00, 0xEF, 0xBE, 0xAD, 0xDE,
+            // HLT
+            0xF4,
+        ];
+        bus.write_bytes(0x7C00, prog);
+
+        let mut cpu = Interpreter::new();
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.set_gpr16(4, 0x7C00); // SP
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+
+        for _ in 0..1000 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                Ok(StopReason::Hlt) => break,
+                Err(e) => {
+                    panic!("CPU error at rip={:#06x}: {}", cpu.regs.rip, e);
+                }
+            }
+        }
+
+        // Verify: protected mode is on.
+        assert!(cpu.regs.protected_mode(), "should be in protected mode");
+        // Verify: CS selector is 0x08.
+        assert_eq!(cpu.regs.seg.cs, 0x08, "CS should be selector 0x08");
+        // Verify: DS selector is 0x10.
+        assert_eq!(cpu.regs.seg.ds, 0x10, "DS should be selector 0x10");
+        // Verify: the flat data segment has base=0.
+        assert_eq!(cpu.regs.seg_cache.ds.base, 0);
+        // Verify: memory was written at 0x100000.
+        assert_eq!(bus.read32(0x100000), 0xDEADBEEF, "memory write should work");
     }
 }

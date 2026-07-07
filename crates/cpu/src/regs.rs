@@ -39,6 +39,61 @@ pub const CR0_NW: u32 = 1 << 29; // Not write-through
 pub const CR0_CD: u32 = 1 << 30; // Cache disable
 pub const CR0_PG: u32 = 1 << 31; // Paging enable
 
+/// Cached segment descriptor (loaded from GDT/LDT in protected mode).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct SegCache {
+    /// Base address of the segment.
+    pub base: u32,
+    /// Limit of the segment (before scaling by granularity).
+    pub raw_limit: u32,
+    /// Access rights byte (attributes).
+    pub access: u8,
+    /// Flags byte (granularity, default operand size, etc.).
+    pub flags: u8,
+    /// Whether this cache is valid (loaded from a descriptor).
+    pub valid: bool,
+    /// The selector that was loaded (includes RPL and TI bits).
+    pub selector: u16,
+}
+
+impl SegCache {
+    /// Effective limit after granularity scaling.
+    pub fn limit(&self) -> u32 {
+        if self.flags & 0x08 != 0 {
+            // 4K granularity: limit = raw_limit << 12 | 0xFFF
+            (self.raw_limit << 12) | 0xFFF
+        } else {
+            self.raw_limit
+        }
+    }
+
+    /// DPL (descriptor privilege level) from the access byte.
+    pub fn dpl(&self) -> u8 {
+        (self.access >> 5) & 3
+    }
+
+    /// True if this is a code segment.
+    pub fn is_code(&self) -> bool {
+        self.access & 0x08 != 0
+    }
+
+    /// True if the segment is writable.
+    pub fn is_writable(&self) -> bool {
+        // For both code and data segments, bit 1 of the access byte is the
+        // writable/write bit.
+        self.access & 0x02 != 0
+    }
+
+    /// True if the segment is readable.
+    pub fn is_readable(&self) -> bool {
+        if self.is_code() {
+            self.access & 0x02 != 0 || self.access & 0x08 != 0
+        } else {
+            true // data segments are always readable
+        }
+    }
+}
+
 /// Segment registers, by index (0=ES,1=CS,2=SS,3=DS,4=FS,5=GS).
 #[derive(Clone, Copy, Default, Debug)]
 pub struct SegRegs {
@@ -48,6 +103,17 @@ pub struct SegRegs {
     pub ds: u16,
     pub fs: u16,
     pub gs: u16,
+}
+
+/// Cached descriptors for all 6 segment registers (indexed same as SegRegs).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct SegCaches {
+    pub es: SegCache,
+    pub cs: SegCache,
+    pub ss: SegCache,
+    pub ds: SegCache,
+    pub fs: SegCache,
+    pub gs: SegCache,
 }
 
 /// The architectural register file.
@@ -64,6 +130,8 @@ pub struct Regs {
     pub rip: u64,
     pub rflags: u64,
     pub seg: SegRegs,
+    /// Cached segment descriptors for protected mode.
+    pub seg_cache: SegCaches,
     // Control registers (Phase 2: protected mode + paging).
     pub cr0: u32,
     pub cr2: u32,
@@ -95,6 +163,7 @@ impl Default for Regs {
             rip: 0,
             rflags: 0x0002,
             seg: SegRegs::default(),
+            seg_cache: SegCaches::default(),
             cr0: 0,
             cr2: 0,
             cr3: 0,
@@ -204,6 +273,61 @@ impl Regs {
             4 => self.seg.fs = v,
             5 => self.seg.gs = v,
             _ => unreachable!(),
+        }
+    }
+
+    // ---- segment descriptor cache (protected mode) ----
+    pub fn seg_cache(&self, i: u8) -> &SegCache {
+        match i & 7 {
+            0 => &self.seg_cache.es,
+            1 => &self.seg_cache.cs,
+            2 => &self.seg_cache.ss,
+            3 => &self.seg_cache.ds,
+            4 => &self.seg_cache.fs,
+            5 => &self.seg_cache.gs,
+            _ => unreachable!(),
+        }
+    }
+    pub fn seg_cache_mut(&mut self, i: u8) -> &mut SegCache {
+        match i & 7 {
+            0 => &mut self.seg_cache.es,
+            1 => &mut self.seg_cache.cs,
+            2 => &mut self.seg_cache.ss,
+            3 => &mut self.seg_cache.ds,
+            4 => &mut self.seg_cache.fs,
+            5 => &mut self.seg_cache.gs,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Current privilege level (CPL = DPL of the CS cache, or 0 in real mode).
+    pub fn cpl(&self) -> u8 {
+        if self.protected_mode() {
+            self.seg_cache(1).dpl()
+        } else {
+            0
+        }
+    }
+
+    /// Linear address for a segment:offset in protected mode (base + offset)
+    /// or real mode (seg << 4 + offset). The offset is 32-bit for protected
+    /// mode and 16-bit for real mode.
+    pub fn lin16(&self, seg: u8, off: u16) -> u64 {
+        if self.protected_mode() {
+            let cache = self.seg_cache(seg);
+            (cache.base.wrapping_add(off as u32)) as u64
+        } else {
+            ((self.sreg(seg) as u64) << 4) + off as u64
+        }
+    }
+    pub fn lin32(&self, seg: u8, off: u32) -> u64 {
+        if self.protected_mode() {
+            let cache = self.seg_cache(seg);
+            cache.base.wrapping_add(off) as u64
+        } else {
+            // Real mode: seg << 4 + off (equivalent to base=seg<<4 when cache
+            // is invalid, but we use the explicit formula for clarity).
+            ((self.sreg(seg) as u64) << 4) + off as u64
         }
     }
 

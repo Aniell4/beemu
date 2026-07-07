@@ -34,6 +34,10 @@ pub struct Modrm16Full {
     pub base_hi: Reg,
     pub base_lo: Reg,
     pub disp: i16,
+    /// Pre-computed 32-bit effective address (set when decoded from a 32-bit
+    /// ModR/M via `decode_modrm_auto`). When `Some`, this is used instead of
+    /// `base_hi`/`base_lo`/`disp` for memory access.
+    pub eff_addr32: Option<u32>,
 }
 
 impl Modrm16Full {
@@ -53,6 +57,7 @@ impl Modrm16Full {
                 base_hi: Reg::None,
                 base_lo: Reg::None,
                 disp: 0,
+                eff_addr32: None,
             };
         }
 
@@ -96,6 +101,7 @@ impl Modrm16Full {
             base_hi: pair.0,
             base_lo: pair.1,
             disp,
+            eff_addr32: None,
         }
     }
 
