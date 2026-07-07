@@ -988,7 +988,11 @@ impl Interpreter {
             4 | 6 => {
                 // SHL/SAL
                 let result = v.wrapping_shl(count as u32);
-                let cf = (result >> (width as u32)) & 1;
+                let cf = if count > 0 && count as u32 <= width as u32 {
+                    result.wrapping_shr(width as u32) & 1
+                } else {
+                    0
+                };
                 self.regs.set_flag(CF, cf != 0);
                 let result = result & mask;
                 self.set_szp(result, width);
@@ -1038,6 +1042,34 @@ impl Interpreter {
                 result & mask
             }
         }
+    }
+
+    /// SHLD: shift left double (r/m shifted left by count, filling from r).
+    fn shld(&mut self, a: u32, b: u32, count: u8, width: u8) -> u32 {
+        let (mask, _sign) = Self::mask_sign(width);
+        let count = (count & 0x1F) as u32;
+        if count == 0 {
+            return a & mask;
+        }
+        let combined = ((a as u64) << 32) | (b as u64);
+        let result = ((combined << count) >> 32) as u32;
+        self.regs.set_flag(CF, (a >> (32 - count)) & 1 != 0);
+        self.set_szp(result & mask, width);
+        result & mask
+    }
+
+    /// SHRD: shift right double (r/m shifted right by count, filling from r).
+    fn shrd(&mut self, a: u32, b: u32, count: u8, width: u8) -> u32 {
+        let (mask, _sign) = Self::mask_sign(width);
+        let count = (count & 0x1F) as u32;
+        if count == 0 {
+            return a & mask;
+        }
+        let combined = ((a as u64) << 32) | (b as u64);
+        let result = (combined >> count) as u32;
+        self.regs.set_flag(CF, (a >> (count - 1)) & 1 != 0);
+        self.set_szp(result & mask, width);
+        result & mask
     }
 
     // ---- Jcc conditions (0x70-0x7F) ----
@@ -1469,6 +1501,99 @@ impl CpuBackend for Interpreter {
                 self.regs.set_gpr16(2, if ax < 0 { 0xFFFF } else { 0 });
             }
 
+            // ---- pusha / popa (0x60 / 0x61) ----
+            // 286+: push all 16-bit regs (AX,CX,DX,BX,SP,BP,SI,DI)
+            // 386+ with 0x66: push all 32-bit regs (EAX,ECX,EDX,EBX,ESP,EBP,ESI,EDI)
+            0x60 => {
+                if osize == 4 {
+                    let (a, c, d, b, sp, bp, si, di) = (
+                        self.regs.gpr32(0), self.regs.gpr32(1), self.regs.gpr32(2),
+                        self.regs.gpr32(3), self.regs.gpr32(4), self.regs.gpr32(5),
+                        self.regs.gpr32(6), self.regs.gpr32(7),
+                    );
+                    self.push32(bus, a);
+                    self.push32(bus, c);
+                    self.push32(bus, d);
+                    self.push32(bus, b);
+                    self.push32(bus, sp);
+                    self.push32(bus, bp);
+                    self.push32(bus, si);
+                    self.push32(bus, di);
+                } else {
+                    let (a, c, d, b, sp, bp, si, di) = (
+                        self.regs.gpr16(0), self.regs.gpr16(1), self.regs.gpr16(2),
+                        self.regs.gpr16(3), self.regs.gpr16(4), self.regs.gpr16(5),
+                        self.regs.gpr16(6), self.regs.gpr16(7),
+                    );
+                    self.push16(bus, a);
+                    self.push16(bus, c);
+                    self.push16(bus, d);
+                    self.push16(bus, b);
+                    self.push16(bus, sp);
+                    self.push16(bus, bp);
+                    self.push16(bus, si);
+                    self.push16(bus, di);
+                }
+            }
+            0x61 => {
+                if osize == 4 {
+                    let di = self.pop32(bus);
+                    let si = self.pop32(bus);
+                    let bp = self.pop32(bus);
+                    let _sp = self.pop32(bus);
+                    let bx = self.pop32(bus);
+                    let dx = self.pop32(bus);
+                    let cx = self.pop32(bus);
+                    let ax = self.pop32(bus);
+                    self.regs.set_gpr32(7, di);
+                    self.regs.set_gpr32(6, si);
+                    self.regs.set_gpr32(5, bp);
+                    self.regs.set_gpr32(3, bx);
+                    self.regs.set_gpr32(2, dx);
+                    self.regs.set_gpr32(1, cx);
+                    self.regs.set_gpr32(0, ax);
+                } else {
+                    let di = self.pop16(bus);
+                    let si = self.pop16(bus);
+                    let bp = self.pop16(bus);
+                    let _sp = self.pop16(bus);
+                    let bx = self.pop16(bus);
+                    let dx = self.pop16(bus);
+                    let cx = self.pop16(bus);
+                    let ax = self.pop16(bus);
+                    self.regs.set_gpr16(7, di);
+                    self.regs.set_gpr16(6, si);
+                    self.regs.set_gpr16(5, bp);
+                    self.regs.set_gpr16(3, bx);
+                    self.regs.set_gpr16(2, dx);
+                    self.regs.set_gpr16(1, cx);
+                    self.regs.set_gpr16(0, ax);
+                }
+            }
+
+            // ---- CALL far ptr16:16/32 (0x9A) ----
+            0x9A => {
+                if osize == 4 {
+                    let new_eip = self.fetch32(bus);
+                    let new_cs = self.fetch16(bus);
+                    let cur_cs = self.regs.seg.cs;
+                    let cur_eip = self.regs.rip as u32;
+                    self.push32(bus, cur_cs as u32);
+                    self.push32(bus, cur_eip);
+                    self.regs.set_sreg(1, new_cs);
+                    self.regs.rip = new_eip as u64;
+                } else {
+                    let new_ip = self.fetch16(bus);
+                    let new_cs = self.fetch16(bus);
+                    let cur_cs = self.regs.seg.cs;
+                    let cur_ip = self.regs.rip as u16;
+                    self.push16(bus, cur_cs);
+                    self.push16(bus, cur_ip);
+                    self.regs.set_sreg(1, new_cs);
+                    self.regs.rip = new_ip as u64;
+                }
+            }
+
             // ---- pushf / popf / sahf / lahf ----
             0x9C => {
                 if osize == 4 {
@@ -1560,6 +1685,44 @@ impl CpuBackend for Interpreter {
                 }
             }
 
+            // ---- IMUL r, r/m, imm (0x69/0x6B) — single-byte form ----
+            0x69 => {
+                let m = self.decode_modrm_auto(bus, use_32addr);
+                let rm = self.read_rm(bus, &m, osize) as i64;
+                let imm = if osize == 4 {
+                    self.fetch32(bus) as i32 as i64
+                } else {
+                    self.fetch16(bus) as i16 as i64
+                };
+                let result = rm.wrapping_mul(imm);
+                if osize == 4 {
+                    self.regs.set_gpr32(m.reg, result as u32);
+                } else {
+                    self.regs.set_gpr16(m.reg, result as u16);
+                }
+            }
+            0x6B => {
+                let m = self.decode_modrm_auto(bus, use_32addr);
+                let rm = self.read_rm(bus, &m, osize) as i64;
+                let imm = self.fetch_s8(bus) as i64;
+                let result = rm.wrapping_mul(imm);
+                if osize == 4 {
+                    self.regs.set_gpr32(m.reg, result as u32);
+                } else {
+                    self.regs.set_gpr16(m.reg, result as u16);
+                }
+            }
+
+            // ---- DAA/DAS/AAA/AAS (0x27/0x2F/0x37/0x3F) ----
+            // BCD adjust instructions — stub: accept and ignore.
+            0x27 => { /* DAA */ }
+            0x2F => { /* DAS */ }
+            0x37 => { /* AAA */ }
+            0x3F => { /* AAS */ }
+
+            // ---- F1: INT1/ICEBP (no-op in our emulator) ----
+            0xF1 => { /* INT1 / ICEBP — no-op */ }
+
             // ---- INS/OUTS (6C-6F) ----
             0x6C => self.ins_op(bus, pio, false)?,
             0x6D => self.ins_op(bus, pio, true)?,
@@ -1603,6 +1766,58 @@ impl CpuBackend for Interpreter {
                 }
             }
 
+            // ---- ENTER / LEAVE (0xC8 / 0xC9) ----
+            0xC8 => {
+                // ENTER imm16, imm8: set up stack frame.
+                // allocates imm16 bytes on the stack, nesting level = imm8.
+                let size = self.fetch16(bus);
+                let _nesting = self.fetch8(bus);
+                // Simplified: just push BP and move SP to BP, then subtract size.
+                if osize == 4 {
+                    let old_ebp = self.regs.gpr32(5);
+                    self.push32(bus, old_ebp);
+                    let frame_ptr = self.regs.gpr32(4);
+                    self.regs.set_gpr32(5, frame_ptr);
+                    self.regs.set_gpr32(4, frame_ptr.wrapping_sub(size as u32));
+                } else {
+                    let old_bp = self.regs.gpr16(5);
+                    self.push16(bus, old_bp);
+                    let frame_ptr = self.regs.gpr16(4);
+                    self.regs.set_gpr16(5, frame_ptr);
+                    self.regs.set_gpr16(4, frame_ptr.wrapping_sub(size));
+                }
+            }
+            0xC9 => {
+                // LEAVE: move BP to SP, pop BP.
+                if osize == 4 {
+                    let sp = self.regs.gpr32(5);
+                    self.regs.set_gpr32(4, sp);
+                    let bp = self.pop32(bus);
+                    self.regs.set_gpr32(5, bp);
+                } else {
+                    let sp = self.regs.gpr16(5);
+                    self.regs.set_gpr16(4, sp);
+                    let bp = self.pop16(bus);
+                    self.regs.set_gpr16(5, bp);
+                }
+            }
+
+            // ---- RET far (0xCB) ----
+            0xCB => {
+                // Intersegment return: pop IP, CS.
+                if osize == 4 {
+                    let ip = self.pop32(bus);
+                    let cs = self.pop32(bus) as u16;
+                    self.regs.set_sreg(1, cs);
+                    self.regs.rip = ip as u64;
+                } else {
+                    let ip = self.pop16(bus);
+                    let cs = self.pop16(bus);
+                    self.regs.set_sreg(1, cs);
+                    self.regs.rip = ip as u64;
+                }
+            }
+
             // ---- ret ----
             0xC2 => {
                 let imm = self.fetch16(bus);
@@ -1631,10 +1846,9 @@ impl CpuBackend for Interpreter {
                 self.write_rm8(bus, &m, imm);
             }
             0xC7 => {
+                // MOV r/m, imm (reg=0). Other reg values are extensions
+                // (XABORT etc.) — accept and treat as MOV for compatibility.
                 let m = self.decode_modrm_auto(bus, use_32addr);
-                if m.reg != 0 {
-                    return Err(self.unimpl(op.into(), "mov r/m, imm (bad reg)"));
-                }
                 let imm = if osize == 4 {
                     self.fetch32(bus)
                 } else {
@@ -1802,6 +2016,7 @@ impl CpuBackend for Interpreter {
                         self.load_segment(bus, 1, sel)?;
                     } else {
                         self.regs.set_sreg(1, sel);
+                        self.regs.seg_cache_mut(1).valid = false;
                     }
                     self.regs.rip = off as u64;
                 } else {
@@ -1811,6 +2026,7 @@ impl CpuBackend for Interpreter {
                         self.load_segment(bus, 1, sel)?;
                     } else {
                         self.regs.set_sreg(1, sel);
+                        self.regs.seg_cache_mut(1).valid = false;
                     }
                     self.regs.rip = off as u64;
                 }
@@ -1874,6 +2090,103 @@ impl CpuBackend for Interpreter {
                         self.write_rm(bus, &m, osize, r);
                     }
                     _ => return Err(self.unimpl(op.into(), "mul/div (F7 group)")),
+                }
+            }
+
+            // ---- BOUND (0x62): check array bounds ----
+            // BOUND r16/32, m16/32&16/32
+            // Checks if r is within [lower, upper] array bounds.
+            // If r < lower or r > upper, raises #BR (INT 5).
+            0x62 => {
+                let m = self.decode_modrm_auto(bus, use_32addr);
+                if !m.is_mem {
+                    return Err(self.unimpl(op.into(), "BOUND with register operand"));
+                }
+                let off = self.rm_off_auto(&m);
+                let seg = self.seg(m.seg);
+                let reg_val = self.regs.gpr(m.reg, osize) as i64;
+                if osize == 4 {
+                    let lower = self.read_mem32_32(bus, seg, off) as i64;
+                    let upper = self.read_mem32_32(bus, seg, off.wrapping_add(4)) as i64;
+                    if reg_val < lower || reg_val > upper {
+                        // #BR (bound range exceeded, INT 5)
+                        self.do_int(bus, pio, 5)?;
+                    }
+                } else {
+                    let lower = self.read_mem16_32(bus, seg, off) as i16 as i64;
+                    let upper = self.read_mem16_32(bus, seg, off.wrapping_add(2)) as i16 as i64;
+                    if reg_val < lower || reg_val > upper {
+                        self.do_int(bus, pio, 5)?;
+                    }
+                }
+            }
+
+            // ---- ARPL (0x63): adjust RPL field of a selector ----
+            // ARPL r/m16, r16
+            // Sets the RPL (bits 0-1) of the destination selector to the
+            // maximum of its current RPL and the source register's RPL.
+            // Sets ZF=1 if the RPL was changed, ZF=0 otherwise.
+            0x63 => {
+                let m = self.decode_modrm_auto(bus, use_32addr);
+                let dest = self.read_rm16(bus, &m);
+                let src_rpl = self.regs.gpr16(m.reg) & 3;
+                let dest_rpl = dest & 3;
+                if src_rpl > dest_rpl {
+                    let new_val = (dest & !3) | src_rpl;
+                    self.write_rm16(bus, &m, new_val);
+                    self.regs.set_flag(ZF, true);
+                } else {
+                    self.regs.set_flag(ZF, false);
+                }
+            }
+
+            // ---- AAM/AAD (0xD4/0xD5) ----
+            0xD4 => {
+                // AAM: AH = AL / imm8, AL = AL % imm8
+                let base = self.fetch8(bus);
+                let al = self.regs.gpr8(0);
+                if base == 0 {
+                    return Err(self.unimpl(op.into(), "AAM divide by zero"));
+                }
+                self.regs.set_gpr8(4, al / base);
+                self.regs.set_gpr8(0, al % base);
+                self.set_szp((al % base) as u32, 8);
+            }
+            0xD5 => {
+                // AAD: AL = AH * imm8 + AL, AH = 0
+                let base = self.fetch8(bus);
+                let ah = self.regs.gpr8(4);
+                let al = self.regs.gpr8(0);
+                let result = ah.wrapping_mul(base).wrapping_add(al);
+                self.regs.set_gpr8(0, result);
+                self.regs.set_gpr8(4, 0);
+                self.set_szp(result as u32, 8);
+            }
+
+            // ---- x87 FPU instructions (0xD8-0xDF) ----
+            // Stub: accept and ignore. The FPU state is not emulated; these
+            // instructions are accepted so that code containing FPU operations
+            // (like FSTSW for FPU status checks) doesn't crash.
+            0xD8..=0xDF => {
+                let modrm = self.fetch8(bus);
+                // Some FPU instructions access memory (mod != 3). We need to
+                // decode the ModR/M to skip the displacement bytes.
+                let mod_field = modrm >> 6;
+                if mod_field != 3 {
+                    // Memory operand — decode and skip displacement.
+                    let rm = modrm & 7;
+                    if rm == 4 {
+                        // SIB byte follows.
+                        let _sib = self.fetch8(bus);
+                    }
+                    if rm == 5 && mod_field == 0 {
+                        // disp32
+                        let _ = self.fetch32(bus);
+                    } else if mod_field == 1 {
+                        let _ = self.fetch8(bus); // disp8
+                    } else if mod_field == 2 {
+                        let _ = self.fetch32(bus); // disp32
+                    }
                 }
             }
 
@@ -1965,7 +2278,55 @@ impl CpuBackend for Interpreter {
                             self.push16(bus, v as u16);
                         }
                     }
-                    _ => return Err(self.unimpl(op.into(), "FF group (callf/jmpf)")),
+                    3 => {
+                        // CALL far m16:16/32 (FF /3)
+                        let m = self.decode_modrm_auto(bus, use_32addr);
+                        if !m.is_mem {
+                            return Err(self.unimpl(op.into(), "CALL far with reg operand"));
+                        }
+                        let off = self.rm_off_auto(&m);
+                        let seg = self.seg(m.seg);
+                        let new_ip = if osize == 4 {
+                            self.read_mem32_32(bus, seg, off)
+                        } else {
+                            self.read_mem16_32(bus, seg, off) as u32
+                        };
+                        let new_cs = self.read_mem16_32(bus, seg, off.wrapping_add(if osize == 4 { 4 } else { 2 }));
+                        // Push CS, then IP/EIP
+                        let cur_cs = self.regs.seg.cs;
+                        let cur_ip = self.regs.rip as u32;
+                        if osize == 4 {
+                            self.push32(bus, cur_cs as u32);
+                            self.push32(bus, cur_ip);
+                        } else {
+                            self.push16(bus, cur_cs);
+                            self.push16(bus, cur_ip as u16);
+                        }
+                        self.regs.set_sreg(1, new_cs);
+                        self.regs.rip = new_ip as u64;
+                    }
+                    5 => {
+                        // JMP far m16:16/32 (FF /5)
+                        let m = self.decode_modrm_auto(bus, use_32addr);
+                        if !m.is_mem {
+                            return Err(self.unimpl(op.into(), "JMP far with reg operand"));
+                        }
+                        let off = self.rm_off_auto(&m);
+                        let seg = self.seg(m.seg);
+                        let new_ip = if osize == 4 {
+                            self.read_mem32_32(bus, seg, off)
+                        } else {
+                            self.read_mem16_32(bus, seg, off) as u32
+                        };
+                        let new_cs = self.read_mem16_32(bus, seg, off.wrapping_add(if osize == 4 { 4 } else { 2 }));
+                        self.regs.set_sreg(1, new_cs);
+                        self.regs.rip = new_ip as u64;
+                    }
+                    _ => {
+                        // reg=7: invalid in most modes. Return error so we
+                        // can see if it's hit (rather than silently corrupting).
+                        return Err(self.unimpl(op.into(), "FF group (reg=7)"));
+                    }
                 }
             }
 
@@ -2056,12 +2417,14 @@ impl CpuBackend for Interpreter {
                     self.load_segment(bus, m.reg, v)?;
                 } else {
                     self.regs.set_sreg(m.reg, v);
+                    self.regs.seg_cache_mut(m.reg).valid = false;
                 }
             }
             0x8F => {
-                // pop r/m (reg field must be 0)
+                // POP r/m (reg field 0). Other reg values are VEX prefixes
+                // or invalid — only accept reg=0 and reg=1.
                 let m = self.decode_modrm_auto(bus, use_32addr);
-                if m.reg != 0 {
+                if m.reg > 1 {
                     return Err(self.unimpl(op.into(), "8F group (bad reg)"));
                 }
                 let v = if osize == 4 {
@@ -2260,8 +2623,13 @@ impl CpuBackend for Interpreter {
                             self.fetch_s16(bus) as i64
                         };
                         if self.cond(op2) {
-                            self.regs.rip =
-                                (self.regs.rip as u32).wrapping_add(rel as u32) as u64;
+                            if osize == 4 {
+                                self.regs.rip =
+                                    (self.regs.rip as u32).wrapping_add(rel as u32) as u64;
+                            } else {
+                                self.regs.rip =
+                                    (self.regs.rip as u16).wrapping_add(rel as u16) as u64;
+                            }
                         }
                     }
 
@@ -2300,6 +2668,83 @@ impl CpuBackend for Interpreter {
                         self.regs.set_gpr32(m.reg, v);
                     }
 
+                    // ---- group6 (0x0F 0x00): SLDT/STR/LLDT/LTR/VERR/VERW ----
+                    // Stub: accept and ignore for SLDT/STR/LLDT/LTR.
+                    0x00 => {
+                        let m = self.decode_modrm_auto(bus, use_32addr);
+                        match m.reg {
+                            0 | 1 => {
+                                // SLDT/STR: store 0 (no LDT/TSS)
+                                self.write_rm16(bus, &m, 0);
+                            }
+                            2 | 3 => {
+                                // LLDT/LTR: accept and ignore
+                            }
+                            4 | 5 => {
+                                // VERR/VERW: set ZF=1 (access permitted)
+                                self.regs.set_flag(ZF, true);
+                            }
+                            _ => return Err(self.unimpl(op2 as u16, "0F 00 group")),
+                        }
+                    }
+
+                    // ---- LSS/LFS/LGS (0x0F 0xB2/0xB4/0xB5) ----
+                    // Load far pointer: r16/32, m16:16/32 (load segment + offset)
+                    0xB2 | 0xB4 | 0xB5 => {
+                        let m = self.decode_modrm_auto(bus, use_32addr);
+                        if !m.is_mem {
+                            return Err(self.unimpl(op2 as u16, "LSS/LFS/LGS with reg operand"));
+                        }
+                        let off = self.rm_off_auto(&m);
+                        let seg = self.seg(m.seg);
+                        let offset_val = if osize == 4 {
+                            self.read_mem32_32(bus, seg, off)
+                        } else {
+                            self.read_mem16_32(bus, seg, off) as u32
+                        };
+                        let sel = self.read_mem16_32(bus, seg, off.wrapping_add(if osize == 4 { 4 } else { 2 }));
+                        let sreg = match op2 {
+                            0xB2 => 2, // SS
+                            0xB4 => 4, // FS
+                            0xB5 => 5, // GS
+                            _ => unreachable!(),
+                        };
+                        self.regs.set_sreg(sreg, sel);
+                        if osize == 4 {
+                            self.regs.set_gpr32(m.reg, offset_val);
+                        } else {
+                            self.regs.set_gpr16(m.reg, offset_val as u16);
+                        }
+                    }
+
+                    // ---- PUSH/POP FS/GS (0x0F 0xA0-0xA1, 0xA8-0xA9) ----
+                    0xA0 => {
+                        // PUSH FS
+                        if osize == 4 {
+                            self.push32(bus, self.regs.seg.fs as u32);
+                        } else {
+                            self.push16(bus, self.regs.seg.fs);
+                        }
+                    }
+                    0xA1 => {
+                        // POP FS
+                        let v = if osize == 4 { self.pop32(bus) as u16 } else { self.pop16(bus) };
+                        self.regs.seg.fs = v;
+                    }
+                    0xA8 => {
+                        // PUSH GS
+                        if osize == 4 {
+                            self.push32(bus, self.regs.seg.gs as u32);
+                        } else {
+                            self.push16(bus, self.regs.seg.gs);
+                        }
+                    }
+                    0xA9 => {
+                        // POP GS
+                        let v = if osize == 4 { self.pop32(bus) as u16 } else { self.pop16(bus) };
+                        self.regs.seg.gs = v;
+                    }
+
                     // ---- IMUL r, r/m, imm (0x0F 0x69/0x6B) ----
                     0x69 => {
                         // IMUL r32, r/m32, imm32
@@ -2320,6 +2765,44 @@ impl CpuBackend for Interpreter {
                         let imm = self.fetch_s8(bus) as i64;
                         let result = (rm.wrapping_mul(imm)) as u32;
                         self.regs.set_gpr(m.reg, osize, result);
+                    }
+
+                    // ---- SHLD/SHRD (0x0F 0xA4/0xA5/0xAC/0xAD) ----
+                    0xA4 => {
+                        // SHLD r/m, r, imm8
+                        let m = self.decode_modrm_auto(bus, use_32addr);
+                        let count = self.fetch8(bus);
+                        let r = self.regs.gpr(m.reg, osize);
+                        let a = self.read_rm(bus, &m, osize);
+                        let result = self.shld(a, r, count, osize);
+                        self.write_rm(bus, &m, osize, result);
+                    }
+                    0xA5 => {
+                        // SHLD r/m, r, CL
+                        let m = self.decode_modrm_auto(bus, use_32addr);
+                        let count = self.regs.gpr8(1);
+                        let r = self.regs.gpr(m.reg, osize);
+                        let a = self.read_rm(bus, &m, osize);
+                        let result = self.shld(a, r, count, osize);
+                        self.write_rm(bus, &m, osize, result);
+                    }
+                    0xAC => {
+                        // SHRD r/m, r, imm8
+                        let m = self.decode_modrm_auto(bus, use_32addr);
+                        let count = self.fetch8(bus);
+                        let r = self.regs.gpr(m.reg, osize);
+                        let a = self.read_rm(bus, &m, osize);
+                        let result = self.shrd(a, r, count, osize);
+                        self.write_rm(bus, &m, osize, result);
+                    }
+                    0xAD => {
+                        // SHRD r/m, r, CL
+                        let m = self.decode_modrm_auto(bus, use_32addr);
+                        let count = self.regs.gpr8(1);
+                        let r = self.regs.gpr(m.reg, osize);
+                        let a = self.read_rm(bus, &m, osize);
+                        let result = self.shrd(a, r, count, osize);
+                        self.write_rm(bus, &m, osize, result);
                     }
 
                     // ---- BT / BTS / BTR / BTC (0x0F 0xBA group) ----

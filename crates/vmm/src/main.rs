@@ -131,38 +131,73 @@ fn main() {
     let mut cpu = Interpreter::new();
 
     if booting_disk {
-        // Boot from disk: read the first 512-byte sector (MBR) from the
-        // IDE controller into memory at 0x7C00, then start executing.
-        // The IDE controller already has the disk data; we read sector 0
-        // directly from the backing store.
-        let ide_ref = ide.borrow();
-        // Read sector 0 from the IDE controller's backing disk.
-        // We access the disk via the controller's internal data.
-        // Actually, IdeController doesn't expose the disk directly.
-        // Let's just read the first 512 bytes from the disk data via
-        // the ATA PIO protocol by manually issuing commands.
-        // Simpler: load the MBR from the disk image directly into RAM.
-        // Since we loaded the disk into IdeController::primary(disk_data),
-        // and disk_data was consumed, we need a different approach.
-        // Let's re-read the file for the MBR.
-        drop(ide_ref);
-        // Read the MBR sector from the file.
-        if let Ok(mbr_data) = std::fs::read(disk_path.unwrap()) {
-            if mbr_data.len() >= 512 {
-                bus.load_ram(MBR_LOAD, &mbr_data[..512]);
-                println!("beemu: MBR loaded from disk sector 0");
-            } else {
-                eprintln!("beemu: disk image too small for MBR");
-                std::process::exit(1);
+        // Detect ISO 9660 images (El Torito boot) vs raw disk images.
+        let disk_file = std::fs::read(disk_path.unwrap()).unwrap();
+        let is_iso = disk_file.len() >= 0x8801
+            && &disk_file[0x8001..0x8006] == b"CD001";
+
+        let boot_code: Vec<u8> = if is_iso {
+            println!("beemu: ISO 9660 image detected, parsing El Torito boot record");
+            // Read the El Torito Boot Record Volume Descriptor at sector 17 (offset 0x8800).
+            // The boot catalog sector is at offset 0x47 in the boot record.
+            let boot_catalog_sector =
+                u32::from_le_bytes(disk_file[0x8800 + 0x47..0x8800 + 0x4B].try_into().unwrap());
+            let cat_off = boot_catalog_sector as usize * 0x800;
+            // The initial/default boot entry is at offset 0x20 in the boot catalog.
+            let init_off = cat_off + 0x20;
+            let boot_image_sector =
+                u32::from_le_bytes(disk_file[init_off + 0x08..init_off + 0x0C].try_into().unwrap());
+            let boot_image_sectors =
+                u16::from_le_bytes(disk_file[init_off + 0x06..init_off + 0x08].try_into().unwrap());
+            // The size is in 512-byte sectors. For ISO, the boot image data
+            // starts at the given ISO sector (2048 bytes each).
+            let bi_off = boot_image_sector as usize * 0x800;
+            // Load enough sectors to cover the boot image. For isolinux,
+            // the BIOS loads the specified number of 512-byte sectors.
+            let load_size = (boot_image_sectors as usize * 512).min(0x8000); // cap at 32KB
+            // But the data in the ISO is in 2048-byte sectors. We need to
+            // read from the ISO's 2048-byte sectors and extract 512-byte
+            // virtual sectors.
+            let mut boot_data = Vec::with_capacity(load_size);
+            let mut remaining = load_size;
+            let mut iso_offset = bi_off;
+            while remaining > 0 && iso_offset < disk_file.len() {
+                let chunk_end = (iso_offset + 0x800).min(disk_file.len());
+                let chunk = &disk_file[iso_offset..chunk_end];
+                let take = chunk.len().min(remaining);
+                boot_data.extend_from_slice(&chunk[..take]);
+                remaining -= take;
+                iso_offset += 0x800;
             }
+            println!(
+                "beemu: El Torito boot image at ISO sector {}, {} bytes loaded",
+                boot_image_sector, boot_data.len()
+            );
+            boot_data
+        } else {
+            // Raw disk image: load the first 512 bytes (MBR).
+            println!("beemu: raw disk image, loading MBR from sector 0");
+            disk_file[..512.min(disk_file.len())].to_vec()
+        };
+
+        if boot_code.len() < 512 {
+            eprintln!("beemu: boot code too small ({} bytes)", boot_code.len());
+            std::process::exit(1);
         }
-        // Set real-mode entry state.
+
+        // Load the boot code into memory at 0x7C00.
+        let load_len = boot_code.len().min(0x8000); // cap at 32KB
+        bus.load_ram(MBR_LOAD, &boot_code[..load_len]);
+
+        // Set real-mode entry state (BIOS standard).
         cpu.regs.seg.cs = 0;
         cpu.regs.rip = MBR_LOAD;
         cpu.regs.seg.ds = 0;
         cpu.regs.seg.es = 0;
         cpu.regs.seg.ss = 0;
         cpu.regs.set_gpr16(4, 0x7C00); // SP
+        // DL = boot drive number (0x80 for first disk, 0xE0 for CD).
+        cpu.regs.set_gpr8(2, if is_iso { 0xE0 } else { 0x80 });
     } else {
         // Boot the built-in Phase 3 kernel.
         assert!(PHASE3_MBR.len() == 512, "built-in MBR must be 512 bytes");
@@ -184,9 +219,15 @@ fn main() {
         cpu.regs.set_gpr16(4, 0x7C00); // SP
     }
 
-    // Install BIOS services (INT 10h, INT 16h, INT 15h E820, IRQs).
+    // Install BIOS services (INT 10h, 11h, 12h, 13h, 15h, 16h, IRQs).
     let ram_size_for_bios = ram_size;
-    let bios = BiosServices::new(vga.clone(), kbc.clone(), pic.clone(), ram_size_for_bios);
+    let mut bios = BiosServices::new(vga.clone(), kbc.clone(), pic.clone(), ram_size_for_bios);
+    if booting_disk {
+        let disk_copy = std::fs::read(disk_path.unwrap()).unwrap_or_default();
+        let disk_is_iso = disk_copy.len() >= 0x8801
+            && &disk_copy[0x8001..0x8006] == b"CD001";
+        bios.set_disk(disk_copy, disk_is_iso);
+    }
     cpu.set_bios_handler(Rc::new(RefCell::new(bios)));
 
     let mut clock = VirtualClock::new();
@@ -253,6 +294,18 @@ fn main() {
                     halted = true;
                     break;
                 }
+
+                // Debug trace: log every instruction when BEEMU_TRACE is set.
+                if std::env::var("BEEMU_TRACE").is_ok() {
+                    let rip = cpu.regs().rip;
+                    
+                    let b0 = beemu_mem::Bus::read8(&bus, rip);
+                    let b1 = beemu_mem::Bus::read8(&bus, rip + 1);
+                    eprintln!("TRACE {instructions}: rip={rip:#018x} op={b0:02x}{b1:02x} cs={:#06x} ax={:#06x} cx={:#06x} eax={:#010x} sp={:#010x} flags={:#06x}",
+                        cpu.regs().seg.cs, cpu.regs().gpr16(0), cpu.regs().gpr16(1),
+                        cpu.regs().gpr32(0), cpu.regs().rsp, cpu.regs().rflags & 0xFFFF);
+                }
+
                 match cpu.step(&mut bus, &mut pio, &mut clock) {
                     Ok(StopReason::Done) => instructions += 1,
                     Ok(StopReason::Hlt) => {
