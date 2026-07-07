@@ -21,9 +21,10 @@ use beemu_timing::VirtualClock;
 
 use bios::BiosServices;
 
-/// Embedded Phase-1 boot sector, assembled from `firmware/mbr/phase1.S` by
-/// build.rs.
-const PHASE1_MBR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/phase1.bin"));
+/// Embedded Phase-2 kernel, assembled from `firmware/mbr/phase2.S` by
+/// build.rs. This is a 32-bit protected-mode kernel that reads a disk sector,
+/// prints it, and runs a simple shell.
+const PHASE2_MBR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/phase2.bin"));
 
 /// Real-mode MBR load address.
 const MBR_LOAD: u64 = 0x7C00;
@@ -38,12 +39,12 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 fn main() {
     let profile = MachineProfile::intel_q370_coffee_lake();
     println!("beemu: target profile = {}", profile.name);
-    println!("beemu: Phase 1 — real-mode I/O, interrupts, keyboard, serial");
+    println!("beemu: Phase 2 — 32-bit protected mode, paging, PCI, disk");
 
     assert!(
-        PHASE1_MBR.len() == 512,
+        PHASE2_MBR.len() == 512,
         "MBR must be exactly 512 bytes, got {}",
-        PHASE1_MBR.len()
+        PHASE2_MBR.len()
     );
 
     // 1 MiB of flat RAM.
@@ -87,7 +88,7 @@ fn main() {
     pio.register(0x3F6, 1, ide.clone());
 
     // Load the MBR and set the BIOS-standard real-mode entry state.
-    bus.load_ram(MBR_LOAD, PHASE1_MBR);
+    bus.load_ram(MBR_LOAD, PHASE2_MBR);
     let mut cpu = Interpreter::new();
     cpu.regs.seg.cs = 0;
     cpu.regs.rip = MBR_LOAD;

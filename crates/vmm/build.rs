@@ -23,4 +23,5 @@ fn assemble(src: &str, out_name: &str) {
 fn main() {
     assemble("hello.S", "hello.bin");
     assemble("phase1.S", "phase1.bin");
+    assemble("phase2.S", "phase2.bin");
 }

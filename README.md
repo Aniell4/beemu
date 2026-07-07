@@ -35,13 +35,13 @@ See `docs/` for the full plan:
 
 ## Status
 
-Phase 1 — real-mode I/O, interrupts, keyboard, serial: **done**. The VM now has
-port I/O (IN/OUT), a 16550 UART (serial debug to stdout), an 8259A PIC
-(interrupt controller), an 8253 PIT (wall-clock-driven timer), an 8042 PS/2
-KBC (keyboard), BIOS INT 10h/16h services, and an interactive run loop. The
-Phase 1 MBR prints a UART debug message, shows a VGA prompt, and waits for
-keystrokes. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for what's next (Phase 2:
-protected mode / 32-bit).
+Phase 2 — protected mode / 32-bit: **done**. beemu now supports 32-bit
+protected mode with GDT/IDT, segmentation, paging (TLB + two-level page table
+walk + page faults), exceptions (#PF with CR2/error codes), PCI config space
+(Intel host bridge 8086:3EC6), IDE/ATA disk (LBA28 PIO), and a 32-bit
+protected-mode kernel that boots, reads a disk sector, prints it, and runs a
+shell. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for what's next (Phase 3: long
+mode / 64-bit).
 
 ## Prerequisites
 

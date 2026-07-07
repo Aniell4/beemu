@@ -21,21 +21,18 @@ use crate::regs;
 /// The real-mode interpreter (the reference `CpuBackend`).
 pub struct Interpreter {
     pub regs: Regs,
-    /// The opcode byte that broke the prefix loop (stashed so string-op helpers
-    /// can tell which instruction they're executing). Transient per step.
     opcode: u8,
-    // Transient per-instruction prefix state.
     seg_override: Option<u8>,
     rep: Option<RepPrefix>,
     opsize_32: bool,
     addr_32: bool,
-    /// Optional BIOS interrupt handler (INT 10h, INT 16h, etc.).
+    /// Current operand size for the executing instruction (2 or 4 bytes).
+    /// Set by step(), read by string_op and other helpers.
+    cur_osize: u8,
+    /// True when 32-bit addressing is active for the executing instruction.
+    cur_use_32addr: bool,
     bios: Option<Rc<RefCell<dyn BiosHandler>>>,
-    /// Translation Lookaside Buffer for paging.
     tlb: Tlb,
-    /// Pending page fault: (linear_address, error_code). Set by `translate()`
-    /// when a page table walk fails. Checked by `step()` after each
-    /// instruction; if set, RIP is restored and #PF is delivered.
     page_fault: Option<(u32, u32)>,
 }
 
@@ -69,6 +66,8 @@ impl Interpreter {
             rep: None,
             opsize_32: false,
             addr_32: false,
+            cur_osize: 2,
+            cur_use_32addr: false,
             bios: None,
             tlb: Tlb::new(),
             page_fault: None,
@@ -731,6 +730,73 @@ impl Interpreter {
         }
     }
 
+    /// Shift/rotate operation. `code` is the reg field (0=ROL..7=SAR).
+    /// `count` is masked to 0x1F (32-bit) or 0x1F (16-bit, but x86 masks to
+    /// 0x1F for all sizes except 8-bit which uses 0x1F too on 386+).
+    fn shift_op(&mut self, code: u8, val: u32, count: u8, width: u8) -> u32 {
+        let (mask, sign) = Self::mask_sign(width);
+        let count = count & 0x1F;
+        if count == 0 {
+            return val & mask;
+        }
+
+        let v = val & mask;
+        match code & 7 {
+            4 | 6 => {
+                // SHL/SAL
+                let result = v.wrapping_shl(count as u32);
+                let cf = (result >> (width as u32)) & 1;
+                self.regs.set_flag(CF, cf != 0);
+                let result = result & mask;
+                self.set_szp(result, width);
+                self.regs.set_flag(OF, false);
+                result
+            }
+            5 => {
+                // SHR (logical right shift)
+                let cf = (v >> (count - 1)) & 1;
+                self.regs.set_flag(CF, cf != 0);
+                let result = v >> count;
+                self.set_szp(result, width);
+                self.regs.set_flag(OF, (v & sign) != 0);
+                result
+            }
+            7 => {
+                // SAR (arithmetic right shift)
+                let cf = (v >> (count - 1)) & 1;
+                self.regs.set_flag(CF, cf != 0);
+                let signed = v as i32 >> count;
+                let result = (signed as u32) & mask;
+                self.set_szp(result, width);
+                self.regs.set_flag(OF, false);
+                result
+            }
+            0 => {
+                // ROL
+                let result = v.rotate_left(count as u32);
+                self.regs.set_flag(CF, result & 1 != 0);
+                result & mask
+            }
+            1 => {
+                // ROR
+                let result = v.rotate_right(count as u32);
+                self.regs.set_flag(CF, (result >> (width - 1)) & 1 != 0);
+                result & mask
+            }
+            _ => {
+                // RCL/RCR — simplified (no full carry-chain simulation)
+                // Phase 2: treat as rotate. TODO: proper RCL/RCR.
+                let result = if code & 7 == 2 {
+                    v.rotate_left(count as u32)
+                } else {
+                    v.rotate_right(count as u32)
+                };
+                self.regs.set_flag(CF, result & 1 != 0);
+                result & mask
+            }
+        }
+    }
+
     // ---- Jcc conditions (0x70-0x7F) ----
     fn cond(&self, code: u8) -> bool {
         let f = |b| self.regs.get_flag(b);
@@ -829,6 +895,8 @@ impl CpuBackend for Interpreter {
         } else {
             pm_32bit
         };
+        self.cur_osize = osize;
+        self.cur_use_32addr = use_32addr;
 
         // ---- ALU family 0x00-0x3D (forms 0-5; 6,7 handled separately) ----
         if op < 0x40 && (op & 7) < 6 {
@@ -1157,6 +1225,12 @@ impl CpuBackend for Interpreter {
                 }
             }
 
+            // ---- INS/OUTS (6C-6F) ----
+            0x6C => self.ins_op(bus, pio, false)?,
+            0x6D => self.ins_op(bus, pio, true)?,
+            0x6E => self.outs_op(bus, pio, false)?,
+            0x6F => self.outs_op(bus, pio, true)?,
+
             // ---- string ops (A4-A7, AA-AF) ----
             0xA4 => self.string_op(bus, false)?,
             0xA5 => self.string_op(bus, true)?,
@@ -1439,6 +1513,41 @@ impl CpuBackend for Interpreter {
                     }
                     _ => return Err(self.unimpl(op.into(), "mul/div (F7 group)")),
                 }
+            }
+
+            // ---- shift/rotate group (C0/C1/D0/D1/D2/D3) ----
+            // reg field: 0=ROL, 1=ROR, 2=RCL, 3=RCR, 4=SHL, 5=SHR, 6=SAL(=SHL), 7=SAR
+            0xD0 | 0xD2 => {
+                // shift r/m8, 1 (D0) or shift r/m8, CL (D2)
+                let m = self.decode_modrm_auto(bus, use_32addr);
+                let count = if op == 0xD0 { 1 } else { self.regs.gpr8(1) };
+                let v = self.read_rm8(bus, &m) as u32;
+                let r = self.shift_op(m.reg, v, count, 8);
+                self.write_rm8(bus, &m, r as u8);
+            }
+            0xD1 | 0xD3 => {
+                // shift r/m16/32, 1 (D1) or shift r/m16/32, CL (D3)
+                let m = self.decode_modrm_auto(bus, use_32addr);
+                let count = if op == 0xD1 { 1 } else { self.regs.gpr8(1) };
+                let v = self.read_rm(bus, &m, osize);
+                let r = self.shift_op(m.reg, v, count, osize * 8);
+                self.write_rm(bus, &m, osize, r);
+            }
+            0xC0 => {
+                // shift r/m8, imm8
+                let m = self.decode_modrm_auto(bus, use_32addr);
+                let count = self.fetch8(bus);
+                let v = self.read_rm8(bus, &m) as u32;
+                let r = self.shift_op(m.reg, v, count, 8);
+                self.write_rm8(bus, &m, r as u8);
+            }
+            0xC1 => {
+                // shift r/m16/32, imm8
+                let m = self.decode_modrm_auto(bus, use_32addr);
+                let count = self.fetch8(bus);
+                let v = self.read_rm(bus, &m, osize);
+                let r = self.shift_op(m.reg, v, count, osize * 8);
+                self.write_rm(bus, &m, osize, r);
             }
 
             // ---- group4 (FE): inc/dec r/m8 ----
@@ -1776,12 +1885,113 @@ impl CpuBackend for Interpreter {
 impl Interpreter {
     /// `delta` for string ops: +1/-1 (byte) or +2/-2 (word), per DF.
     fn str_delta(&self, word: bool) -> i16 {
-        let d = if word { 2 } else { 1 };
+        let d = if !word {
+            1
+        } else if self.cur_osize == 4 {
+            4
+        } else {
+            2
+        };
         if self.regs.get_flag(DF) {
             -d
         } else {
             d
         }
+    }
+
+    /// INS: read from I/O port (DX) into memory (ES:DI/EDI). 0x6C (byte),
+    /// 0x6D (word/dword). Supports REP.
+    fn ins_op(
+        &mut self,
+        bus: &mut dyn Bus,
+        pio: &mut dyn PioBus,
+        word: bool,
+    ) -> Result<(), CpuError> {
+        let delta = self.str_delta(word);
+        let rep = self.rep;
+        let run = |this: &mut Self, bus: &mut dyn Bus, pio: &mut dyn PioBus| {
+            let port = this.regs.gpr16(2); // DX
+            let di = this.regs.gpr(7, if this.regs.protected_mode() { 4 } else { 2 });
+            if word {
+                let v = pio.pio_read16(port);
+                if this.regs.protected_mode() {
+                    this.write_mem16_32(bus, 0, di, v);
+                } else {
+                    this.write_mem16(bus, 0, di as u16, v);
+                }
+            } else {
+                let v = pio.pio_read8(port);
+                if this.regs.protected_mode() {
+                    this.write_mem8_32(bus, 0, di, v);
+                } else {
+                    this.write_mem8(bus, 0, di as u16, v);
+                }
+            }
+            let new_di = di.wrapping_add(if delta >= 0 { delta as u32 } else { (delta as u16) as u32 });
+            if this.regs.protected_mode() {
+                this.regs.set_gpr32(7, new_di);
+            } else {
+                this.regs.set_gpr16(7, new_di as u16);
+            }
+        };
+
+        if rep.is_some() {
+            while self.regs.gpr16(1) != 0 {
+                self.regs.set_gpr16(1, self.regs.gpr16(1).wrapping_sub(1));
+                run(self, bus, pio);
+            }
+        } else {
+            run(self, bus, pio);
+        }
+        Ok(())
+    }
+
+    /// OUTS: read from memory (DS:SI/ESI) and write to I/O port (DX). 0x6E
+    /// (byte), 0x6F (word/dword). Supports REP.
+    fn outs_op(
+        &mut self,
+        bus: &mut dyn Bus,
+        pio: &mut dyn PioBus,
+        word: bool,
+    ) -> Result<(), CpuError> {
+        let delta = self.str_delta(word);
+        let rep = self.rep;
+        let run = |this: &mut Self, bus: &mut dyn Bus, pio: &mut dyn PioBus| {
+            let port = this.regs.gpr16(2); // DX
+            let si = this.regs.gpr(6, if this.regs.protected_mode() { 4 } else { 2 });
+            let ds = this.seg(3);
+            if word {
+                let v = if this.regs.protected_mode() {
+                    this.read_mem16_32(bus, ds, si)
+                } else {
+                    this.read_mem16(bus, ds, si as u16)
+                };
+                pio.pio_write16(port, v);
+            } else {
+                let v = if this.regs.protected_mode() {
+                    this.read_mem8_32(bus, ds, si)
+                } else {
+                    this.read_mem8(bus, ds, si as u16)
+                };
+                pio.pio_write8(port, v);
+            }
+            let new_si = si.wrapping_add(if delta >= 0 { delta as u32 } else { (delta as u16) as u32 });
+            if this.regs.protected_mode() {
+                this.regs.set_gpr32(6, new_si);
+            } else {
+                this.regs.set_gpr16(6, new_si as u16);
+            }
+        };
+
+        if rep.is_some() {
+            while self.regs.gpr16(1) != 0 {
+                self.regs.set_gpr16(1, self.regs.gpr16(1).wrapping_sub(1));
+                run(self, bus, pio);
+            }
+        } else {
+            run(self, bus, pio);
+        }
+        Ok(())
     }
 
     /// Execute one (or REP many) string instruction iteration. The specific
@@ -1793,69 +2003,106 @@ impl Interpreter {
         let is_lods = matches!(op, 0xAC | 0xAD);
         let is_cmps = matches!(op, 0xA6 | 0xA7);
         let is_scas = matches!(op, 0xAE | 0xAF);
-        let is_cmp = is_cmps || is_scas;
-        let ds = self.seg(3); // source segment (overridable); dest is always ES
+        let ds = self.seg(3);
         let delta = self.str_delta(word);
         let rep = self.rep;
+        let pm = self.regs.protected_mode();
+        let osize = self.cur_osize;
 
         let run_one = |this: &mut Self, bus: &mut dyn Bus| {
+            // Determine the register access width for SI/DI.
+            let ptr_width = if pm { 4 } else { 2 };
+            let si = this.regs.gpr(6, ptr_width);
+            let di = this.regs.gpr(7, ptr_width);
+
             if word {
-                if is_movs {
-                    let v = this.read_mem16(bus, ds, this.regs.gpr16(6));
-                    this.write_mem16(bus, 0, this.regs.gpr16(7), v);
-                    this.step_si_di(delta, delta);
-                } else if is_stos {
-                    this.write_mem16(bus, 0, this.regs.gpr16(7), this.regs.gpr16(0));
-                    this.step_one_ptr(7, delta);
-                } else if is_lods {
-                    let v = this.read_mem16(bus, ds, this.regs.gpr16(6));
-                    this.regs.set_gpr16(0, v);
-                    this.step_one_ptr(6, delta);
-                } else if is_cmps {
-                    let l = this.read_mem16(bus, ds, this.regs.gpr16(6)) as u32;
-                    let r = this.read_mem16(bus, 0, this.regs.gpr16(7)) as u32;
-                    this.alu_sub(l, r, 16);
-                    this.step_si_di(delta, delta);
-                } else if is_scas {
-                    let l = this.regs.gpr16(0) as u32;
-                    let r = this.read_mem16(bus, 0, this.regs.gpr16(7)) as u32;
-                    this.alu_sub(l, r, 16);
-                    this.step_one_ptr(7, delta);
+                if osize == 4 {
+                    // 32-bit string op
+                    let val = this.regs.gpr32(0);
+                    if is_movs {
+                        let v = if pm { this.read_mem32_32(bus, ds, si) } else { this.read_mem32(bus, ds, si as u16) };
+                        if pm { this.write_mem32_32(bus, 0, di, v); } else { this.write_mem32(bus, 0, di as u16, v); }
+                        this.step_si_di_ptr(si, di, delta, ptr_width);
+                    } else if is_stos {
+                        if pm { this.write_mem32_32(bus, 0, di, val); } else { this.write_mem32(bus, 0, di as u16, val); }
+                        this.step_one_ptr_w(7, di, delta, ptr_width);
+                    } else if is_lods {
+                        let v = if pm { this.read_mem32_32(bus, ds, si) } else { this.read_mem32(bus, ds, si as u16) };
+                        this.regs.set_gpr32(0, v);
+                        this.step_one_ptr_w(6, si, delta, ptr_width);
+                    } else if is_cmps {
+                        let l = if pm { this.read_mem32_32(bus, ds, si) } else { this.read_mem32(bus, ds, si as u16) };
+                        let r = if pm { this.read_mem32_32(bus, 0, di) } else { this.read_mem32(bus, 0, di as u16) };
+                        this.alu_sub(l, r, 32);
+                        this.step_si_di_ptr(si, di, delta, ptr_width);
+                    } else if is_scas {
+                        let r = if pm { this.read_mem32_32(bus, 0, di) } else { this.read_mem32(bus, 0, di as u16) };
+                        this.alu_sub(val, r, 32);
+                        this.step_one_ptr_w(7, di, delta, ptr_width);
+                    }
+                } else {
+                    // 16-bit string op
+                    if is_movs {
+                        let v = if pm { this.read_mem16_32(bus, ds, si) } else { this.read_mem16(bus, ds, si as u16) };
+                        if pm { this.write_mem16_32(bus, 0, di, v); } else { this.write_mem16(bus, 0, di as u16, v); }
+                        this.step_si_di_ptr(si, di, delta, ptr_width);
+                    } else if is_stos {
+                        let val = this.regs.gpr16(0);
+                        if pm { this.write_mem16_32(bus, 0, di, val); } else { this.write_mem16(bus, 0, di as u16, val); }
+                        this.step_one_ptr_w(7, di, delta, ptr_width);
+                    } else if is_lods {
+                        let v = if pm { this.read_mem16_32(bus, ds, si) } else { this.read_mem16(bus, ds, si as u16) };
+                        this.regs.set_gpr16(0, v);
+                        this.step_one_ptr_w(6, si, delta, ptr_width);
+                    } else if is_cmps {
+                        let l = if pm { this.read_mem16_32(bus, ds, si) as u32 } else { this.read_mem16(bus, ds, si as u16) as u32 };
+                        let r = if pm { this.read_mem16_32(bus, 0, di) as u32 } else { this.read_mem16(bus, 0, di as u16) as u32 };
+                        this.alu_sub(l, r, 16);
+                        this.step_si_di_ptr(si, di, delta, ptr_width);
+                    } else if is_scas {
+                        let val = this.regs.gpr16(0) as u32;
+                        let r = if pm { this.read_mem16_32(bus, 0, di) as u32 } else { this.read_mem16(bus, 0, di as u16) as u32 };
+                        this.alu_sub(val, r, 16);
+                        this.step_one_ptr_w(7, di, delta, ptr_width);
+                    }
                 }
             } else {
+                // 8-bit string op
                 if is_movs {
-                    let v = this.read_mem8(bus, ds, this.regs.gpr16(6));
-                    this.write_mem8(bus, 0, this.regs.gpr16(7), v);
-                    this.step_si_di(delta, delta);
+                    let v = if pm { this.read_mem8_32(bus, ds, si) } else { this.read_mem8(bus, ds, si as u16) };
+                    if pm { this.write_mem8_32(bus, 0, di, v); } else { this.write_mem8(bus, 0, di as u16, v); }
+                    this.step_si_di_ptr(si, di, delta, ptr_width);
                 } else if is_stos {
-                    this.write_mem8(bus, 0, this.regs.gpr16(7), this.regs.gpr8(0));
-                    this.step_one_ptr(7, delta);
+                    let val = this.regs.gpr8(0);
+                    if pm { this.write_mem8_32(bus, 0, di, val); } else { this.write_mem8(bus, 0, di as u16, val); }
+                    this.step_one_ptr_w(7, di, delta, ptr_width);
                 } else if is_lods {
-                    let v = this.read_mem8(bus, ds, this.regs.gpr16(6));
+                    let v = if pm { this.read_mem8_32(bus, ds, si) } else { this.read_mem8(bus, ds, si as u16) };
                     this.regs.set_gpr8(0, v);
-                    this.step_one_ptr(6, delta);
+                    this.step_one_ptr_w(6, si, delta, ptr_width);
                 } else if is_cmps {
-                    let l = this.read_mem8(bus, ds, this.regs.gpr16(6)) as u32;
-                    let r = this.read_mem8(bus, 0, this.regs.gpr16(7)) as u32;
+                    let l = if pm { this.read_mem8_32(bus, ds, si) as u32 } else { this.read_mem8(bus, ds, si as u16) as u32 };
+                    let r = if pm { this.read_mem8_32(bus, 0, di) as u32 } else { this.read_mem8(bus, 0, di as u16) as u32 };
                     this.alu_sub(l, r, 8);
-                    this.step_si_di(delta, delta);
+                    this.step_si_di_ptr(si, di, delta, ptr_width);
                 } else if is_scas {
-                    let l = this.regs.gpr8(0) as u32;
-                    let r = this.read_mem8(bus, 0, this.regs.gpr16(7)) as u32;
-                    this.alu_sub(l, r, 8);
-                    this.step_one_ptr(7, delta);
+                    let val = this.regs.gpr8(0) as u32;
+                    let r = if pm { this.read_mem8_32(bus, 0, di) as u32 } else { this.read_mem8(bus, 0, di as u16) as u32 };
+                    this.alu_sub(val, r, 8);
+                    this.step_one_ptr_w(7, di, delta, ptr_width);
                 }
             }
         };
 
         if rep.is_some() {
-            while self.regs.gpr16(1) != 0 {
-                self.regs.set_gpr16(1, self.regs.gpr16(1).wrapping_sub(1));
+            let cx_width = if pm { 4 } else { 2 };
+            while self.regs.gpr(1, cx_width) != 0 {
+                self.regs.set_gpr(1, cx_width, self.regs.gpr(1, cx_width).wrapping_sub(1));
                 run_one(self, bus);
-                if is_cmp {
+                if is_cmps || is_scas {
                     let stop = match rep {
-                        Some(RepPrefix::Rep) => !self.regs.get_flag(ZF),    // repe: stop if ZF=0
-                        Some(RepPrefix::Repne) => self.regs.get_flag(ZF),  // repne: stop if ZF=1
+                        Some(RepPrefix::Rep) => !self.regs.get_flag(ZF),
+                        Some(RepPrefix::Repne) => self.regs.get_flag(ZF),
                         None => false,
                     };
                     if stop {
@@ -1869,10 +2116,24 @@ impl Interpreter {
         Ok(())
     }
 
+    /// Advance SI and DI by delta, using the given register width.
+    fn step_si_di_ptr(&mut self, si: u32, di: u32, delta: i16, ptr_width: u8) {
+        let d = if delta >= 0 { delta as u32 } else { (delta as u16) as u32 };
+        self.regs.set_gpr(6, ptr_width, si.wrapping_add(d));
+        self.regs.set_gpr(7, ptr_width, di.wrapping_add(d));
+    }
+    /// Advance a single pointer register by delta.
+    fn step_one_ptr_w(&mut self, idx: u8, cur: u32, delta: i16, ptr_width: u8) {
+        let d = if delta >= 0 { delta as u32 } else { (delta as u16) as u32 };
+        self.regs.set_gpr(idx, ptr_width, cur.wrapping_add(d));
+    }
+
+    #[allow(dead_code)]
     fn step_si_di(&mut self, dsi: i16, ddi: i16) {
         self.regs.set_gpr16(6, self.regs.gpr16(6).wrapping_add(dsi as u16));
         self.regs.set_gpr16(7, self.regs.gpr16(7).wrapping_add(ddi as u16));
     }
+    #[allow(dead_code)]
     fn step_one_ptr(&mut self, idx: u8, d: i16) {
         self.regs.set_gpr16(idx, self.regs.gpr16(idx).wrapping_add(d as u16));
     }
