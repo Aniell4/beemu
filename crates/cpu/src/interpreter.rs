@@ -26,11 +26,14 @@ pub struct Interpreter {
     rep: Option<RepPrefix>,
     opsize_32: bool,
     addr_32: bool,
-    /// Current operand size for the executing instruction (2 or 4 bytes).
+    /// Current operand size for the executing instruction (1, 2, 4, or 8 bytes).
     /// Set by step(), read by string_op and other helpers.
     cur_osize: u8,
     /// True when 32-bit addressing is active for the executing instruction.
     cur_use_32addr: bool,
+    /// REX prefix byte (0x40-0x4F) for the current instruction, or 0 if none.
+    /// Only valid in 64-bit mode. Bits: W(3) R(2) X(1) B(0).
+    rex: u8,
     bios: Option<Rc<RefCell<dyn BiosHandler>>>,
     tlb: Tlb,
     page_fault: Option<(u32, u32)>,
@@ -68,6 +71,7 @@ impl Interpreter {
             addr_32: false,
             cur_osize: 2,
             cur_use_32addr: false,
+            rex: 0,
             bios: None,
             tlb: Tlb::new(),
             page_fault: None,
@@ -114,6 +118,11 @@ impl Interpreter {
         let lo = self.fetch16(bus) as u32;
         let hi = self.fetch16(bus) as u32;
         (hi << 16) | lo
+    }
+    fn fetch64(&mut self, bus: &dyn Bus) -> u64 {
+        let lo = self.fetch32(bus) as u64;
+        let hi = self.fetch32(bus) as u64;
+        (hi << 32) | lo
     }
     fn fetch_s8(&mut self, bus: &dyn Bus) -> i8 {
         self.fetch8(bus) as i8
@@ -333,6 +342,16 @@ impl Interpreter {
         if self.page_fault.is_some() { return; }
         bus.write32(phys, v);
     }
+    /// 64-bit memory access (used in 64-bit mode).
+    fn read_mem64_32(&mut self, bus: &dyn Bus, seg: u8, off: u32) -> u64 {
+        let lo = self.read_mem32_32(bus, seg, off) as u64;
+        let hi = self.read_mem32_32(bus, seg, off.wrapping_add(4)) as u64;
+        (hi << 32) | lo
+    }
+    fn write_mem64_32(&mut self, bus: &mut dyn Bus, seg: u8, off: u32, v: u64) {
+        self.write_mem32_32(bus, seg, off, v as u32);
+        self.write_mem32_32(bus, seg, off.wrapping_add(4), (v >> 32) as u32);
+    }
 
     // ---- stack (SS:SP/ESP) ----
     fn push16(&mut self, bus: &mut dyn Bus, v: u16) {
@@ -382,6 +401,19 @@ impl Interpreter {
             self.regs.set_gpr16(4, sp.wrapping_add(4));
             v
         }
+    }
+    /// Push a 64-bit value (used in 64-bit mode, stack is always 64-bit).
+    fn push64(&mut self, bus: &mut dyn Bus, v: u64) {
+        let sp = self.regs.rsp.wrapping_sub(8);
+        self.regs.rsp = sp;
+        self.write_mem64_32(bus, 2, sp as u32, v);
+    }
+    /// Pop a 64-bit value (used in 64-bit mode).
+    fn pop64(&mut self, bus: &mut dyn Bus) -> u64 {
+        let sp = self.regs.rsp;
+        let v = self.read_mem64_32(bus, 2, sp as u32);
+        self.regs.rsp = sp.wrapping_add(8);
+        v
     }
 
     // ---- ModR/M operand access ----
@@ -609,8 +641,25 @@ impl Interpreter {
     }
 
     // ---- generic width-dispatched RM access ----
-    /// Read an r/m operand by operand width (1, 2, or 4 bytes).
+    /// Read an r/m operand by operand width (1, 2, 4, or 8 bytes).
+    /// Uses REX-extended register indices when REX is present.
     fn read_rm(&mut self, bus: &dyn Bus, m: &Modrm16Full, width: u8) -> u32 {
+        if width == 8 {
+            // 64-bit read: need full register index
+            let reg = if self.rex != 0 {
+                m.rm_reg | ((self.rex & 0x01) << 3)
+            } else {
+                m.rm_reg
+            };
+            if m.is_mem {
+                if let Some(addr) = m.eff_addr32 {
+                    return self.read_mem64_32(bus, self.seg(m.seg), addr) as u32;
+                } else {
+                    return self.read_mem64_32(bus, self.seg(m.seg), self.rm_off(m) as u32) as u32;
+                }
+            }
+            return self.regs.gpr64(reg) as u32;
+        }
         match width {
             1 => self.read_rm8(bus, m) as u32,
             2 => self.read_rm16(bus, m) as u32,
@@ -620,6 +669,23 @@ impl Interpreter {
     }
     /// Write an r/m operand by operand width.
     fn write_rm(&mut self, bus: &mut dyn Bus, m: &Modrm16Full, width: u8, v: u32) {
+        if width == 8 {
+            let reg = if self.rex != 0 {
+                m.rm_reg | ((self.rex & 0x01) << 3)
+            } else {
+                m.rm_reg
+            };
+            if m.is_mem {
+                if let Some(addr) = m.eff_addr32 {
+                    self.write_mem64_32(bus, self.seg(m.seg), addr, v as u64);
+                } else {
+                    self.write_mem64_32(bus, self.seg(m.seg), self.rm_off(m) as u32, v as u64);
+                }
+            } else {
+                self.regs.set_gpr64(reg, v as u64);
+            }
+            return;
+        }
         match width {
             1 => self.write_rm8(bus, m, v as u8),
             2 => self.write_rm16(bus, m, v as u16),
@@ -727,6 +793,51 @@ impl Interpreter {
             5 => Alu::Sub,
             6 => Alu::Xor,
             _ => Alu::Cmp,
+        }
+    }
+
+    /// 64-bit ALU operation. Handles the common ops for REX.W instructions.
+    fn alu_op64(&mut self, op: Alu, a: u64, b: u64) -> u64 {
+        match op {
+            Alu::Add => {
+                let (r, c) = a.overflowing_add(b);
+                self.regs.set_flag(CF, c);
+                self.regs.set_flag(ZF, r == 0);
+                self.regs.set_flag(SF, (r as i64) < 0);
+                self.regs.set_flag(OF, ((a ^ r) & (b ^ r)) & (1u64 << 63) != 0);
+                self.regs.set_flag(PF, Self::parity8(r as u8));
+                self.regs.set_flag(AF, (a ^ b ^ r) & 0x10 != 0);
+                r
+            }
+            Alu::Sub => {
+                let (r, c) = a.overflowing_sub(b);
+                self.regs.set_flag(CF, c);
+                self.regs.set_flag(ZF, r == 0);
+                self.regs.set_flag(SF, (r as i64) < 0);
+                self.regs.set_flag(OF, ((a ^ b) & (a ^ r)) & (1u64 << 63) != 0);
+                self.regs.set_flag(PF, Self::parity8(r as u8));
+                self.regs.set_flag(AF, (a ^ b ^ r) & 0x10 != 0);
+                r
+            }
+            Alu::And | Alu::Or | Alu::Xor => {
+                let r = match op {
+                    Alu::And => a & b,
+                    Alu::Or => a | b,
+                    _ => a ^ b,
+                };
+                self.regs.set_flag(CF, false);
+                self.regs.set_flag(OF, false);
+                self.regs.set_flag(AF, false);
+                self.regs.set_flag(ZF, r == 0);
+                self.regs.set_flag(SF, (r as i64) < 0);
+                self.regs.set_flag(PF, Self::parity8(r as u8));
+                r
+            }
+            Alu::Cmp => {
+                self.alu_op64(Alu::Sub, a, b);
+                a // CMP doesn't write back
+            }
+            _ => a, // ADC/SBB: defer to 32-bit path for now
         }
     }
 
@@ -867,6 +978,11 @@ impl CpuBackend for Interpreter {
                 0xF3 => self.rep = Some(RepPrefix::Rep),
                 0x66 => self.opsize_32 = true,
                 0x67 => self.addr_32 = true,
+                // REX prefixes (0x40-0x4F): only valid in 64-bit mode.
+                // In 16/32-bit mode, these are INC/DEC opcodes, not prefixes.
+                0x40..=0x4F if self.regs.long_mode_active() => {
+                    self.rex = b;
+                }
                 _ => {
                     self.opcode = b;
                     break;
@@ -876,13 +992,23 @@ impl CpuBackend for Interpreter {
         let op = self.opcode;
 
         // Effective operand and address widths for this instruction.
-        // Real mode: default 16-bit, 0x66 -> 32-bit operand, 0x67 -> 32-bit address.
+        // 64-bit mode: default operand = 32-bit (NOT 64-bit!), REX.W -> 64-bit.
+        //   0x66 -> 16-bit. Default address = 64-bit, 0x67 -> 32-bit.
         // Protected mode (32-bit, D=1): default 32-bit, 0x66 -> 16-bit, 0x67 -> 16-bit.
-        // The D/B bit is bit 2 of the CS descriptor flags nibble.
+        // Real mode: default 16-bit, 0x66 -> 32-bit, 0x67 -> 32-bit.
+        let lm = self.regs.long_mode_active();
         let pm_32bit = self.regs.protected_mode()
             && self.regs.seg_cache(1).flags & 0x04 != 0; // D/B bit
-        // osize: 4 = 32-bit, 2 = 16-bit
-        let osize: u8 = if self.opsize_32 {
+        // osize: 8 = 64-bit, 4 = 32-bit, 2 = 16-bit
+        let osize: u8 = if lm {
+            if self.rex & 0x08 != 0 {
+                8 // REX.W → 64-bit operand
+            } else if self.opsize_32 {
+                2 // 0x66 → 16-bit
+            } else {
+                4 // default 32-bit
+            }
+        } else if self.opsize_32 {
             if pm_32bit { 2 } else { 4 } // prefix inverts the default
         } else if pm_32bit {
             4
@@ -890,7 +1016,11 @@ impl CpuBackend for Interpreter {
             2
         };
         // Address size: true = 32-bit addressing
-        let use_32addr = if self.addr_32 {
+        // In 64-bit mode: default 64-bit (we use 32-bit addressing for now,
+        // with 64-bit RIP-relative as a special case). 0x67 → 32-bit.
+        let use_32addr = if lm {
+            !self.addr_32 // default 64-bit (treated as 32-bit+ for now), 0x67 → 32-bit
+        } else if self.addr_32 {
             !pm_32bit
         } else {
             pm_32bit
@@ -901,6 +1031,50 @@ impl CpuBackend for Interpreter {
         // ---- ALU family 0x00-0x3D (forms 0-5; 6,7 handled separately) ----
         if op < 0x40 && (op & 7) < 6 {
             let alu = Self::alu_from_bits(op >> 3);
+
+            // 64-bit ALU path (REX.W in 64-bit mode).
+            if osize == 8 && (op & 7) >= 1 && (op & 7) <= 5 {
+                match op & 7 {
+                    1 | 3 => {
+                        // r/m64, r64 or r64, r/m64
+                        let m = self.decode_modrm_auto(bus, use_32addr);
+                        let reg_idx = if self.rex != 0 {
+                            m.reg | ((self.rex & 0x04) << 1)
+                        } else { m.reg };
+                        if op & 7 == 1 {
+                            // r/m64, r64
+                            let r = self.regs.gpr64(reg_idx);
+                            let a = self.read_rm(bus, &m, 8) as u64;
+                            let res = self.alu_op64(alu, a, r);
+                            if Self::alu_writes_back(alu) {
+                                self.write_rm(bus, &m, 8, res as u32);
+                            }
+                        } else {
+                            // r64, r/m64
+                            let rm = self.read_rm(bus, &m, 8) as u64;
+                            let a = self.regs.gpr64(reg_idx);
+                            let res = self.alu_op64(alu, a, rm);
+                            if Self::alu_writes_back(alu) {
+                                self.regs.set_gpr64(reg_idx, res);
+                            }
+                        }
+                    }
+                    5 => {
+                        // RAX, imm32 (sign-extended to 64-bit)
+                        let imm = self.fetch32(bus) as i32 as i64 as u64;
+                        let a = self.regs.rax;
+                        let res = self.alu_op64(alu, a, imm);
+                        if Self::alu_writes_back(alu) {
+                            self.regs.rax = res;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                clock.advance_instructions(1);
+                return Ok(StopReason::Done);
+            }
+
+            // 8/16/32-bit ALU path (existing code).
             let wbits: u8 = if op & 7 == 0 || op & 7 == 2 || op & 7 == 4 {
                 8
             } else {
@@ -994,19 +1168,35 @@ impl CpuBackend for Interpreter {
 
             // ---- push/pop reg (0x50-0x5F) ----
             0x50..=0x57 => {
-                if osize == 4 {
-                    self.push32(bus, self.regs.gpr32(op & 7));
+                let reg = if self.rex != 0 {
+                    (op & 7) | ((self.rex & 0x01) << 3)
                 } else {
-                    self.push16(bus, self.regs.gpr16(op & 7));
+                    op & 7
+                };
+                if osize == 8 {
+                    self.push64(bus, self.regs.gpr64(reg));
+                } else if osize == 4 {
+                    self.push32(bus, self.regs.gpr32(reg & 7));
+                } else {
+                    self.push16(bus, self.regs.gpr16(reg & 7));
                 }
             }
             0x58..=0x5F => {
-                let v = if osize == 4 {
-                    self.pop32(bus)
+                let reg = if self.rex != 0 {
+                    (op & 7) | ((self.rex & 0x01) << 3)
                 } else {
-                    self.pop16(bus) as u32
+                    op & 7
                 };
-                self.regs.set_gpr(op & 7, osize, v);
+                if osize == 8 {
+                    let v = self.pop64(bus);
+                    self.regs.set_gpr64(reg, v);
+                } else if osize == 4 {
+                    let v = self.pop32(bus);
+                    self.regs.set_gpr32(reg & 7, v);
+                } else {
+                    let v = self.pop16(bus);
+                    self.regs.set_gpr16(reg & 7, v);
+                }
             }
 
             // ---- push imm16/imm32 / push imm8 sign-extended ----
@@ -1249,12 +1439,22 @@ impl CpuBackend for Interpreter {
                 self.regs.set_gpr8(op & 7, imm);
             }
             0xB8..=0xBF => {
-                if osize == 4 {
+                // MOV r, imm: with REX.W, this is MOV r64, imm64.
+                // The register index includes REX.B.
+                let reg = if self.rex != 0 {
+                    (op & 7) | ((self.rex & 0x01) << 3)
+                } else {
+                    op & 7
+                };
+                if osize == 8 {
+                    let imm = self.fetch64(bus);
+                    self.regs.set_gpr64(reg, imm);
+                } else if osize == 4 {
                     let imm = self.fetch32(bus);
-                    self.regs.set_gpr32(op & 7, imm);
+                    self.regs.set_gpr32(reg & 7, imm);
                 } else {
                     let imm = self.fetch16(bus);
-                    self.regs.set_gpr16(op & 7, imm);
+                    self.regs.set_gpr16(reg & 7, imm);
                 }
             }
 
@@ -1266,8 +1466,13 @@ impl CpuBackend for Interpreter {
                 self.regs.set_gpr16(4, self.regs.gpr16(4).wrapping_add(imm));
             }
             0xC3 => {
-                let ip = if osize == 4 { self.pop32(bus) as u64 } else { self.pop16(bus) as u64 };
-                self.regs.rip = ip;
+                if osize == 8 {
+                    self.regs.rip = self.pop64(bus);
+                } else if osize == 4 {
+                    self.regs.rip = self.pop32(bus) as u64;
+                } else {
+                    self.regs.rip = self.pop16(bus) as u64;
+                }
             }
 
             // ---- mov r/m, imm (C6/C7) ----
@@ -1404,26 +1609,35 @@ impl CpuBackend for Interpreter {
 
             // ---- call / jmp rel ----
             0xE8 => {
-                let rel = if osize == 4 {
-                    self.fetch32(bus) as i32 as i64
-                } else {
-                    self.fetch_s16(bus) as i64
-                };
-                let ret = self.regs.rip;
-                self.regs.rip = (self.regs.rip as u32).wrapping_add(rel as u32) as u64;
-                if osize == 4 {
+                if osize == 8 {
+                    // 64-bit CALL: rel32 sign-extended, push 8-byte return
+                    let rel = self.fetch32(bus) as i32 as i64;
+                    let ret = self.regs.rip;
+                    self.regs.rip = self.regs.rip.wrapping_add(rel as u64);
+                    self.push64(bus, ret);
+                } else if osize == 4 {
+                    let rel = self.fetch32(bus) as i32 as i64;
+                    let ret = self.regs.rip;
+                    self.regs.rip = (self.regs.rip as u32).wrapping_add(rel as u32) as u64;
                     self.push32(bus, ret as u32);
                 } else {
+                    let rel = self.fetch_s16(bus) as i64;
+                    let ret = self.regs.rip;
+                    self.regs.rip = (self.regs.rip as u16).wrapping_add(rel as u16) as u64;
                     self.push16(bus, ret as u16);
                 }
             }
             0xE9 => {
-                let rel = if osize == 4 {
-                    self.fetch32(bus) as i32 as i64
+                if osize == 8 {
+                    let rel = self.fetch32(bus) as i32 as i64;
+                    self.regs.rip = self.regs.rip.wrapping_add(rel as u64);
+                } else if osize == 4 {
+                    let rel = self.fetch32(bus) as i32 as i64;
+                    self.regs.rip = (self.regs.rip as u32).wrapping_add(rel as u32) as u64;
                 } else {
-                    self.fetch_s16(bus) as i64
-                };
-                self.regs.rip = (self.regs.rip as u32).wrapping_add(rel as u32) as u64;
+                    let rel = self.fetch_s16(bus) as i64;
+                    self.regs.rip = (self.regs.rip as u16).wrapping_add(rel as u16) as u64;
+                }
             }
             0xEB => {
                 let rel = self.fetch_s8(bus) as i16;
