@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use beemu_cpu::{CpuBackend, CpuError, Interpreter, StopReason};
-use beemu_devices::{IrqController, Kbc8042, Pic, Pit, Uart16550};
+use beemu_devices::{IntelHostBridge, IrqController, Kbc8042, PciHostBridge, Pic, Pit, Uart16550};
 use beemu_gpu::{VgaText, VGA_TEXT_BASE, VGA_TEXT_LEN};
 use beemu_host_ui::{run_terminal, Display, InputEvent};
 use beemu_mem::{PhysBus, Pio, PioBusImpl};
@@ -72,6 +72,12 @@ fn main() {
     // KBC (keyboard controller at 0x60-0x64).
     let kbc: Rc<RefCell<Kbc8042>> = Rc::new(RefCell::new(Kbc8042::new(pic.clone())));
     pio.register(0x60, 5, kbc.clone());
+
+    // PCI host bridge (config space at 0xCF8/0xCFC).
+    let pci_hb: Rc<RefCell<PciHostBridge>> = Rc::new(RefCell::new(PciHostBridge::new()));
+    pci_hb.borrow_mut().register(Box::new(IntelHostBridge::new()));
+    pio.register(0xCF8, 1, pci_hb.clone()); // config address
+    pio.register(0xCFC, 4, pci_hb.clone()); // config data
 
     // Load the MBR and set the BIOS-standard real-mode entry state.
     bus.load_ram(MBR_LOAD, PHASE1_MBR);

@@ -1,0 +1,442 @@
+//! PCI configuration space (mechanism 1).
+//!
+//! Ports 0xCF8 (config address) and 0xCFC-0xCFF (config data). The address
+//! register at 0xCF8 encodes bus/device/function/register in a 32-bit word:
+//!
+//! ```text
+//!  31     24 23     16 15    11 10      8 7        2 1 0
+//!  | enable |  reserved |  bus  | device | function | reg | 0
+//! ```
+//!
+//! A 32-bit write to 0xCF8 sets the target. A subsequent read/write to
+//! 0xCFC accesses the 32-bit config dword at the selected register offset.
+//! Byte accesses to 0xCFC-0xCFF access individual bytes within the dword.
+//!
+//! Devices implement [`PciDevice`] and register with the [`PciHostBridge`]
+//! which dispatches config space accesses by bus:device.function.
+
+use beemu_mem::Pio;
+use crate::Device;
+
+/// A PCI device. Config space read/write is dispatched by the host bridge.
+/// Each device is identified by its bus, device, function triple.
+pub trait PciDevice {
+    /// Read a 32-bit config dword at the given register offset (0-255, dword-aligned).
+    fn config_read(&self, offset: u8) -> u32;
+    /// Write a 32-bit config dword at the given register offset.
+    fn config_write(&mut self, offset: u8, val: u32);
+    /// The bus:device.function identifier (packed as (bus << 16) | (device << 11) | (function << 8)).
+    fn bdf(&self) -> u32;
+    /// Human-readable name for diagnostics.
+    fn name(&self) -> &str {
+        "pci device"
+    }
+}
+
+/// PCI configuration address register state.
+struct ConfigAddress {
+    /// The raw 32-bit value written to 0xCF8. Bit 31 = enable.
+    raw: u32,
+}
+
+impl ConfigAddress {
+    fn new() -> Self {
+        Self { raw: 0 }
+    }
+
+    fn enabled(&self) -> bool {
+        self.raw & 0x80000000 != 0
+    }
+
+    /// Bus number (bits 23:16).
+    fn bus(&self) -> u8 {
+        ((self.raw >> 16) & 0xFF) as u8
+    }
+
+    /// Device number (bits 15:11).
+    fn device(&self) -> u8 {
+        ((self.raw >> 11) & 0x1F) as u8
+    }
+
+    /// Function number (bits 10:8).
+    fn function(&self) -> u8 {
+        ((self.raw >> 8) & 0x07) as u8
+    }
+
+    /// Register offset (bits 7:2, always dword-aligned).
+    fn reg(&self) -> u8 {
+        ((self.raw >> 2) & 0x3F) as u8 * 4
+    }
+}
+
+/// PCI host bridge: dispatches config space accesses to registered devices.
+/// Registered at I/O ports 0xCF8 (address) and 0xCFC-0xCFF (data).
+pub struct PciHostBridge {
+    config_addr: ConfigAddress,
+    devices: Vec<Box<dyn PciDevice>>,
+}
+
+impl PciHostBridge {
+    pub fn new() -> Self {
+        Self {
+            config_addr: ConfigAddress::new(),
+            devices: Vec::new(),
+        }
+    }
+
+    /// Register a PCI device. Called during machine setup.
+    pub fn register(&mut self, dev: Box<dyn PciDevice>) {
+        self.devices.push(dev);
+    }
+
+    /// Find a device by bus:device.function.
+    fn find(&self, bus: u8, device: u8, function: u8) -> Option<&dyn PciDevice> {
+        let bdf = (bus as u32) << 16 | (device as u32) << 11 | (function as u32) << 8;
+        self.devices
+            .iter()
+            .find(|d| d.bdf() == bdf)
+            .map(|d| d.as_ref())
+    }
+
+    fn find_mut(&mut self, bus: u8, device: u8, function: u8) -> Option<&mut (dyn PciDevice + 'static)> {
+        let bdf = (bus as u32) << 16 | (device as u32) << 11 | (function as u32) << 8;
+        self.devices
+            .iter_mut()
+            .find(|d| d.bdf() == bdf)
+            .map(|d| d.as_mut())
+    }
+
+    /// Read a 32-bit config dword from the currently selected device.
+    fn config_dword_read(&self) -> u32 {
+        if !self.config_addr.enabled() {
+            return 0xFFFFFFFF;
+        }
+        let bus = self.config_addr.bus();
+        let dev = self.config_addr.device();
+        let fun = self.config_addr.function();
+        let reg = self.config_addr.reg();
+
+        match self.find(bus, dev, fun) {
+            Some(d) => d.config_read(reg),
+            None => 0xFFFFFFFF, // No device at this BDF → reads as all-1s
+        }
+    }
+
+    /// Write a 32-bit config dword to the currently selected device.
+    fn config_dword_write(&mut self, val: u32) {
+        if !self.config_addr.enabled() {
+            return;
+        }
+        let bus = self.config_addr.bus();
+        let dev = self.config_addr.device();
+        let fun = self.config_addr.function();
+        let reg = self.config_addr.reg();
+
+        if let Some(d) = self.find_mut(bus, dev, fun) {
+            d.config_write(reg, val);
+        }
+    }
+}
+
+impl Default for PciHostBridge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Pio for PciHostBridge {
+    fn pio_read(&mut self, port: u16, len: u8) -> u64 {
+        match port {
+            0xCF8 => {
+                // Config address register (32-bit read).
+                // For byte/word reads, return the appropriate slice.
+                let raw = self.config_addr.raw;
+                match len {
+                    1 => (raw & 0xFF) as u64,
+                    2 => (raw & 0xFFFF) as u64,
+                    4 => raw as u64,
+                    _ => 0,
+                }
+            }
+            0xCFC..=0xCFF => {
+                // Config data register. The port offset within 0xCFC-0xCFF
+                // selects which byte(s) of the dword to read.
+                let dword = self.config_dword_read();
+                let byte_offset = (port - 0xCFC) as u32;
+                match len {
+                    1 => ((dword >> (byte_offset * 8)) & 0xFF) as u64,
+                    2 => ((dword >> (byte_offset * 8)) & 0xFFFF) as u64,
+                    4 if byte_offset == 0 => dword as u64,
+                    _ => {
+                        // Unaligned or partial — compose from bytes.
+                        let mut v: u64 = 0;
+                        for i in 0..(len as u32) {
+                            let b = ((dword >> ((byte_offset + i) * 8)) & 0xFF) as u64;
+                            v |= b << (i * 8);
+                        }
+                        v
+                    }
+                }
+            }
+            _ => 0xFFFFFFFF,
+        }
+    }
+
+    fn pio_write(&mut self, port: u16, _len: u8, val: u64) {
+        match port {
+            0xCF8 => {
+                // Config address register: always a 32-bit write in practice.
+                self.config_addr.raw = val as u32;
+            }
+            0xCFC..=0xCFF => {
+                // Config data register.
+                let byte_offset = (port - 0xCFC) as u32;
+                if byte_offset == 0 && _len == 4 {
+                    self.config_dword_write(val as u32);
+                } else {
+                    // Partial writes: read-modify-write the dword.
+                    let mut dword = self.config_dword_read();
+                    for i in 0..(_len as u32) {
+        let byte = ((val >> (i * 8)) & 0xFF) as u32;
+                        let shift = (byte_offset + i) * 8;
+                        dword = (dword & !(0xFF << shift)) | (byte << shift);
+                    }
+                    self.config_dword_write(dword);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Device for PciHostBridge {
+    fn name(&self) -> &str {
+        "PCI host bridge"
+    }
+    fn reset(&mut self) {
+        self.config_addr.raw = 0;
+    }
+}
+
+/// Intel host bridge (00:00.0): Coffee Lake DRAM controller.
+/// Vendor 8086, Device 3EC6, Revision 0x00, Class 06/00/00 (bridge/host).
+pub struct IntelHostBridge {
+    bdf: u32,
+    /// Config space (256 bytes, only the first 64 are standard header).
+    config_space: [u8; 256],
+}
+
+impl IntelHostBridge {
+    /// Create an Intel host bridge at bus 0, device 0, function 0.
+    /// Vendor 8086, Device 3EC6 (Coffee Lake DRAM controller), class 0600
+    /// (bridge/host), revision 0x00.
+    pub fn new() -> Self {
+        let mut cs = [0u8; 256];
+        // Offset 0x00: Vendor ID (8086) + Device ID (3EC6)
+        cs[0..2].copy_from_slice(&0x8086u16.to_le_bytes());
+        cs[2..4].copy_from_slice(&0x3EC6u16.to_le_bytes());
+        // Offset 0x04: Command (0) + Status (0)
+        // Offset 0x06: Status = 0
+        // Offset 0x08: Revision ID (0) + Class code (24-bit: base:sub:interface)
+        // Byte 0x08 = revision, 0x09 = class interface, 0x0A = class sub, 0x0B = class base
+        cs[0x08] = 0x00; // Revision
+        cs[0x09] = 0x00; // Class interface (prog if)
+        cs[0x0A] = 0x00; // Class sub-class (host bridge)
+        cs[0x0B] = 0x06; // Class base (bridge)
+        // Offset 0x0C: Cache line size (0), latency timer (0), header type (0 = multi-function)
+        cs[0x0E] = 0x00; // Header type (0 = general device)
+        // Offset 0x0C: self-test (0)
+
+        Self {
+            bdf: 0x0000, // bus=0, device=0, function=0
+            config_space: cs,
+        }
+    }
+
+    fn bdf_from(bus: u8, device: u8, function: u8) -> u32 {
+        (bus as u32) << 16 | (device as u32) << 11 | (function as u32) << 8
+    }
+
+    /// Create at a specific BDF (rare; normally 00:00.0).
+    pub fn at(bus: u8, device: u8, function: u8) -> Self {
+        let mut dev = Self::new();
+        dev.bdf = Self::bdf_from(bus, device, function);
+        dev
+    }
+}
+
+impl Default for IntelHostBridge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PciDevice for IntelHostBridge {
+    fn config_read(&self, offset: u8) -> u32 {
+        let o = offset as usize;
+        if o + 4 <= self.config_space.len() {
+            u32::from_le_bytes([
+                self.config_space[o],
+                self.config_space[o + 1],
+                self.config_space[o + 2],
+                self.config_space[o + 3],
+            ])
+        } else {
+            0xFFFFFFFF
+        }
+    }
+
+    fn config_write(&mut self, offset: u8, val: u32) {
+        let o = offset as usize;
+        if o + 4 <= self.config_space.len() {
+            // Some config space fields are read-only (vendor ID, device ID,
+            // class code, header type). A real implementation would mask
+            // writable bits. Phase 2 accepts all writes to the backing store.
+            let bytes = val.to_le_bytes();
+            self.config_space[o..o + 4].copy_from_slice(&bytes);
+        }
+    }
+
+    fn bdf(&self) -> u32 {
+        self.bdf
+    }
+
+    fn name(&self) -> &str {
+        "Intel host bridge (00:00.0)"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use beemu_mem::Pio;
+
+    #[test]
+    fn config_address_decode() {
+        let ca = ConfigAddress {
+            raw: 0x8000_0000u32,
+        };
+        assert!(ca.enabled());
+        assert_eq!(ca.bus(), 0);
+        assert_eq!(ca.device(), 0);
+        assert_eq!(ca.function(), 0);
+        assert_eq!(ca.reg(), 0);
+    }
+
+    #[test]
+    fn config_address_decode_bus1_dev3_fn2_reg10() {
+        // Enable + bus=1, device=3, function=2, reg=0x10
+        // The register field in the address is bits 7:2, so the raw value
+        // contains the byte offset (0x10) in bits 7:2, i.e. 0x10 directly.
+        let raw = 0x80000000 | (1 << 16) | (3 << 11) | (2 << 8) | 0x10;
+        let ca = ConfigAddress { raw };
+        assert!(ca.enabled());
+        assert_eq!(ca.bus(), 1);
+        assert_eq!(ca.device(), 3);
+        assert_eq!(ca.function(), 2);
+        assert_eq!(ca.reg(), 0x10);
+    }
+
+    #[test]
+    fn host_bridge_registers_host_device() {
+        let mut hb = PciHostBridge::new();
+        hb.register(Box::new(IntelHostBridge::new()));
+
+        // Select bus=0, device=0, function=0, reg=0x00 (vendor/device ID)
+        let addr = 0x8000_0000u32;
+        hb.pio_write(0xCF8, 4, addr as u64);
+
+        let val = hb.pio_read(0xCFC, 4);
+        let vendor = val as u16;
+        let device = (val >> 16) as u16;
+        assert_eq!(vendor, 0x8086, "vendor should be Intel");
+        assert_eq!(device, 0x3EC6, "device should be Coffee Lake DRAM ctrl");
+    }
+
+    #[test]
+    fn host_bridge_reads_class_code() {
+        let mut hb = PciHostBridge::new();
+        hb.register(Box::new(IntelHostBridge::new()));
+
+        // Read at offset 0x08: revision + class code
+        let addr = 0x80000000u32 | 0x08;
+        hb.pio_write(0xCF8, 4, addr as u64);
+        let val = hb.pio_read(0xCFC, 4);
+        let rev = (val & 0xFF) as u8;
+        let class = (val >> 8) & 0xFFFFFF;
+        assert_eq!(rev, 0x00);
+        assert_eq!(class, 0x060000, "class should be bridge/host");
+    }
+
+    #[test]
+    fn unmapped_bdf_returns_all_ones() {
+        let mut hb = PciHostBridge::new();
+        hb.register(Box::new(IntelHostBridge::new()));
+
+        // Select device 5 (not present)
+        let addr = 0x8000_A000u32;
+        hb.pio_write(0xCF8, 4, addr as u64);
+        let val = hb.pio_read(0xCFC, 4);
+        assert_eq!(val, 0xFFFFFFFF, "unmapped BDF should return all-1s");
+    }
+
+    #[test]
+    fn disabled_config_returns_all_ones() {
+        let mut hb = PciHostBridge::new();
+        hb.register(Box::new(IntelHostBridge::new()));
+
+        // Write address without enable bit
+        hb.pio_write(0xCF8, 4, 0x00000000);
+        let val = hb.pio_read(0xCFC, 4);
+        assert_eq!(val, 0xFFFFFFFF);
+    }
+
+    #[test]
+    fn byte_access_to_config_data() {
+        let mut hb = PciHostBridge::new();
+        hb.register(Box::new(IntelHostBridge::new()));
+
+        // Read vendor ID byte at offset 0xCFC (low byte = 0x86)
+        let addr = 0x80000000u32;
+        hb.pio_write(0xCF8, 4, addr as u64);
+        let lo = hb.pio_read(0xCFC, 1);
+        let hi = hb.pio_read(0xCFD, 1);
+        assert_eq!(lo, 0x86);
+        assert_eq!(hi, 0x80);
+    }
+
+    #[test]
+    fn config_write_and_readback() {
+        let mut hb = PciHostBridge::new();
+        hb.register(Box::new(IntelHostBridge::new()));
+
+        // Write 0x12345678 to BAR0 (offset 0x10)
+        let addr = 0x80000000u32 | 0x10;
+        hb.pio_write(0xCF8, 4, addr as u64);
+        hb.pio_write(0xCFC, 4, 0x12345678);
+
+        // Read it back
+        let val = hb.pio_read(0xCFC, 4);
+        assert_eq!(val, 0x12345678);
+    }
+
+    #[test]
+    fn multiple_devices() {
+        let mut hb = PciHostBridge::new();
+        hb.register(Box::new(IntelHostBridge::new()));
+        // Register a second device at 00:01.00
+        hb.register(Box::new(IntelHostBridge::at(0, 1, 0)));
+
+        // Read device 0
+        let addr0 = 0x8000_0000u32;
+        hb.pio_write(0xCF8, 4, addr0 as u64);
+        let v0 = hb.pio_read(0xCFC, 4);
+        assert_eq!(v0 as u16, 0x8086);
+
+        // Read device 1
+        let addr1 = 0x8000_0800u32;
+        hb.pio_write(0xCF8, 4, addr1 as u64);
+        let v1 = hb.pio_read(0xCFC, 4);
+        assert_eq!(v1 as u16, 0x8086);
+    }
+}
