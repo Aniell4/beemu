@@ -6,10 +6,13 @@
 //! (Phase 2) and long mode (Phase 3) extend this; the same `step` entry point
 //! dispatches by the current mode (Phase 0 is always real mode).
 
-use beemu_mem::Bus;
+use beemu_mem::{Bus, PioBus};
 use beemu_timing::VirtualClock;
 
-use crate::backend::{CpuBackend, CpuError, StopReason};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use crate::backend::{BiosHandler, CpuBackend, CpuError, StopReason};
 use crate::modrm::Modrm16Full;
 use crate::regs::{Regs, AF, CF, DF, IF, OF, PF, SF, TF, ZF};
 
@@ -24,6 +27,8 @@ pub struct Interpreter {
     rep: Option<RepPrefix>,
     opsize_32: bool,
     addr_32: bool,
+    /// Optional BIOS interrupt handler (INT 10h, INT 16h, etc.).
+    bios: Option<Rc<RefCell<dyn BiosHandler>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,11 +61,28 @@ impl Interpreter {
             rep: None,
             opsize_32: false,
             addr_32: false,
+            bios: None,
         }
     }
 
     pub fn regs(&self) -> &Regs {
         &self.regs
+    }
+
+    /// Install a BIOS interrupt handler (INT 10h, INT 16h, etc.).
+    pub fn set_bios_handler(&mut self, handler: Rc<RefCell<dyn BiosHandler>>) {
+        self.bios = Some(handler);
+    }
+
+    /// Deliver an external interrupt (from the PIC). Performs the real-mode INT
+    /// sequence: push flags/CS/IP, load CS:IP from IVT[n], clear IF/TF.
+    pub fn interrupt(
+        &mut self,
+        bus: &mut dyn Bus,
+        pio: &mut dyn PioBus,
+        n: u8,
+    ) -> Result<(), CpuError> {
+        self.do_int(bus, pio, n)
     }
 
     // ---- instruction fetch (CS:IP, little-endian) ----
@@ -303,7 +325,12 @@ impl Default for Interpreter {
 }
 
 impl CpuBackend for Interpreter {
-    fn step(&mut self, bus: &mut dyn Bus, clock: &mut VirtualClock) -> Result<StopReason, CpuError> {
+    fn step(
+        &mut self,
+        bus: &mut dyn Bus,
+        pio: &mut dyn PioBus,
+        clock: &mut VirtualClock,
+    ) -> Result<StopReason, CpuError> {
         // Reset transient prefix state for this instruction.
         self.seg_override = None;
         self.rep = None;
@@ -560,6 +587,24 @@ impl CpuBackend for Interpreter {
                 self.regs.set_gpr16(2, if ax < 0 { 0xFFFF } else { 0 });
             }
 
+            // ---- pushf / popf / sahf / lahf ----
+            0x9C => self.push16(bus, self.regs.rflags as u16),
+            0x9D => {
+                let v = self.pop16(bus);
+                self.regs.rflags = (self.regs.rflags & !0xFFFF) | v as u64;
+            }
+            0x9E => {
+                // SAHF: store AH into low byte of flags
+                let ah = self.regs.gpr8(4) as u64; // AH
+                let low = self.regs.rflags & 0xFF00;
+                self.regs.rflags = low | (ah & 0xD5) | 0x02;
+            }
+            0x9F => {
+                // LAHF: load AH from low byte of flags
+                let low = (self.regs.rflags & 0xFF) as u8;
+                self.regs.set_gpr8(4, low);
+            }
+
             // ---- mov al/ax, [disp16] and [disp16], al/ax ----
             0xA0 => {
                 let off = self.fetch16(bus);
@@ -631,15 +676,32 @@ impl CpuBackend for Interpreter {
             }
 
             // ---- int n / int3 / into ----
-            0xCC => self.do_int(bus, 3)?,
+            0xCC => self.do_int(bus, pio, 3)?,
             0xCD => {
                 let n = self.fetch8(bus);
-                self.do_int(bus, n)?;
+                self.do_int(bus, pio, n)?;
             }
             0xCE => {
                 if self.regs.get_flag(OF) {
-                    self.do_int(bus, 4)?;
+                    self.do_int(bus, pio, 4)?;
                 }
+            }
+            0xCF => {
+                // IRET: pop IP, CS, flags
+                let new_ip = self.pop16(bus);
+                let new_cs = self.pop16(bus);
+                let flags = self.pop16(bus);
+                self.regs.set_sreg(1, new_cs);
+                self.regs.rip = new_ip as u64;
+                self.regs.rflags = (self.regs.rflags & !0xFFFF) | flags as u64;
+            }
+            0xD7 => {
+                // XLAT: AL = [DS:BX+AL]
+                let bx = self.regs.gpr16(3);
+                let al = self.regs.gpr8(0);
+                let off = bx.wrapping_add(al as u16);
+                let v = self.read_mem8(bus, self.seg(3), off);
+                self.regs.set_gpr8(0, v);
             }
 
             // ---- loop / jcxz (E0-E3) ----
@@ -672,6 +734,40 @@ impl CpuBackend for Interpreter {
                 if self.regs.gpr16(1) == 0 {
                     self.rel_jump(rel);
                 }
+            }
+
+            // ---- IN / OUT (port I/O) ----
+            0xE4 => {
+                let port = self.fetch8(bus) as u16;
+                self.regs.set_gpr8(0, pio.pio_read8(port));
+            }
+            0xE5 => {
+                let port = self.fetch8(bus) as u16;
+                self.regs.set_gpr16(0, pio.pio_read16(port));
+            }
+            0xE6 => {
+                let port = self.fetch8(bus) as u16;
+                pio.pio_write8(port, self.regs.gpr8(0));
+            }
+            0xE7 => {
+                let port = self.fetch8(bus) as u16;
+                pio.pio_write16(port, self.regs.gpr16(0));
+            }
+            0xEC => {
+                let port = self.regs.gpr16(2); // DX
+                self.regs.set_gpr8(0, pio.pio_read8(port));
+            }
+            0xED => {
+                let port = self.regs.gpr16(2);
+                self.regs.set_gpr16(0, pio.pio_read16(port));
+            }
+            0xEE => {
+                let port = self.regs.gpr16(2);
+                pio.pio_write8(port, self.regs.gpr8(0));
+            }
+            0xEF => {
+                let port = self.regs.gpr16(2);
+                pio.pio_write16(port, self.regs.gpr16(0));
             }
 
             // ---- call / jmp rel ----
@@ -968,8 +1064,21 @@ impl Interpreter {
         self.regs.set_gpr16(idx, self.regs.gpr16(idx).wrapping_add(d as u16));
     }
 
-    /// `INT n`: push flags, CS, IP; load CS:IP from the real-mode IVT; clear IF/TF.
-    fn do_int(&mut self, bus: &mut dyn Bus, n: u8) -> Result<(), CpuError> {
+    /// `INT n`: if a BIOS handler is installed and handles the vector, done.
+    /// Otherwise, push flags/CS/IP; load CS:IP from the real-mode IVT; clear
+    /// IF/TF.
+    fn do_int(
+        &mut self,
+        bus: &mut dyn Bus,
+        pio: &mut dyn PioBus,
+        n: u8,
+    ) -> Result<(), CpuError> {
+        let bios = self.bios.clone();
+        if let Some(bios) = bios {
+            if bios.borrow_mut().handle_int(n, bus, pio, &mut self.regs) {
+                return Ok(());
+            }
+        }
         let flags = self.regs.rflags as u16;
         self.push16(bus, flags);
         self.push16(bus, self.regs.sreg(1)); // CS
@@ -988,7 +1097,7 @@ impl Interpreter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use beemu_mem::Bus;
+    use beemu_mem::{Bus, NopPioBus, PioBus};
 
     /// A minimal flat-RAM bus for unit testing the interpreter.
     struct MockBus {
@@ -1046,8 +1155,9 @@ mod tests {
         cpu.regs.rip = 0x7C00;
         cpu.regs.set_gpr16(4, 0x7C00); // SP
         let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
         for _ in 0..1000 {
-            match cpu.step(&mut bus, &mut clock) {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
                 Ok(StopReason::Done) => {}
                 _ => break,
             }
@@ -1121,8 +1231,9 @@ mod tests {
         cpu.regs.seg.cs = 0;
         cpu.regs.rip = 0x7C00;
         let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
         for _ in 0..1000 {
-            match cpu.step(&mut bus, &mut clock) {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
                 Ok(StopReason::Done) => {}
                 _ => break,
             }
@@ -1150,8 +1261,9 @@ mod tests {
         cpu.regs.rip = 0x7C00;
         cpu.regs.seg.es = 0xB800;
         let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
         for _ in 0..100 {
-            match cpu.step(&mut bus, &mut clock) {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
                 Ok(StopReason::Done) => {}
                 _ => break,
             }
@@ -1160,5 +1272,206 @@ mod tests {
         assert_eq!(bus.read8(0xB8000), 0x48);
         assert_eq!(cpu.regs.gpr16(6), 0x7C09); // si advanced
         assert_eq!(cpu.regs.gpr16(7), 0x0001); // di advanced
+    }
+
+    // ---- Phase 1 instruction tests ----
+
+    /// A mock PIO bus that stores written bytes and returns them on read.
+    struct MockPio {
+        ports: std::collections::HashMap<u16, u8>,
+    }
+    impl MockPio {
+        fn new() -> Self {
+            Self { ports: std::collections::HashMap::new() }
+        }
+    }
+    impl PioBus for MockPio {
+        fn pio_read8(&mut self, port: u16) -> u8 {
+            *self.ports.get(&port).unwrap_or(&0xFF)
+        }
+        fn pio_read16(&mut self, port: u16) -> u16 {
+            let lo = self.pio_read8(port) as u16;
+            let hi = self.pio_read8(port.wrapping_add(1)) as u16;
+            (hi << 8) | lo
+        }
+        fn pio_write8(&mut self, port: u16, v: u8) {
+            self.ports.insert(port, v);
+        }
+        fn pio_write16(&mut self, port: u16, v: u16) {
+            let b = v.to_le_bytes();
+            self.pio_write8(port, b[0]);
+            self.pio_write8(port.wrapping_add(1), b[1]);
+        }
+    }
+
+    #[test]
+    fn out_al_imm8_in_al_imm8() {
+        // out 0x42, al ; mov al, 0xAA ; in al, 0x42 ; hlt
+        let mut bus = MockBus::new(0x10000);
+        bus.write_bytes(0x7C00, &[0xB0, 0x55, 0xE6, 0x42, 0xB0, 0x00, 0xE4, 0x42, 0xF4]);
+        let mut cpu = Interpreter::new();
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.set_gpr16(4, 0x7C00);
+        let mut clock = VirtualClock::new();
+        let mut pio = MockPio::new();
+        for _ in 0..100 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                _ => break,
+            }
+        }
+        assert_eq!(cpu.regs.gpr8(0), 0x55);
+    }
+
+    #[test]
+    fn out_dx_al_in_dx_al() {
+        // mov dx, 0x80 ; mov al, 0xCC ; out dx, al ; in al, dx ; hlt
+        let mut bus = MockBus::new(0x10000);
+        bus.write_bytes(0x7C00, &[
+            0xBA, 0x80, 0x00, // mov dx, 0x80
+            0xB0, 0xCC,       // mov al, 0xCC
+            0xEE,             // out dx, al
+            0xB0, 0x00,       // mov al, 0
+            0xEC,             // in al, dx
+            0xF4,             // hlt
+        ]);
+        let mut cpu = Interpreter::new();
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.set_gpr16(4, 0x7C00);
+        let mut clock = VirtualClock::new();
+        let mut pio = MockPio::new();
+        for _ in 0..100 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                _ => break,
+            }
+        }
+        assert_eq!(cpu.regs.gpr8(0), 0xCC);
+    }
+
+    #[test]
+    fn pushf_popf_roundtrip() {
+        // stc (CF=1) ; pushf ; pop ax ; hlt  → ax should have bit 0 set
+        let cpu = run(&[0xF9, 0x9C, 0x58, 0xF4]);
+        assert!(cpu.regs.gpr16(0) & 0x01 != 0, "CF should be set in popped flags");
+    }
+
+    #[test]
+    fn pushf_popf_modifies_flags() {
+        // stc (CF=1) ; pushf ; clc (CF=0) ; popf ; hlt → CF should be restored to 1
+        let cpu = run(&[0xF9, 0x9C, 0xF8, 0x9D, 0xF4]);
+        assert!(cpu.regs.get_flag(CF), "popf should restore CF=1");
+    }
+
+    #[test]
+    fn sahf_lahf_roundtrip() {
+        // stc (CF=1) ; lahf ; clc (CF=0) ; sahf ; hlt → CF should be restored to 1
+        let cpu = run(&[0xF9, 0x9F, 0xF8, 0x9E, 0xF4]);
+        assert!(cpu.regs.get_flag(CF), "sahf should restore CF=1 from AH");
+    }
+
+    #[test]
+    fn iret_restores_cs_ip_flags() {
+        // Set up an IVT entry at vector 0x10 pointing to a handler that does:
+        //   mov al, 0x42 ; iret
+        // The main code:
+        //   mov al, 0 ; int 0x10 ; hlt
+        // After IRET, al should be 0x42 and we should be back at the hlt.
+        let mut bus = MockBus::new(0x10000);
+
+        // IVT entry for vector 0x10 at address 0x40: IP=0x7D00, CS=0x0000
+        bus.write16(0x40, 0x7D00);
+        bus.write16(0x42, 0x0000);
+
+        // Handler at 0x7D00: mov al, 0x42 ; iret
+        bus.write_bytes(0x7D00, &[0xB0, 0x42, 0xCF]);
+
+        // Main code at 0x7C00: mov al, 0 ; int 0x10 ; hlt
+        bus.write_bytes(0x7C00, &[0xB0, 0x00, 0xCD, 0x10, 0xF4]);
+
+        let mut cpu = Interpreter::new();
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.set_gpr16(4, 0x7000); // SP below our code
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+        for _ in 0..100 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                _ => break,
+            }
+        }
+        assert_eq!(cpu.regs.gpr8(0), 0x42, "handler should have set AL=0x42");
+        assert_eq!(cpu.regs.rip, 0x7C05, "should return to instruction after INT");
+    }
+
+    #[test]
+    fn xlat_translates_byte() {
+        // Set up a translation table at 0x7D00: 'A' at index 0, 'B' at index 1.
+        // Code: mov bx, 0x7D00 ; mov al, 1 ; xlat ; hlt
+        // AL should become 'B' (0x42).
+        let mut bus = MockBus::new(0x10000);
+        bus.write_bytes(0x7D00, &[0x41, 0x42, 0x43]); // 'A', 'B', 'C'
+        bus.write_bytes(0x7C00, &[
+            0xBB, 0x00, 0x7D, // mov bx, 0x7D00
+            0xB0, 0x01,       // mov al, 1
+            0xD7,             // xlat
+            0xF4,             // hlt
+        ]);
+        let mut cpu = Interpreter::new();
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.set_gpr16(4, 0x7000);
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+        for _ in 0..100 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                _ => break,
+            }
+        }
+        assert_eq!(cpu.regs.gpr8(0), 0x42);
+    }
+
+    #[test]
+    fn external_interrupt_delivery() {
+        // Set up an IVT entry at vector 0x08 (IRQ 0) pointing to a handler:
+        //   mov al, 0x99 ; iret
+        // Main code: sti ; hlt ; hlt
+        // The run loop will deliver interrupt 0x08, which sets AL=0x99 and returns.
+        let mut bus = MockBus::new(0x10000);
+        bus.write16(0x20, 0x7D00); // IVT[8] IP
+        bus.write16(0x22, 0x0000); // IVT[8] CS
+        bus.write_bytes(0x7D00, &[0xB0, 0x99, 0xCF]); // handler
+        bus.write_bytes(0x7C00, &[0xFB, 0xF4, 0xF4]); // sti ; hlt ; hlt
+
+        let mut cpu = Interpreter::new();
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.set_gpr16(4, 0x7000);
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+
+        // Step 1: STI (IF=1)
+        let _ = cpu.step(&mut bus, &mut pio, &mut clock);
+        assert!(cpu.regs.get_flag(IF));
+
+        // Step 2: HLT
+        let r = cpu.step(&mut bus, &mut pio, &mut clock);
+        assert_eq!(r.unwrap(), StopReason::Hlt);
+
+        // Deliver external interrupt (as the run loop would)
+        cpu.interrupt(&mut bus, &mut pio, 0x08).unwrap();
+
+        // Step 3: handler's "mov al, 0x99"
+        let _ = cpu.step(&mut bus, &mut pio, &mut clock);
+        assert_eq!(cpu.regs.gpr8(0), 0x99);
+
+        // Step 4: handler's "iret"
+        let _ = cpu.step(&mut bus, &mut pio, &mut clock);
+        // Should return to the second hlt (0x7C02)
+        assert_eq!(cpu.regs.rip, 0x7C02);
     }
 }
