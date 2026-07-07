@@ -1,0 +1,96 @@
+# Machine profile: Intel Q370 / Coffee Lake
+
+This is the **single source of truth** for the fake-real machine identity. Every guest-observable fingerprint is derived from this profile so that no detector can find a contradiction (e.g. SMBIOS says "Intel" while PCI says "Bochs"). It is consumed by `platform` (SMBIOS/ACPI/MPTable generation), `cpu` (CPUID/MSR tables), `devices` (PCI device map), `gpu` (VBIOS/PCI IDs), and `firmware`.
+
+> Status: drafted for Phase 4. Refined as we implement each consuming subsystem. Values are placeholders to be validated against real-hardware dumps during Phase 4 hardening.
+
+## Core
+
+| Field | Value |
+|---|---|
+| CPU | Intel Core i7-8700 (Coffee Lake-S), 6c/12t, 3.20 GHz base / 4.60 GHz turbo |
+| Microarch | Coffee Lake (family 6, model 0x9E, stepping 0xA typical) |
+| Chipset | Intel Q370 (PCH for Coffee Lake-S, consumer/workstation) |
+| Platform | Coffee Lake-S (socket LGA1151) |
+| TSC frequency | 3.2 GHz (model the TSC clock, not the host's) |
+| RAM | 16 GiB DDR4-2666 (2 × 8 GiB) |
+
+## CPUID leaves (consumed by `cpu`)
+
+- `CPUID.0` max basic leaf = `0x16` (Coffee Lake). Vendor string `GenuineIntel`.
+- `CPUID.1.EAX` = family/model/stepping encoded for i7-8700.
+- `CPUID.1.EBX` brand index / CLFLUSH line size / max APIC IDs matching 12 threads.
+- `CPUID.1.ECX/EDX` feature flags: AVX, SSE4.2, AES-NI, RDTSCP, TSC-deadline, x2APIC, etc. — exact set to match a real dump.
+- Hypervisor bit (`CPUID.1.ECX[31]`) = **0**. No hypervisor present leaf (`CPUID.0x40000000` absent).
+- `CPUID.7`/`7.1` structured feature flags.
+- `CPUID.0x10` / `0x12` / `0x16` (topology, Intel PT, frequency/turbo) present and matching.
+- Cache/TLB leaves (`CPUID.2`, `CPUID.4.*`) matching the Coffee Lake cache hierarchy (L1I 32K, L1D 32K, L2 256K, L3 12M).
+
+## MSRs (consumed by `cpu`)
+
+Implement the **whitelist** a real i7-8700 exposes, with values matching a bare-metal dump. Block/deviate on anything not in the whitelist. Notable:
+- `IA32_MISC_ENABLE`, `IA32_PLATFORM_INFO`, `IA32_PERF_STATUS`, `IA32_THERM_STATUS`
+- `IA32_APIC_BASE`, `IA32_EFER`, `IA32_STAR/LSTAR/CSTAR/SFMASK`, `IA32_FMASK`
+- `IA32_TSX_CTRL`, `IA32_ARCH_CAPABILITIES` (post-Spectre quirks)
+- TSC-related: `IA32_TSC_ADJUST`, `IA32_TSC_AUX` (for RDTSCP)
+
+## SMBIOS / DMI (consumed by `platform`)
+
+| Type | Field | Value |
+|---|---|---|
+| Type 0 BIOS | Vendor | "American Megatrends Inc." |
+| Type 0 BIOS | Version | e.g. "Q370M-Plus.2401" (ASUS-style; finalize vendor choice) |
+| Type 1 System | Manufacturer / Product / Serial | coherent set, e.g. ASUS PRIME Q370M |
+| Type 2 Baseboard | Manufacturer / Product | matches Type 1 |
+| Type 4 CPU | Socket "LGA1151", version "Intel Core i7-8700", voltage, max speed | from profile |
+| Type 17 Memory | DDR4-2666, manufacturer (Micron/Samsung/Hynix), part number | realistic |
+| Type 127 | End-of-table | — |
+
+## ACPI (consumed by `platform`)
+
+- RSDP → XSDT → FADT / DSDT / MADT / HPET / MCFG / FACS.
+- OEM IDs (`RSDP.OEM` / table OEM) coherent with the SMBIOS vendor.
+- MADT: 1 LAPIC + 12 LAPIC NMI entries (12 threads) + IOAPIC.
+- HPET: 1 block, min tick period matching real PCH.
+- MCFG: ECAM base for the PCIe config space of the Q370 root complex.
+- FADT: `PM1a_EVT/CNT` blocks, `X_FIRMWARE_WAKE` etc. matching ICH/PCH PM regs.
+- DSDT: device scope (`\_SB.PCI0`, `\_SB.PCI0.LPCB`, `\_SB.PCI0.GP2` etc.) modeling the Q370 topology.
+
+## PCI device map (consumed by `devices` + `platform`)
+
+| BDF | Device | Vendor:Device ID | Notes |
+|---|---|---|---|
+| 00:00.0 | Host bridge | 8086:3EC6 | Coffee Lake DRAM ctrl |
+| 00:02.0 | iGPU (future) | 8086:3E98 | UHD 630 (CFL); framebuffer-only first |
+| 00:14.0 | USB xHCI | 8086:A36D | Sunrise Point/Coffee Lake xHCI |
+| 00:16.0 | MEI | 8086:A360 | Intel ME |
+| 00:1F.0 | ISA bridge / LPC | 8086:A30D | Q370 LPC |
+| 00:1F.2 | SATA AHCI | 8086:A352 | Q370 SATA |
+| 00:1F.6 | SMBus | 8086:A2A3 | — |
+| 01:00.0 | dGPU (future, optional) | e.g. 10DE:xxxx | optional NVIDIA for "has dGPU" realism |
+
+> Class codes, revision IDs, subsystem IDs, and capability lists all populated to match a real `lspci -nnvv` dump.
+
+## Network (consumed by `devices`)
+
+- Emulate an Intel I219-V (or I210) NIC with the real 8086:15D3 device ID.
+- MAC OUI = Intel's real OUI (first 3 octets a real Intel range) to pass OUI-based detection.
+- EEPROM/flash contents modeled so the guest driver finds plausible NVM data.
+
+## Disk (consumed by `devices`)
+
+- AHCI controller (00:1F.2) presenting one SATA SSD.
+- Identify Device data: model string ("Samsung SSD 860" or similar), serial, firmware rev — all plausible and coherent.
+- No "QEMU HARDDISK" / "VBOX HARDDISK" / virtio strings anywhere.
+
+## GPU / VBIOS (consumed by `gpu`)
+
+- PCI IDs 8086:3E98 (UHD 630, Coffee Lake).
+- VBIOS shadow at 0xC0000 with a plausible Intel VBIOS image header (real iGPU VBIOS is signed; we model a plausible-looking structure for the parts the guest inspects).
+- Framebuffer-only rendering first; i915-class command parsing in Phase 7.
+
+## Timing model (consumed by `timing`)
+
+- TSC advances by **retired-instruction count × modeled CPI + memory-access latency**, calibrated so the apparent frequency is 3.2 GHz.
+- Cache hierarchy modeled enough for plausible Flush+Reload timing patterns.
+- APIC-timer / HPET / PIT frequencies derived from the same virtual clock so all timing is internally consistent (a major anti-detection lever).
