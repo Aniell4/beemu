@@ -6,8 +6,10 @@
 //! differential testing. Phase 0 ships only the interpreter; the trait exists
 //! so the seam is in place.
 
-use beemu_mem::Bus;
+use beemu_mem::{Bus, PioBus};
 use beemu_timing::VirtualClock;
+
+use crate::regs::Regs;
 
 /// Why `step` returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,5 +53,28 @@ impl std::error::Error for CpuError {}
 pub trait CpuBackend {
     /// Execute one guest instruction, advancing the virtual clock by the
     /// modeled cycles it retired.
-    fn step(&mut self, bus: &mut dyn Bus, clock: &mut VirtualClock) -> Result<StopReason, CpuError>;
+    fn step(
+        &mut self,
+        bus: &mut dyn Bus,
+        pio: &mut dyn PioBus,
+        clock: &mut VirtualClock,
+    ) -> Result<StopReason, CpuError>;
+}
+
+/// BIOS interrupt handler. When set on the interpreter, `INT n` first asks the
+/// handler if it wants to service vector `n`. If it returns `true`, the
+/// interrupt is considered handled (no IVT dispatch). If `false`, the
+/// interpreter falls through to the real-mode IVT as normal.
+///
+/// This lets the vmm provide INT 10h (video) and INT 16h (keyboard) services
+/// in Rust without a real BIOS ROM. A real BIOS (SeaBIOS) can replace this
+/// later.
+pub trait BiosHandler {
+    fn handle_int(
+        &mut self,
+        n: u8,
+        bus: &mut dyn Bus,
+        pio: &mut dyn PioBus,
+        regs: &mut Regs,
+    ) -> bool;
 }

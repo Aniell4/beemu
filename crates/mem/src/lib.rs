@@ -6,6 +6,12 @@
 //! [`Bus`] trait (implemented by [`PhysBus`]), which keeps the CPU crate
 //! decoupled from the concrete bus so future backends and the differential
 //! test harness can substitute a mock bus.
+//!
+//! The [`pio`] module provides the separate 16-bit port I/O address space.
+
+pub mod pio;
+
+pub use pio::{NopPioBus, Pio, PioBus, PioBusImpl};
 
 use std::cell::RefCell;
 use std::rc::Rc;

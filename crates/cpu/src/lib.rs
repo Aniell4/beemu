@@ -9,6 +9,6 @@ pub mod interpreter;
 pub mod modrm;
 pub mod regs;
 
-pub use backend::{CpuBackend, CpuError, StopReason};
+pub use backend::{BiosHandler, CpuBackend, CpuError, StopReason};
 pub use interpreter::Interpreter;
 pub use regs::Regs;
