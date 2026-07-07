@@ -11,4 +11,5 @@ pub mod regs;
 
 pub use backend::{BiosHandler, CpuBackend, CpuError, StopReason};
 pub use interpreter::Interpreter;
+pub use modrm::{Modrm16Full, Modrm32Full};
 pub use regs::Regs;

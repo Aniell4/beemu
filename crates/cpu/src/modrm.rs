@@ -1,4 +1,4 @@
-//! 16-bit ModR/M decoding (real-mode addressing).
+//! 16-bit and 32-bit ModR/M decoding.
 //!
 //! 16-bit effective addresses are formed from a base register pair (or a
 //! single register, or a direct displacement) plus an optional displacement.
@@ -6,7 +6,8 @@
 //! override prefix replaces the default. The interpreter applies the override
 //! after this function returns the default segment.
 //!
-//! 32/64-bit addressing modes (with SIB) arrive in Phases 2-3.
+//! 32-bit addressing modes (with SIB byte) are implemented in
+//! [`Modrm32Full`]. 64-bit addressing (long mode) arrives in Phase 3.
 
 /// 16-bit base register used in an effective address.
 #[derive(Clone, Copy, Debug)]
@@ -114,6 +115,178 @@ impl Modrm16Full {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 32-bit ModR/M decoding
+// ---------------------------------------------------------------------------
+
+/// A decoded 32-bit ModR/M operand.
+///
+/// `reg` is the reg field (always a register index). When `is_mem` is false the
+/// rm field selects a register (`rm_reg`); when true it selects a memory
+/// operand with optional SIB byte, base register, index register, scale, and
+/// displacement.
+///
+/// The effective address is: `base + index * (2^scale) + disp`.
+/// - `base = None` means the base is a disp32 (the SIB base=101 + mod=00
+///   special case), or EBP is absent.
+/// - `index = None` means no index (the SIB index=100 / ESP special case).
+///
+/// Default segment: SS when the base register is EBP (index 5) or ESP (index 4)
+/// in certain SIB configurations, else DS. A segment override replaces it.
+#[derive(Clone, Copy, Debug)]
+pub struct Modrm32Full {
+    pub reg: u8,
+    pub is_mem: bool,
+    pub rm_reg: u8,
+    pub seg: u8,
+    pub has_sib: bool,
+    /// Base register index (0..7 = EAX,ECX,EDX,EBX,ESP,EBP,ESI,EDI), or None
+    /// if the base is a displacement (SIB base=101 + mod=00).
+    pub base: Option<u8>,
+    /// Index register index (0..7), or None if SIB index=100 (ESP = no index).
+    pub index: Option<u8>,
+    /// Scale factor: 0=1x, 1=2x, 2=4x, 3=8x.
+    pub scale: u8,
+    /// Displacement (sign-extended disp8 or raw disp32).
+    pub disp: i32,
+}
+
+impl Modrm32Full {
+    /// Decode a 32-bit ModR/M. `sib_byte` is `Some(byte)` if the caller has
+    /// already fetched the SIB byte (the interpreter fetches it as part of the
+    /// decode). `fetch_disp` reads subsequent displacement bytes.
+    pub fn decode(
+        modrm: u8,
+        sib_byte: Option<u8>,
+        mut fetch_disp: impl FnMut() -> u8,
+    ) -> Modrm32Full {
+        let mod_field = modrm >> 6;
+        let reg = (modrm >> 3) & 7;
+        let rm = modrm & 7;
+
+        if mod_field == 3 {
+            return Modrm32Full {
+                reg,
+                is_mem: false,
+                rm_reg: rm,
+                seg: 0,
+                has_sib: false,
+                base: None,
+                index: None,
+                scale: 0,
+                disp: 0,
+            };
+        }
+
+        // rm=100 with mod!=3: SIB byte follows.
+        let has_sib = rm == 4;
+
+        if has_sib {
+            let sib = sib_byte.unwrap_or(0);
+            let scale = (sib >> 6) & 3;
+            let index = (sib >> 3) & 7;
+            let base = sib & 7;
+
+            // SIB index=100 (ESP) means no index.
+            let index_reg = if index == 4 { None } else { Some(index) };
+
+            // SIB base=101 with mod=00: base is a disp32 (no register base).
+            // With mod=01 or mod=10: base is EBP (5) + displacement.
+            let (base_reg, disp, seg) = if base == 5 && mod_field == 0 {
+                // disp32 follows; no base register.
+                let d = fetch_disp32(&mut fetch_disp);
+                // No EBP base, so default segment is DS.
+                (None, d, 3u8)
+            } else {
+                let base_reg = Some(base);
+                // Default segment: SS if base is EBP (5) or ESP (4).
+                let seg = if base == 5 || base == 4 { 2u8 } else { 3u8 };
+                let d = match mod_field {
+                    0 => 0,
+                    1 => fetch_disp8(&mut fetch_disp),
+                    2 => fetch_disp32(&mut fetch_disp),
+                    _ => unreachable!(),
+                };
+                (base_reg, d, seg)
+            };
+
+            return Modrm32Full {
+                reg,
+                is_mem: true,
+                rm_reg: 0,
+                seg,
+                has_sib: true,
+                base: base_reg,
+                index: index_reg,
+                scale,
+                disp,
+            };
+        }
+
+        // No SIB byte.
+        // rm=101 with mod=00: [disp32], no base register.
+        if rm == 5 && mod_field == 0 {
+            let d = fetch_disp32(&mut fetch_disp);
+            return Modrm32Full {
+                reg,
+                is_mem: true,
+                rm_reg: 0,
+                seg: 3, // DS (no EBP base)
+                has_sib: false,
+                base: None,
+                index: None,
+                scale: 0,
+                disp: d,
+            };
+        }
+
+        // Standard base register. Default segment: SS if base is EBP (5).
+        let seg = if rm == 5 { 2u8 } else { 3u8 };
+        let disp = match mod_field {
+            0 => 0,
+            1 => fetch_disp8(&mut fetch_disp),
+            2 => fetch_disp32(&mut fetch_disp),
+            _ => unreachable!(),
+        };
+
+        Modrm32Full {
+            reg,
+            is_mem: true,
+            rm_reg: 0,
+            seg,
+            has_sib: false,
+            base: Some(rm),
+            index: None,
+            scale: 0,
+            disp,
+        }
+    }
+
+    /// Compute the 32-bit effective address from the current register values.
+    pub fn effective_addr(&self, regs: &[u32; 8]) -> u32 {
+        let mut addr: i64 = self.disp as i64;
+        if let Some(b) = self.base {
+            addr += regs[b as usize] as i64;
+        }
+        if let Some(i) = self.index {
+            addr += (regs[i as usize] as i64) << self.scale;
+        }
+        addr as u32
+    }
+}
+
+fn fetch_disp8(fetch: &mut impl FnMut() -> u8) -> i32 {
+    fetch() as i8 as i32
+}
+
+fn fetch_disp32(fetch: &mut impl FnMut() -> u8) -> i32 {
+    let b0 = fetch();
+    let b1 = fetch();
+    let b2 = fetch();
+    let b3 = fetch();
+    u32::from_le_bytes([b0, b1, b2, b3]) as i32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,5 +334,115 @@ mod tests {
         assert_eq!(m.seg, 3);
         assert_eq!(m.disp, 0);
         assert_eq!(m.offset(0x1234, 0, 0x10, 0), 0x1244);
+    }
+
+    // ---- 32-bit ModR/M tests ----
+
+    fn decode32_with(modrm: u8, sib: Option<u8>, disps: &[u8]) -> Modrm32Full {
+        let mut i = 0;
+        let sib_byte = sib;
+        Modrm32Full::decode(modrm, sib_byte, || {
+            let b = disps[i];
+            i += 1;
+            b
+        })
+    }
+
+    #[test]
+    fn mod32_11_is_register() {
+        let m = decode32_with(0xC0, None, &[]);
+        assert!(!m.is_mem);
+        assert_eq!(m.rm_reg, 0);
+        assert_eq!(m.reg, 0);
+    }
+
+    #[test]
+    fn mod32_00_direct_disp32() {
+        // mod=00 rm=101: [disp32], segment DS
+        let m = decode32_with(0x05, None, &[0x00, 0x80, 0x0B, 0x00]);
+        assert!(m.is_mem);
+        assert_eq!(m.seg, 3); // DS
+        assert_eq!(m.disp, 0x000B8000);
+        assert!(!m.has_sib);
+    }
+
+    #[test]
+    fn mod32_00_rm_eax() {
+        // mod=00 rm=000: [EAX], segment DS
+        let m = decode32_with(0x00, None, &[]);
+        assert!(m.is_mem);
+        assert_eq!(m.seg, 3);
+        assert_eq!(m.base, Some(0)); // EAX
+        assert_eq!(m.index, None);
+        assert_eq!(m.scale, 0);
+        assert_eq!(m.disp, 0);
+    }
+
+    #[test]
+    fn mod32_01_rm_ebp_disp8() {
+        // mod=01 rm=101: [EBP+disp8], segment SS
+        let m = decode32_with(0x45, None, &[0x08]);
+        assert!(m.is_mem);
+        assert_eq!(m.seg, 2); // SS (EBP-based)
+        assert_eq!(m.base, Some(5)); // EBP
+        assert_eq!(m.disp, 8);
+    }
+
+    #[test]
+    fn mod32_sib_base_eax_index_ecx_scale2() {
+        // mod=00 rm=100 (SIB follows), SIB: scale=10b(4x), index=001(ECX), base=000(EAX)
+        // modrm = 0b00_000_100 = 0x04
+        // SIB   = 0b10_001_000 = 0x88
+        // -> [EAX + ECX*4], segment DS
+        let m = decode32_with(0x04, Some(0x88), &[]);
+        assert!(m.is_mem);
+        assert!(m.has_sib);
+        assert_eq!(m.base, Some(0)); // EAX
+        assert_eq!(m.index, Some(1)); // ECX
+        assert_eq!(m.scale, 2);
+        assert_eq!(m.seg, 3); // DS
+    }
+
+    #[test]
+    fn mod32_sib_no_index() {
+        // modrm=0x04 (rm=100, SIB follows), SIB: index=100(ESP=no index), base=000(EAX)
+        // SIB = 0b00_100_000 = 0x20
+        let m = decode32_with(0x04, Some(0x20), &[]);
+        assert!(m.is_mem);
+        assert_eq!(m.index, None); // ESP as index = no index
+        assert_eq!(m.base, Some(0));
+    }
+
+    #[test]
+    fn mod32_sib_base_ebp_disp32() {
+        // modrm=0x04 (rm=100, SIB follows), SIB base=101(special with mod=00)
+        // SIB = 0b00_000_101 = 0x05, index=000(EAX)
+        let m = decode32_with(0x04, Some(0x05), &[0x00, 0x10, 0x00, 0x00]);
+        assert!(m.is_mem);
+        assert_eq!(m.base, None); // base replaced by disp32
+        assert_eq!(m.index, Some(0)); // EAX as index
+        assert_eq!(m.disp, 0x1000);
+        assert_eq!(m.seg, 3); // DS (no EBP base)
+    }
+
+    #[test]
+    fn mod32_10_rm_edx_disp32() {
+        // mod=10 rm=010: [EDX+disp32], segment DS
+        // modrm = 0b10_000_010 = 0x82
+        let m = decode32_with(0x82, None, &[0x00, 0x00, 0x01, 0x00]);
+        assert!(m.is_mem);
+        assert_eq!(m.base, Some(2)); // EDX
+        assert_eq!(m.disp, 0x00010000);
+    }
+
+    #[test]
+    fn mod32_sib_scale_8() {
+        // modrm=0x04 (rm=100, SIB), SIB: scale=11b(8), index=010(EDX), base=000(EAX)
+        // SIB = 0b11_010_000 = 0xD0
+        let m = decode32_with(0x04, Some(0xD0), &[]);
+        assert!(m.is_mem);
+        assert_eq!(m.scale, 3); // 2^3 = 8
+        assert_eq!(m.index, Some(2)); // EDX
+        assert_eq!(m.base, Some(0)); // EAX
     }
 }

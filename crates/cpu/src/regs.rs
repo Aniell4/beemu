@@ -163,4 +163,54 @@ impl Regs {
     pub fn lin(&self, seg: u8, off: u16) -> u64 {
         ((self.sreg(seg) as u64) << 4) + off as u64
     }
+
+    // ---- 32-bit GPR access (index 0..8 = EAX,ECX,EDX,EBX,ESP,EBP,ESI,EDI) ----
+    pub fn gpr32(&self, i: u8) -> u32 {
+        match i & 7 {
+            0 => self.rax as u32,
+            1 => self.rcx as u32,
+            2 => self.rdx as u32,
+            3 => self.rbx as u32,
+            4 => self.rsp as u32,
+            5 => self.rbp as u32,
+            6 => self.rsi as u32,
+            7 => self.rdi as u32,
+            _ => unreachable!(),
+        }
+    }
+    /// Write a 32-bit GPR, zeroing bits 63:32 (x86-32 semantics: 32-bit
+    /// writes zero-extend to 64 bits).
+    pub fn set_gpr32(&mut self, i: u8, v: u32) {
+        let val = v as u64;
+        match i & 7 {
+            0 => self.rax = val,
+            1 => self.rcx = val,
+            2 => self.rdx = val,
+            3 => self.rbx = val,
+            4 => self.rsp = val,
+            5 => self.rbp = val,
+            6 => self.rsi = val,
+            7 => self.rdi = val,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Generic GPR read by operand width (1=8, 2=16, 4=32).
+    pub fn gpr(&self, i: u8, width: u8) -> u32 {
+        match width {
+            1 => self.gpr8(i) as u32,
+            2 => self.gpr16(i) as u32,
+            4 => self.gpr32(i),
+            _ => unreachable!(),
+        }
+    }
+    /// Generic GPR write by operand width.
+    pub fn set_gpr(&mut self, i: u8, width: u8, v: u32) {
+        match width {
+            1 => self.set_gpr8(i, v as u8),
+            2 => self.set_gpr16(i, v as u16),
+            4 => self.set_gpr32(i, v),
+            _ => unreachable!(),
+        }
+    }
 }

@@ -97,6 +97,11 @@ impl Interpreter {
         let hi = self.fetch8(bus) as u16;
         (hi << 8) | lo
     }
+    fn fetch32(&mut self, bus: &dyn Bus) -> u32 {
+        let lo = self.fetch16(bus) as u32;
+        let hi = self.fetch16(bus) as u32;
+        (hi << 16) | lo
+    }
     fn fetch_s8(&mut self, bus: &dyn Bus) -> i8 {
         self.fetch8(bus) as i8
     }
@@ -128,6 +133,13 @@ impl Interpreter {
     fn write_mem16(&mut self, bus: &mut dyn Bus, seg: u8, off: u16, v: u16) {
         bus.write16(self.regs.lin(seg, off), v);
     }
+    fn read_mem32(&self, bus: &dyn Bus, seg: u8, off: u16) -> u32 {
+        let lin = self.regs.lin(seg, off);
+        bus.read32(lin)
+    }
+    fn write_mem32(&mut self, bus: &mut dyn Bus, seg: u8, off: u16, v: u32) {
+        bus.write32(self.regs.lin(seg, off), v);
+    }
 
     // ---- stack (SS:SP) ----
     fn push16(&mut self, bus: &mut dyn Bus, v: u16) {
@@ -139,6 +151,17 @@ impl Interpreter {
         let sp = self.regs.gpr16(4);
         let v = self.read_mem16(bus, 2, sp);
         self.regs.set_gpr16(4, sp.wrapping_add(2));
+        v
+    }
+    fn push32(&mut self, bus: &mut dyn Bus, v: u32) {
+        let sp = self.regs.gpr16(4).wrapping_sub(4);
+        self.regs.set_gpr16(4, sp);
+        self.write_mem32(bus, 2, sp, v);
+    }
+    fn pop32(&mut self, bus: &mut dyn Bus) -> u32 {
+        let sp = self.regs.gpr16(4);
+        let v = self.read_mem32(bus, 2, sp);
+        self.regs.set_gpr16(4, sp.wrapping_add(4));
         v
     }
 
@@ -183,16 +206,51 @@ impl Interpreter {
             self.regs.set_gpr16(m.rm_reg, v);
         }
     }
+    fn read_rm32(&self, bus: &dyn Bus, m: &Modrm16Full) -> u32 {
+        if m.is_mem {
+            self.read_mem32(bus, self.seg(m.seg), self.rm_off(m))
+        } else {
+            self.regs.gpr32(m.rm_reg)
+        }
+    }
+    fn write_rm32(&mut self, bus: &mut dyn Bus, m: &Modrm16Full, v: u32) {
+        if m.is_mem {
+            self.write_mem32(bus, self.seg(m.seg), self.rm_off(m), v);
+        } else {
+            self.regs.set_gpr32(m.rm_reg, v);
+        }
+    }
+
+    // ---- generic width-dispatched RM access ----
+    /// Read an r/m operand by operand width (1, 2, or 4 bytes).
+    fn read_rm(&self, bus: &dyn Bus, m: &Modrm16Full, width: u8) -> u32 {
+        match width {
+            1 => self.read_rm8(bus, m) as u32,
+            2 => self.read_rm16(bus, m) as u32,
+            4 => self.read_rm32(bus, m),
+            _ => unreachable!(),
+        }
+    }
+    /// Write an r/m operand by operand width.
+    fn write_rm(&mut self, bus: &mut dyn Bus, m: &Modrm16Full, width: u8, v: u32) {
+        match width {
+            1 => self.write_rm8(bus, m, v as u8),
+            2 => self.write_rm16(bus, m, v as u16),
+            4 => self.write_rm32(bus, m, v),
+            _ => unreachable!(),
+        }
+    }
 
     // ---- flag computation ----
     fn parity8(v: u8) -> bool {
         (v.count_ones() & 1) == 0
     }
     fn mask_sign(width: u8) -> (u32, u32) {
-        if width == 8 {
-            (0xFF, 0x80)
-        } else {
-            (0xFFFF, 0x8000)
+        match width {
+            8 => (0xFF, 0x80),
+            16 => (0xFFFF, 0x8000),
+            32 => (0xFFFFFFFF, 0x80000000),
+            _ => unreachable!(),
         }
     }
     fn set_szp(&mut self, r: u32, width: u8) {
@@ -347,17 +405,11 @@ impl CpuBackend for Interpreter {
                 0x3E => self.seg_override = Some(3), // DS
                 0x64 => self.seg_override = Some(4), // FS
                 0x65 => self.seg_override = Some(5), // GS
-                0xF0 => { /* lock: ignore in Phase 0 */ }
+                0xF0 => { /* lock: ignore */ }
                 0xF2 => self.rep = Some(RepPrefix::Repne),
                 0xF3 => self.rep = Some(RepPrefix::Rep),
-                0x66 => {
-                    self.opsize_32 = true;
-                    return Err(self.unimpl(0x66, "32-bit operand size (Phase 2)"));
-                }
-                0x67 => {
-                    self.addr_32 = true;
-                    return Err(self.unimpl(0x67, "32-bit address size (Phase 2)"));
-                }
+                0x66 => self.opsize_32 = true,
+                0x67 => self.addr_32 = true,
                 _ => {
                     self.opcode = b;
                     break;
@@ -366,48 +418,40 @@ impl CpuBackend for Interpreter {
         }
         let op = self.opcode;
 
+        // Effective operand and address widths for this instruction.
+        // Real mode: default 16-bit, 0x66 -> 32-bit operand, 0x67 -> 32-bit address.
+        // Protected mode (32-bit): default 32-bit, 0x66 -> 16-bit, 0x67 -> 16-bit.
+        // Phase 2a: we're still in real mode, so default is 16-bit.
+        let osize: u8 = if self.opsize_32 { 4 } else { 2 }; // operand width in bytes
+        let _asize: u8 = if self.addr_32 { 4 } else { 2 }; // address width (2a uses 16-bit addr)
+
         // ---- ALU family 0x00-0x3D (forms 0-5; 6,7 handled separately) ----
         if op < 0x40 && (op & 7) < 6 {
             let alu = Self::alu_from_bits(op >> 3);
+            let wbits: u8 = if op & 7 == 0 || op & 7 == 2 || op & 7 == 4 {
+                8
+            } else {
+                osize * 8
+            };
             match op & 7 {
-                0 => {
-                    // r/m8, r8
+                0 | 1 => {
+                    // r/m, r
                     let m = self.decode_modrm(bus);
-                    let r = self.regs.gpr8(m.reg);
-                    let a = self.read_rm8(bus, &m) as u32;
-                    let res = self.alu_op(alu, a, r as u32, 8) as u8;
+                    let r = self.regs.gpr(m.reg, wbits / 8);
+                    let a = self.read_rm(bus, &m, wbits / 8);
+                    let res = self.alu_op(alu, a, r, wbits);
                     if Self::alu_writes_back(alu) {
-                        self.write_rm8(bus, &m, res);
+                        self.write_rm(bus, &m, wbits / 8, res);
                     }
                 }
-                1 => {
-                    // r/m16, r16
+                2 | 3 => {
+                    // r, r/m
                     let m = self.decode_modrm(bus);
-                    let r = self.regs.gpr16(m.reg);
-                    let a = self.read_rm16(bus, &m) as u32;
-                    let res = self.alu_op(alu, a, r as u32, 16) as u16;
+                    let rm = self.read_rm(bus, &m, wbits / 8);
+                    let a = self.regs.gpr(m.reg, wbits / 8);
+                    let res = self.alu_op(alu, a, rm, wbits);
                     if Self::alu_writes_back(alu) {
-                        self.write_rm16(bus, &m, res);
-                    }
-                }
-                2 => {
-                    // r8, r/m8
-                    let m = self.decode_modrm(bus);
-                    let rm = self.read_rm8(bus, &m);
-                    let a = self.regs.gpr8(m.reg) as u32;
-                    let res = self.alu_op(alu, a, rm as u32, 8) as u8;
-                    if Self::alu_writes_back(alu) {
-                        self.regs.set_gpr8(m.reg, res);
-                    }
-                }
-                3 => {
-                    // r16, r/m16
-                    let m = self.decode_modrm(bus);
-                    let rm = self.read_rm16(bus, &m);
-                    let a = self.regs.gpr16(m.reg) as u32;
-                    let res = self.alu_op(alu, a, rm as u32, 16) as u16;
-                    if Self::alu_writes_back(alu) {
-                        self.regs.set_gpr16(m.reg, res);
+                        self.regs.set_gpr(m.reg, wbits / 8, res);
                     }
                 }
                 4 => {
@@ -420,12 +464,16 @@ impl CpuBackend for Interpreter {
                     }
                 }
                 5 => {
-                    // ax, imm16
-                    let imm = self.fetch16(bus) as u32;
-                    let a = self.regs.gpr16(0) as u32;
-                    let res = self.alu_op(alu, a, imm, 16) as u16;
+                    // eAX, imm16/imm32
+                    let imm = if osize == 4 {
+                        self.fetch32(bus)
+                    } else {
+                        self.fetch16(bus) as u32
+                    };
+                    let a = self.regs.gpr(0, osize);
+                    let res = self.alu_op(alu, a, imm, osize * 8);
                     if Self::alu_writes_back(alu) {
-                        self.regs.set_gpr16(0, res);
+                        self.regs.set_gpr(0, osize, res);
                     }
                 }
                 _ => unreachable!(),
@@ -453,40 +501,58 @@ impl CpuBackend for Interpreter {
                 self.regs.set_sreg(3, v);
             }
 
-            // ---- inc/dec 16-bit reg (0x40-0x4F) ----
+            // ---- inc/dec reg (0x40-0x4F) ----
             0x40..=0x47 => {
                 let i = op & 7;
-                let v = self.regs.gpr16(i) as u32;
-                // inc preserves CF
+                let v = self.regs.gpr(i, osize);
                 let cf = self.regs.get_flag(CF);
-                let r = self.alu_add(v, 1, 16);
+                let r = self.alu_add(v, 1, osize * 8);
                 self.regs.set_flag(CF, cf);
-                self.regs.set_gpr16(i, r as u16);
+                self.regs.set_gpr(i, osize, r);
             }
             0x48..=0x4F => {
                 let i = op & 7;
-                let v = self.regs.gpr16(i) as u32;
+                let v = self.regs.gpr(i, osize);
                 let cf = self.regs.get_flag(CF);
-                let r = self.alu_sub(v, 1, 16);
+                let r = self.alu_sub(v, 1, osize * 8);
                 self.regs.set_flag(CF, cf);
-                self.regs.set_gpr16(i, r as u16);
+                self.regs.set_gpr(i, osize, r);
             }
 
-            // ---- push/pop 16-bit reg (0x50-0x5F) ----
-            0x50..=0x57 => self.push16(bus, self.regs.gpr16(op & 7)),
+            // ---- push/pop reg (0x50-0x5F) ----
+            0x50..=0x57 => {
+                if osize == 4 {
+                    self.push32(bus, self.regs.gpr32(op & 7));
+                } else {
+                    self.push16(bus, self.regs.gpr16(op & 7));
+                }
+            }
             0x58..=0x5F => {
-                let v = self.pop16(bus);
-                self.regs.set_gpr16(op & 7, v);
+                let v = if osize == 4 {
+                    self.pop32(bus)
+                } else {
+                    self.pop16(bus) as u32
+                };
+                self.regs.set_gpr(op & 7, osize, v);
             }
 
-            // ---- push imm16 / push imm8 sign-extended ----
+            // ---- push imm16/imm32 / push imm8 sign-extended ----
             0x68 => {
-                let v = self.fetch16(bus);
-                self.push16(bus, v);
+                if osize == 4 {
+                    let v = self.fetch32(bus);
+                    self.push32(bus, v);
+                } else {
+                    let v = self.fetch16(bus);
+                    self.push16(bus, v);
+                }
             }
             0x6A => {
-                let v = self.fetch_s8(bus) as i16 as u16;
-                self.push16(bus, v);
+                let v = self.fetch_s8(bus) as i32;
+                if osize == 4 {
+                    self.push32(bus, v as u32);
+                } else {
+                    self.push16(bus, v as u16);
+                }
             }
 
             // ---- Jcc rel8 (0x70-0x7F) ----
@@ -511,21 +577,25 @@ impl CpuBackend for Interpreter {
             0x81 => {
                 let m = self.decode_modrm(bus);
                 let alu = Self::alu_from_bits(m.reg);
-                let imm = self.fetch16(bus) as u32;
-                let a = self.read_rm16(bus, &m) as u32;
-                let res = self.alu_op(alu, a, imm, 16) as u16;
+                let imm = if osize == 4 {
+                    self.fetch32(bus)
+                } else {
+                    self.fetch16(bus) as u32
+                };
+                let a = self.read_rm(bus, &m, osize);
+                let res = self.alu_op(alu, a, imm, osize * 8);
                 if Self::alu_writes_back(alu) {
-                    self.write_rm16(bus, &m, res);
+                    self.write_rm(bus, &m, osize, res);
                 }
             }
             0x83 => {
                 let m = self.decode_modrm(bus);
                 let alu = Self::alu_from_bits(m.reg);
-                let imm = self.fetch_s8(bus) as i16 as u16 as u32;
-                let a = self.read_rm16(bus, &m) as u32;
-                let res = self.alu_op(alu, a, imm, 16) as u16;
+                let imm = self.fetch_s8(bus) as i32 as u32;
+                let a = self.read_rm(bus, &m, osize);
+                let res = self.alu_op(alu, a, imm, osize * 8);
                 if Self::alu_writes_back(alu) {
-                    self.write_rm16(bus, &m, res);
+                    self.write_rm(bus, &m, osize, res);
                 }
             }
 
@@ -538,9 +608,9 @@ impl CpuBackend for Interpreter {
             }
             0x85 => {
                 let m = self.decode_modrm(bus);
-                let r = self.regs.gpr16(m.reg);
-                let a = self.read_rm16(bus, &m) as u32;
-                self.alu_logic(a & r as u32, 16);
+                let r = self.regs.gpr(m.reg, osize);
+                let a = self.read_rm(bus, &m, osize);
+                self.alu_logic(a & r, osize * 8);
             }
             0xA8 => {
                 let imm = self.fetch8(bus) as u32;
@@ -548,9 +618,13 @@ impl CpuBackend for Interpreter {
                 self.alu_logic(a & imm, 8);
             }
             0xA9 => {
-                let imm = self.fetch16(bus) as u32;
-                let a = self.regs.gpr16(0) as u32;
-                self.alu_logic(a & imm, 16);
+                let imm = if osize == 4 {
+                    self.fetch32(bus)
+                } else {
+                    self.fetch16(bus) as u32
+                };
+                let a = self.regs.gpr(0, osize);
+                self.alu_logic(a & imm, osize * 8);
             }
 
             // ---- xchg ----
@@ -563,10 +637,10 @@ impl CpuBackend for Interpreter {
             }
             0x87 => {
                 let m = self.decode_modrm(bus);
-                let r = self.regs.gpr16(m.reg);
-                let rm = self.read_rm16(bus, &m);
-                self.regs.set_gpr16(m.reg, rm);
-                self.write_rm16(bus, &m, r);
+                let r = self.regs.gpr(m.reg, osize);
+                let rm = self.read_rm(bus, &m, osize);
+                self.regs.set_gpr(m.reg, osize, rm);
+                self.write_rm(bus, &m, osize, r);
             }
             0x90 => { /* nop */ }
             0x91..=0x97 => {
@@ -588,10 +662,21 @@ impl CpuBackend for Interpreter {
             }
 
             // ---- pushf / popf / sahf / lahf ----
-            0x9C => self.push16(bus, self.regs.rflags as u16),
+            0x9C => {
+                if osize == 4 {
+                    self.push32(bus, self.regs.rflags as u32);
+                } else {
+                    self.push16(bus, self.regs.rflags as u16);
+                }
+            }
             0x9D => {
-                let v = self.pop16(bus);
-                self.regs.rflags = (self.regs.rflags & !0xFFFF) | v as u64;
+                if osize == 4 {
+                    let v = self.pop32(bus);
+                    self.regs.rflags = (self.regs.rflags & !0xFFFFFFFF) | v as u64;
+                } else {
+                    let v = self.pop16(bus);
+                    self.regs.rflags = (self.regs.rflags & !0xFFFF) | v as u64;
+                }
             }
             0x9E => {
                 // SAHF: store AH into low byte of flags
@@ -635,26 +720,31 @@ impl CpuBackend for Interpreter {
             0xAE => self.string_op(bus, false)?,
             0xAF => self.string_op(bus, true)?,
 
-            // ---- mov r8, imm8 / r16, imm16 (B0-BF) ----
+            // ---- mov r8, imm8 / r16/32, imm16/32 (B0-BF) ----
             0xB0..=0xB7 => {
                 let imm = self.fetch8(bus);
                 self.regs.set_gpr8(op & 7, imm);
             }
             0xB8..=0xBF => {
-                let imm = self.fetch16(bus);
-                self.regs.set_gpr16(op & 7, imm);
+                if osize == 4 {
+                    let imm = self.fetch32(bus);
+                    self.regs.set_gpr32(op & 7, imm);
+                } else {
+                    let imm = self.fetch16(bus);
+                    self.regs.set_gpr16(op & 7, imm);
+                }
             }
 
             // ---- ret ----
             0xC2 => {
                 let imm = self.fetch16(bus);
-                let ip = self.pop16(bus);
-                self.regs.rip = ip as u64;
+                let ip = if osize == 4 { self.pop32(bus) as u64 } else { self.pop16(bus) as u64 };
+                self.regs.rip = ip;
                 self.regs.set_gpr16(4, self.regs.gpr16(4).wrapping_add(imm));
             }
             0xC3 => {
-                let ip = self.pop16(bus);
-                self.regs.rip = ip as u64;
+                let ip = if osize == 4 { self.pop32(bus) as u64 } else { self.pop16(bus) as u64 };
+                self.regs.rip = ip;
             }
 
             // ---- mov r/m, imm (C6/C7) ----
@@ -669,10 +759,14 @@ impl CpuBackend for Interpreter {
             0xC7 => {
                 let m = self.decode_modrm(bus);
                 if m.reg != 0 {
-                    return Err(self.unimpl(op.into(), "mov r/m16, imm16 (bad reg)"));
+                    return Err(self.unimpl(op.into(), "mov r/m, imm (bad reg)"));
                 }
-                let imm = self.fetch16(bus);
-                self.write_rm16(bus, &m, imm);
+                let imm = if osize == 4 {
+                    self.fetch32(bus)
+                } else {
+                    self.fetch16(bus) as u32
+                };
+                self.write_rm(bus, &m, osize, imm);
             }
 
             // ---- int n / int3 / into ----
@@ -772,14 +866,26 @@ impl CpuBackend for Interpreter {
 
             // ---- call / jmp rel ----
             0xE8 => {
-                let rel = self.fetch_s16(bus);
-                let ret = self.regs.rip as u16;
-                self.rel_jump(rel);
-                self.push16(bus, ret);
+                let rel = if osize == 4 {
+                    self.fetch32(bus) as i32 as i64
+                } else {
+                    self.fetch_s16(bus) as i64
+                };
+                let ret = self.regs.rip;
+                self.regs.rip = (self.regs.rip as u32).wrapping_add(rel as u32) as u64;
+                if osize == 4 {
+                    self.push32(bus, ret as u32);
+                } else {
+                    self.push16(bus, ret as u16);
+                }
             }
             0xE9 => {
-                let rel = self.fetch_s16(bus);
-                self.rel_jump(rel);
+                let rel = if osize == 4 {
+                    self.fetch32(bus) as i32 as i64
+                } else {
+                    self.fetch_s16(bus) as i64
+                };
+                self.regs.rip = (self.regs.rip as u32).wrapping_add(rel as u32) as u64;
             }
             0xEB => {
                 let rel = self.fetch_s8(bus) as i16;
@@ -826,18 +932,22 @@ impl CpuBackend for Interpreter {
                 let m = self.decode_modrm(bus);
                 match m.reg {
                     0 | 1 => {
-                        let imm = self.fetch16(bus) as u32;
-                        let a = self.read_rm16(bus, &m) as u32;
-                        self.alu_logic(a & imm, 16);
+                        let imm = if osize == 4 {
+                            self.fetch32(bus)
+                        } else {
+                            self.fetch16(bus) as u32
+                        };
+                        let a = self.read_rm(bus, &m, osize);
+                        self.alu_logic(a & imm, osize * 8);
                     }
                     2 => {
-                        let v = self.read_rm16(bus, &m);
-                        self.write_rm16(bus, &m, !v);
+                        let v = self.read_rm(bus, &m, osize);
+                        self.write_rm(bus, &m, osize, !v);
                     }
                     3 => {
-                        let a = self.read_rm16(bus, &m) as u32;
-                        let r = self.alu_sub(0, a, 16) as u16;
-                        self.write_rm16(bus, &m, r);
+                        let a = self.read_rm(bus, &m, osize);
+                        let r = self.alu_sub(0, a, osize * 8);
+                        self.write_rm(bus, &m, osize, r);
                     }
                     _ => return Err(self.unimpl(op.into(), "mul/div (F7 group)")),
                 }
@@ -857,36 +967,44 @@ impl CpuBackend for Interpreter {
                 self.write_rm8(bus, &m, r as u8);
             }
 
-            // ---- group5 (FF): inc/dec/call/jmp/push r/m16 ----
+            // ---- group5 (FF): inc/dec/call/jmp/push r/m ----
             0xFF => {
                 let m = self.decode_modrm(bus);
                 match m.reg {
                     0 | 1 => {
-                        let v = self.read_rm16(bus, &m) as u32;
+                        let v = self.read_rm(bus, &m, osize);
                         let cf = self.regs.get_flag(CF);
                         let r = match m.reg {
-                            0 => self.alu_add(v, 1, 16),
-                            _ => self.alu_sub(v, 1, 16),
+                            0 => self.alu_add(v, 1, osize * 8),
+                            _ => self.alu_sub(v, 1, osize * 8),
                         };
                         self.regs.set_flag(CF, cf);
-                        self.write_rm16(bus, &m, r as u16);
+                        self.write_rm(bus, &m, osize, r);
                     }
                     2 => {
-                        // call near r/m16
-                        let tgt = self.read_rm16(bus, &m);
+                        // call near r/m
+                        let tgt = self.read_rm(bus, &m, osize);
                         let ret = self.regs.rip;
                         self.regs.rip = tgt as u64;
-                        self.push16(bus, ret as u16);
+                        if osize == 4 {
+                            self.push32(bus, ret as u32);
+                        } else {
+                            self.push16(bus, ret as u16);
+                        }
                     }
                     4 => {
-                        // jmp near r/m16
-                        let tgt = self.read_rm16(bus, &m);
+                        // jmp near r/m
+                        let tgt = self.read_rm(bus, &m, osize);
                         self.regs.rip = tgt as u64;
                     }
                     6 => {
-                        // push r/m16
-                        let v = self.read_rm16(bus, &m);
-                        self.push16(bus, v);
+                        // push r/m
+                        let v = self.read_rm(bus, &m, osize);
+                        if osize == 4 {
+                            self.push32(bus, v);
+                        } else {
+                            self.push16(bus, v as u16);
+                        }
                     }
                     _ => return Err(self.unimpl(op.into(), "FF group (callf/jmpf)")),
                 }
@@ -900,8 +1018,8 @@ impl CpuBackend for Interpreter {
             }
             0x89 => {
                 let m = self.decode_modrm(bus);
-                let r = self.regs.gpr16(m.reg);
-                self.write_rm16(bus, &m, r);
+                let r = self.regs.gpr(m.reg, osize);
+                self.write_rm(bus, &m, osize, r);
             }
             0x8A => {
                 let m = self.decode_modrm(bus);
@@ -910,8 +1028,8 @@ impl CpuBackend for Interpreter {
             }
             0x8B => {
                 let m = self.decode_modrm(bus);
-                let rm = self.read_rm16(bus, &m);
-                self.regs.set_gpr16(m.reg, rm);
+                let rm = self.read_rm(bus, &m, osize);
+                self.regs.set_gpr(m.reg, osize, rm);
             }
             0x8C => {
                 let m = self.decode_modrm(bus);
@@ -919,13 +1037,13 @@ impl CpuBackend for Interpreter {
                 self.write_rm16(bus, &m, s);
             }
             0x8D => {
-                // lea r16, m
+                // lea r, m
                 let m = self.decode_modrm(bus);
                 if !m.is_mem {
                     return Err(self.unimpl(op.into(), "lea with register operand"));
                 }
                 let off = self.rm_off(&m);
-                self.regs.set_gpr16(m.reg, off);
+                self.regs.set_gpr(m.reg, osize, off as u32);
             }
             0x8E => {
                 let m = self.decode_modrm(bus);
@@ -933,13 +1051,17 @@ impl CpuBackend for Interpreter {
                 self.regs.set_sreg(m.reg, v);
             }
             0x8F => {
-                // pop r/m16 (reg field must be 0)
+                // pop r/m (reg field must be 0)
                 let m = self.decode_modrm(bus);
                 if m.reg != 0 {
                     return Err(self.unimpl(op.into(), "8F group (bad reg)"));
                 }
-                let v = self.pop16(bus);
-                self.write_rm16(bus, &m, v);
+                let v = if osize == 4 {
+                    self.pop32(bus)
+                } else {
+                    self.pop16(bus) as u32
+                };
+                self.write_rm(bus, &m, osize, v);
             }
 
             // ---- hlt ----
@@ -1473,5 +1595,156 @@ mod tests {
         let _ = cpu.step(&mut bus, &mut pio, &mut clock);
         // Should return to the second hlt (0x7C02)
         assert_eq!(cpu.regs.rip, 0x7C02);
+    }
+
+    // ---- Phase 2a: 32-bit operand tests ----
+
+    #[test]
+    fn mov_eax_imm32_via_66_prefix() {
+        // 0x66 0xB8 imm32: mov eax, 0x12345678 ; hlt
+        let cpu = run(&[0x66, 0xB8, 0x78, 0x56, 0x34, 0x12, 0xF4]);
+        assert_eq!(cpu.regs.gpr32(0), 0x12345678);
+    }
+
+    #[test]
+    fn add_eax_imm32_via_66_prefix() {
+        // 0x66 0x05 imm32: add eax, 0x100 ; hlt
+        // First load eax with 0x200
+        let cpu = run(&[
+            0x66, 0xB8, 0x00, 0x02, 0x00, 0x00, // mov eax, 0x200
+            0x66, 0x05, 0x00, 0x01, 0x00, 0x00, // add eax, 0x100
+            0xF4,
+        ]);
+        assert_eq!(cpu.regs.gpr32(0), 0x300);
+    }
+
+    #[test]
+    fn mov_rm32_reg32_via_66_prefix() {
+        // 0x66 0x89 0xC7: mov edi, eax (mod=11 reg=0 rm=7)
+        // First: mov eax, 0x42
+        let cpu = run(&[
+            0x66, 0xB8, 0x42, 0x00, 0x00, 0x00, // mov eax, 0x42
+            0x66, 0x89, 0xC7,                   // mov edi, eax
+            0xF4,
+        ]);
+        assert_eq!(cpu.regs.gpr32(7), 0x42);
+    }
+
+    #[test]
+    fn push32_pop32_via_66_prefix() {
+        // 0x66 0x68 imm32: push 0x12345678
+        // 0x66 0x58: pop eax (0x58 = pop ax, with 0x66 = pop eax)
+        let cpu = run(&[
+            0x66, 0x68, 0x78, 0x56, 0x34, 0x12, // push 0x12345678
+            0x66, 0x58,                         // pop eax
+            0xF4,
+        ]);
+        assert_eq!(cpu.regs.gpr32(0), 0x12345678);
+    }
+
+    #[test]
+    fn xor_eax_eax_via_66_prefix() {
+        // 0x66 0x31 0xC0: xor eax, eax
+        // First: mov eax, 0xFFFF
+        let cpu = run(&[
+            0x66, 0xB8, 0xFF, 0xFF, 0x00, 0x00, // mov eax, 0xFFFF
+            0x66, 0x31, 0xC0,                   // xor eax, eax
+            0xF4,
+        ]);
+        assert_eq!(cpu.regs.gpr32(0), 0);
+        assert!(cpu.regs.get_flag(ZF));
+    }
+
+    #[test]
+    fn mov_mem32_imm32_via_66_prefix() {
+        // 0x66 0xC7 0x06 disp16 imm32: mov dword [0x8000], 0xDEADBEEF
+        // modrm 0x06 = mod=00 reg=000 rm=110 -> [disp16]
+        let mut bus = MockBus::new(0x100000);
+        bus.write_bytes(0x7C00, &[
+            0x66, 0xC7, 0x06, 0x00, 0x80,       // mov dword [0x8000], ...
+            0xEF, 0xBE, 0xAD, 0xDE,             // ... 0xDEADBEEF
+            0xF4,
+        ]);
+        let mut cpu = Interpreter::new();
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.set_gpr16(4, 0x7000);
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+        for _ in 0..100 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                _ => break,
+            }
+        }
+        assert_eq!(bus.read32(0x8000), 0xDEADBEEF);
+    }
+
+    #[test]
+    fn group1_32bit_sub_via_66_prefix() {
+        // 0x66 0x81 0xE8 imm32: sub eax, imm32
+        // First: mov eax, 0x1000
+        let cpu = run(&[
+            0x66, 0xB8, 0x00, 0x10, 0x00, 0x00, // mov eax, 0x1000
+            0x66, 0x81, 0xE8, 0x00, 0x01, 0x00, 0x00, // sub eax, 0x100
+            0xF4,
+        ]);
+        assert_eq!(cpu.regs.gpr32(0), 0x0F00);
+    }
+
+    #[test]
+    fn inc_32bit_reg_via_66_prefix() {
+        // 0x66 0x40: inc eax
+        // First: mov eax, 0x41
+        let cpu = run(&[
+            0x66, 0xB8, 0x41, 0x00, 0x00, 0x00, // mov eax, 0x41
+            0x66, 0x40,                         // inc eax
+            0xF4,
+        ]);
+        assert_eq!(cpu.regs.gpr32(0), 0x42);
+    }
+
+    #[test]
+    fn call32_ret32_via_66_prefix() {
+        // 0x66 0xE8 rel32: call near rel32
+        // Set up a call to a handler at offset +8 that does:
+        //   0x66 0xB8 0x99 0x00 0x00 0x00  (mov eax, 0x99)
+        //   0x66 0xC3                      (ret)
+        // Then hlt after the call.
+        let mut bus = MockBus::new(0x10000);
+        let mut prog = Vec::new();
+        // 0x66 call +8: bytes: 66 E8 08 00 00 00
+        prog.extend_from_slice(&[0x66, 0xE8, 0x08, 0x00, 0x00, 0x00]);
+        // After call returns (at offset 6): hlt
+        prog.push(0xF4);
+        // Handler at offset 8+6=14... wait, the rel is relative to the next IP.
+        // IP after the call instruction = 0x7C06. rel=8 -> target = 0x7C0E.
+        // But we need the handler at offset 0x7C0E from 0x7C00 = offset 14.
+        // So we need padding from offset 7 to 13.
+        // Actually: prog is at 0x7C00. After the 6-byte call, IP=0x7C06.
+        // The hlt is at 0x7C06 (offset 6 in prog). The handler target is
+        // 0x7C06+8 = 0x7C0E. We need 0x7C0E - 0x7C07 = 7 bytes of padding.
+        // prog[6] = 0xF4 (hlt), prog[7..13] = padding, prog[14..] = handler.
+        prog.extend_from_slice(&[0x90; 7]); // 7 nops as padding
+        // Handler at offset 14:
+        prog.extend_from_slice(&[0x66, 0xB8, 0x99, 0x00, 0x00, 0x00]); // mov eax, 0x99
+        prog.extend_from_slice(&[0x66, 0xC3]); // ret
+        bus.write_bytes(0x7C00, &prog);
+
+        let mut cpu = Interpreter::new();
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.set_gpr16(4, 0x6000); // SP
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+        for _ in 0..100 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                _ => break,
+            }
+        }
+        assert_eq!(cpu.regs.gpr32(0), 0x99);
+        // Should return to the hlt at 0x7C06, then halt; rip after hlt = 0x7C07.
+        assert_eq!(cpu.regs.rip, 0x7C07);
     }
 }
