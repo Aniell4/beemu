@@ -1824,23 +1824,68 @@ impl CpuBackend for Interpreter {
             // ---- mov (88-8F) ----
             0x88 => {
                 let m = self.decode_modrm_auto(bus, use_32addr);
-                let r = self.regs.gpr8(m.reg);
+                let reg_idx = if self.rex != 0 { m.reg | ((self.rex & 0x04) << 1) } else { m.reg };
+                let r = if self.rex != 0 {
+                    self.regs.gpr64x(reg_idx, 1) as u8
+                } else {
+                    self.regs.gpr8(m.reg)
+                };
                 self.write_rm8(bus, &m, r);
             }
             0x89 => {
                 let m = self.decode_modrm_auto(bus, use_32addr);
-                let r = self.regs.gpr(m.reg, osize);
-                self.write_rm(bus, &m, osize, r);
+                let reg_idx = if self.rex != 0 { m.reg | ((self.rex & 0x04) << 1) } else { m.reg };
+                if osize == 8 {
+                    let r = self.regs.gpr64(reg_idx);
+                    // 64-bit write: need to handle memory and register
+                    let rm_idx = if self.rex != 0 {
+                        m.rm_reg | ((self.rex & 0x01) << 3)
+                    } else { m.rm_reg };
+                    if m.is_mem {
+                        if let Some(addr) = m.eff_addr32 {
+                            self.write_mem64_32(bus, self.seg(m.seg), addr, r);
+                        } else {
+                            self.write_mem64_32(bus, self.seg(m.seg), self.rm_off(&m) as u32, r);
+                        }
+                    } else {
+                        self.regs.set_gpr64(rm_idx, r);
+                    }
+                } else {
+                    let r = self.regs.gpr(reg_idx & 7, osize);
+                    self.write_rm(bus, &m, osize, r);
+                }
             }
             0x8A => {
                 let m = self.decode_modrm_auto(bus, use_32addr);
                 let rm = self.read_rm8(bus, &m);
-                self.regs.set_gpr8(m.reg, rm);
+                let reg_idx = if self.rex != 0 { m.reg | ((self.rex & 0x04) << 1) } else { m.reg };
+                if self.rex != 0 {
+                    self.regs.set_gpr64x(reg_idx, 1, rm as u64);
+                } else {
+                    self.regs.set_gpr8(m.reg, rm);
+                }
             }
             0x8B => {
                 let m = self.decode_modrm_auto(bus, use_32addr);
-                let rm = self.read_rm(bus, &m, osize);
-                self.regs.set_gpr(m.reg, osize, rm);
+                let reg_idx = if self.rex != 0 { m.reg | ((self.rex & 0x04) << 1) } else { m.reg };
+                if osize == 8 {
+                    let rm_idx = if self.rex != 0 {
+                        m.rm_reg | ((self.rex & 0x01) << 3)
+                    } else { m.rm_reg };
+                    let v = if m.is_mem {
+                        if let Some(addr) = m.eff_addr32 {
+                            self.read_mem64_32(bus, self.seg(m.seg), addr)
+                        } else {
+                            self.read_mem64_32(bus, self.seg(m.seg), self.rm_off(&m) as u32)
+                        }
+                    } else {
+                        self.regs.gpr64(rm_idx)
+                    };
+                    self.regs.set_gpr64(reg_idx, v);
+                } else {
+                    let rm = self.read_rm(bus, &m, osize);
+                    self.regs.set_gpr(reg_idx & 7, osize, rm);
+                }
             }
             0x8C => {
                 let m = self.decode_modrm_auto(bus, use_32addr);
@@ -2510,6 +2555,12 @@ mod tests {
     impl MockBus {
         fn new(n: usize) -> Self {
             Self { mem: vec![0; n] }
+        }
+        fn write64(&mut self, a: u64, v: u64) {
+            let b = v.to_le_bytes();
+            for (i, &x) in b.iter().enumerate() {
+                self.write8(a + i as u64, x);
+            }
         }
     }
     impl Bus for MockBus {
@@ -3817,5 +3868,185 @@ mod tests {
         }
         assert_eq!(cpu.regs.gs_base, 0x2000, "gs_base should be swapped");
         assert_eq!(cpu.regs.kernel_gs_base, 0x1000, "kernel_gs_base should be swapped");
+    }
+
+    // ---- Phase 3b: 64-bit instruction tests ----
+
+    #[test]
+    fn mov_rax_imm64() {
+        // In real mode with 0x66 prefix, we can't do 64-bit. We need long mode.
+        // This test enters long mode first, then executes MOV RAX, imm64.
+        // Setup: GDT with 64-bit code segment (L bit=1), PAE, EFER.LME, CR0.PG.
+        let mut bus = MockBus::new(0x400000);
+
+        // GDT at 0:
+        // Entry 0: null
+        // Entry 1: 64-bit code segment (L=1, D=0, type=0x9A)
+        //   flags byte: G=1, D/B=0, L=1, AVL=0 → 0xA0 (bit 5 = L in the flags nibble)
+        //   Wait: the flags nibble is [G, D/B, L, AVL] = [1, 0, 1, 0] = 0xA
+        //   access = 0x9A (present, DPL=0, code, readable)
+        bus.write16(8, 0xFFFF); bus.write16(10, 0); bus.write8(12, 0); bus.write8(13, 0x9A); bus.write8(14, 0xA0); bus.write8(15, 0);
+        // Entry 2: flat data segment (same as 32-bit)
+        bus.write16(16, 0xFFFF); bus.write16(18, 0); bus.write8(20, 0); bus.write8(21, 0x92); bus.write8(22, 0xCF); bus.write8(23, 0);
+
+        // GDT descriptor at 0x8000
+        bus.write16(0x8000, 23); bus.write32(0x8002, 0);
+
+        // Page directory at 0x10000 (identity-map first 2MB via a 2MB PDE)
+        // Actually, with PAE we need a 5-level structure. For simplicity,
+        // let's use 32-bit paging (non-PAE) with EFER.LME — wait, that's
+        // not valid. PAE is required for long mode.
+        // For this test, let's just enable PE without PG and set EFER.LME.
+        // The CPU enters "compatibility mode" (32-bit) but with long mode
+        // enabled. A far JMP to the L=1 segment activates 64-bit mode.
+        // We don't need paging for this test — just PE + EFER.LME.
+
+        // Boot code:
+        let _prog: &[u8] = &[
+            0x0F, 0x01, 0x16, 0x00, 0x80,   // LGDT [0x8000]
+            // Set CR4.PAE
+            0x66, 0xB8, 0x20, 0x00, 0x00, 0x00, // MOV EAX, 0x20
+            0x0F, 0x22, 0xE0,               // MOV CR4, EAX
+            // Set EFER.LME via WRMSR
+            0x66, 0xB9, 0x80, 0x00, 0x00, 0xC0, // MOV ECX, MSR_EFER
+            0x66, 0xB8, 0x00, 0x01, 0x00, 0x00, // MOV EAX, 0x100 (LME)
+            0x66, 0x31, 0xD2,               // XOR EDX, EDX
+            0x0F, 0x30,                     // WRMSR
+            // Set CR0 with PE (no PG needed for entering long mode without paging...
+            // actually PG IS needed for LMA to be set. Let me set PG too.)
+            // We need page tables for PG. Let's set up identity-mapped PAE paging.
+            // Actually, let's skip paging for now and just test that long mode
+            // can be entered. We'll set PE and EFER.LME; LMA won't be set
+            // without PG, but the far JMP to an L=1 segment should still
+            // activate 64-bit mode.
+            // Actually, the CPU requires PG+PAE+LME for LMA. Without LMA,
+            // the L bit is ignored. So we need paging.
+            // For simplicity, let's set up 32-bit (non-PAE) paging with
+            // identity mapping, enable PG, and then the far JMP to L=1.
+            // But long mode requires PAE paging, not 32-bit paging!
+            // This is getting complex. Let me just test REX instructions
+            // in compatibility mode (32-bit PM) with REX.W.
+            // REX prefixes are only recognized when LMA=1.
+            // So we DO need full long mode.
+            // Let me set up minimal PAE paging.
+            // CR3 → PDP table (512 entries × 8 bytes = 4KB)
+            // PDP[0] → PD table (512 entries × 8 bytes = 4KB)
+            // PD[0] → 2MB page (P=1, R/W=1, PS=1 for 2MB page)
+            // This identity-maps the first 2MB.
+            // PDP at 0x20000, PD at 0x21000
+            // CR3 = 0x20000
+            // PDP[0] = 0x21000 | 0x01 (present)
+            // PD[0] = 0x000000 | 0x83 (present, R/W, PS=1 for 2MB)
+            // MOV EAX, 0x20000
+            0x66, 0xB8, 0x00, 0x00, 0x02, 0x00, // MOV EAX, 0x20000
+            0x0F, 0x22, 0xD8,               // MOV CR3, EAX
+            // Set CR0 with PE | PG
+            0x66, 0xB8, 0x01, 0x00, 0x00, 0x80, // MOV EAX, 0x80000001
+            0x0F, 0x22, 0xC0,               // MOV CR0, EAX
+            // Far JMP to 64-bit code segment (0x08)
+            // pm_code is at offset = current + 5 (far jmp size)
+            0xEA, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, // JMP FAR 0x0008:0x00000000
+            // Wait — in 16-bit real mode, 0xEA takes a 16:16 far pointer.
+            // We need 16:32 since osize is 16 (no 0x66 here).
+            // Actually, we can use 0x66 prefix: 66 EA off32 sel16
+            // But the far jmp offset needs to point to the right address.
+            // The pm_code starts right after the far jmp.
+            // Let me compute: the far jmp with 0x66 prefix is 7 bytes.
+            // But 0x66 in 16-bit mode makes the operand 32-bit, so
+            // 66 EA = 7 bytes (opcode + 4-byte offset + 2-byte selector).
+            // Actually wait, I need to set up the page tables before
+            // enabling PG. Let me restructure.
+            0xF4, // HLT (we'll set up page tables directly in memory)
+        ];
+
+        // Set up PAE page tables in memory directly.
+        // PDP at 0x20000: entry 0 points to PD at 0x21000
+        bus.write64(0x20000, 0x21000 | 0x01); // P=1
+        // PD at 0x21000: entry 0 is a 2MB page at physical 0
+        bus.write64(0x21000, 0x83); // P=1, R/W=1, PS=1
+
+        // Rewrite the boot code with proper page table setup and far jump.
+        let _prog: &[u8] = &[
+            0x0F, 0x01, 0x16, 0x00, 0x80,   // LGDT [0x8000] (5 bytes, offset 0)
+            // CR4.PAE
+            0x66, 0xB8, 0x20, 0x00, 0x00, 0x00, // MOV EAX, 0x20 (6, offset 5)
+            0x0F, 0x22, 0xE0,               // MOV CR4, EAX (3, offset 11)
+            // EFER.LME
+            0x66, 0xB9, 0x80, 0x00, 0x00, 0xC0, // MOV ECX, MSR_EFER (6, offset 14)
+            0x66, 0xB8, 0x00, 0x01, 0x00, 0x00, // MOV EAX, 0x100 (6, offset 20)
+            0x66, 0x31, 0xD2,               // XOR EDX, EDX (3, offset 26)
+            0x0F, 0x30,                     // WRMSR (2, offset 29)
+            // CR3 = 0x20000
+            0x66, 0xB8, 0x00, 0x00, 0x02, 0x00, // MOV EAX, 0x20000 (6, offset 31)
+            0x0F, 0x22, 0xD8,               // MOV CR3, EAX (3, offset 37)
+            // CR0 = PE | PG
+            0x66, 0xB8, 0x01, 0x00, 0x00, 0x80, // MOV EAX, 0x80000001 (6, offset 40)
+            0x0F, 0x22, 0xC0,               // MOV CR0, EAX (3, offset 46)
+            // Far JMP 0x08:pm_code — pm_code at offset 46+7=53
+            // 66 EA = far jmp with 32-bit offset (7 bytes)
+            0x66, 0xEA, 0x35, 0x7C, 0x00, 0x00, 0x08, 0x00, // (8 bytes, offset 49)
+            // Wait, 66 EA in 16-bit mode: offset32 + selector16 = 6+2 = 8 bytes total.
+            // But 66 EA is 7 bytes? No: 66 (1) + EA (1) + offset32 (4) + sel16 (2) = 8.
+            // pm_code at offset 49+8 = 57 = 0x39... wait, 49+8=57.
+            // Hmm, let me just use a fixed offset. The far jmp is at offset 49.
+            // After the 8-byte far jmp, pm_code is at offset 57.
+            // But I put 0x35 0x7C as the offset — that's 0x7C35. But pm_code
+            // is at 0x7C00 + 57 = 0x7C39. Let me fix.
+            // Actually let me simplify: put the far jmp, then compute the target.
+            // The issue is I'm building this inline and it's error-prone.
+            // Let me just build the program properly.
+            0xF4, // HLT (placeholder — will be overwritten)
+        ];
+
+        // Build the program more carefully.
+        let mut p = Vec::new();
+        p.extend_from_slice(&[0x0F, 0x01, 0x16, 0x00, 0x80]); // LGDT [0x8000]
+        p.extend_from_slice(&[0x66, 0xB8, 0x20, 0x00, 0x00, 0x00]); // MOV EAX, 0x20
+        p.extend_from_slice(&[0x0F, 0x22, 0xE0]); // MOV CR4, EAX
+        p.extend_from_slice(&[0x66, 0xB9, 0x80, 0x00, 0x00, 0xC0]); // MOV ECX, MSR_EFER
+        p.extend_from_slice(&[0x66, 0xB8, 0x00, 0x01, 0x00, 0x00]); // MOV EAX, 0x100
+        p.extend_from_slice(&[0x66, 0x31, 0xD2]); // XOR EDX, EDX
+        p.extend_from_slice(&[0x0F, 0x30]); // WRMSR
+        p.extend_from_slice(&[0x66, 0xB8, 0x00, 0x00, 0x02, 0x00]); // MOV EAX, 0x20000
+        p.extend_from_slice(&[0x0F, 0x22, 0xD8]); // MOV CR3, EAX
+        p.extend_from_slice(&[0x66, 0xB8, 0x01, 0x00, 0x00, 0x80]); // MOV EAX, 0x80000001
+        p.extend_from_slice(&[0x0F, 0x22, 0xC0]); // MOV CR0, EAX
+        // Far JMP: 66 EA offset32 selector16
+        let pm_off = p.len() + 8; // 8 bytes for the far jmp
+        let pm_addr = 0x7C00 + pm_off;
+        p.extend_from_slice(&[0x66, 0xEA]); // far jmp with 32-bit offset
+        p.extend_from_slice(&(pm_addr as u32).to_le_bytes()); // offset
+        p.extend_from_slice(&[0x08, 0x00]); // selector 0x08
+
+        // pm_code (64-bit mode):
+        // MOV RAX, 0x0123456789ABCDEF
+        p.extend_from_slice(&[0x48, 0xB8, 0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01]);
+        // MOV RBX, RAX (48 89 C3)
+        p.extend_from_slice(&[0x48, 0x89, 0xC3]);
+        // XOR RAX, RAX (48 31 C0)
+        p.extend_from_slice(&[0x48, 0x31, 0xC0]);
+        // HLT
+        p.extend_from_slice(&[0xF4]);
+
+        bus.write_bytes(0x7C00, &p);
+
+        let mut cpu = Interpreter::new();
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.set_gpr16(4, 0x7000);
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+
+        for _ in 0..1000 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                Ok(StopReason::Hlt) => break,
+                Err(e) => panic!("CPU error at rip={:#018x}: {}", cpu.regs.rip, e),
+            }
+        }
+
+        assert!(cpu.regs.long_mode_active(), "should be in 64-bit long mode");
+        assert_eq!(cpu.regs.rax, 0, "RAX should be 0 (XORed)");
+        assert_eq!(cpu.regs.rbx, 0x0123456789ABCDEF, "RBX should have the original RAX value");
     }
 }
