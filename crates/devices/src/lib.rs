@@ -35,6 +35,7 @@ pub mod pci;
 pub mod ide;
 pub mod lapic;
 pub mod ioapic;
+pub mod hpet;
 
 pub use pic::Pic;
 pub use pit::Pit;
@@ -44,3 +45,4 @@ pub use pci::{IntelHostBridge, PciDevice, PciHostBridge};
 pub use ide::IdeController;
 pub use lapic::Lapic;
 pub use ioapic::IoApic;
+pub use hpet::Hpet;
