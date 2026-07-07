@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use beemu_cpu::{CpuBackend, CpuError, Interpreter, StopReason};
-use beemu_devices::{IdeController, IntelHostBridge, IrqController, Kbc8042, PciHostBridge, Pic, Pit, Uart16550};
+use beemu_devices::{Hpet, IdeController, IntelHostBridge, IoApic, IrqController, Kbc8042, Lapic, PciHostBridge, Pic, Pit, Uart16550};
 use beemu_gpu::{VgaText, VGA_TEXT_BASE, VGA_TEXT_LEN};
 use beemu_host_ui::{run_terminal, Display, InputEvent};
 use beemu_mem::{PhysBus, Pio, PioBusImpl};
@@ -87,6 +87,18 @@ fn main() {
     pio.register(0x1F0, 8, ide.clone());
     pio.register(0x3F6, 1, ide.clone());
 
+    // Local APIC (MMIO at 0xFEE00000).
+    let lapic: Rc<RefCell<Lapic>> = Rc::new(RefCell::new(Lapic::new()));
+    bus.register_mmio(Lapic::BASE, 0x1000, lapic.clone());
+
+    // I/O APIC (MMIO at 0xFEC00000).
+    let ioapic: Rc<RefCell<IoApic>> = Rc::new(RefCell::new(IoApic::new(lapic.clone())));
+    bus.register_mmio(IoApic::BASE, 0x1000, ioapic.clone());
+
+    // HPET (MMIO at 0xFED00000).
+    let hpet: Rc<RefCell<Hpet>> = Rc::new(RefCell::new(Hpet::new(ioapic.clone())));
+    bus.register_mmio(Hpet::BASE, 0x1000, hpet.clone());
+
     // Load the MBR and set the BIOS-standard real-mode entry state.
     bus.load_ram(MBR_LOAD, PHASE2_MBR);
     let mut cpu = Interpreter::new();
@@ -148,17 +160,16 @@ fn main() {
 
     loop {
         // 1. Deliver pending interrupts (if IF=1 and not halted by error).
+        // Check both the LAPIC and the PIC for pending interrupts.
         if cpu.regs.get_flag(beemu_cpu::regs::IF) {
-            // Extract the vector before entering the body so the PIC's RefCell
-            // borrow ends before cpu.interrupt() may re-borrow it (the BIOS
-            // handler sends EOI to the PIC).
-            let vec = pic.borrow_mut().ack_interrupt();
+            let vec = lapic.borrow_mut().ack_interrupt()
+                .or_else(|| pic.borrow_mut().ack_interrupt());
             if let Some(vec) = vec {
                 if let Err(e) = cpu.interrupt(&mut bus, &mut pio, vec) {
                     eprintln!("beemu: interrupt delivery error: {e}");
                     break;
                 }
-                halted = false; // Wake from HLT on interrupt.
+                halted = false;
             }
         }
 
@@ -192,11 +203,14 @@ fn main() {
             }
         }
 
-        // 3. Tick the PIT by elapsed wall-clock time.
+        // 3. Tick timers by elapsed wall-clock time.
         let now = Instant::now();
         let elapsed = now.duration_since(last_tick);
         last_tick = now;
-        pit.borrow_mut().tick(elapsed.as_nanos() as u64);
+        let elapsed_nanos = elapsed.as_nanos() as u64;
+        pit.borrow_mut().tick(elapsed_nanos);
+        lapic.borrow_mut().tick(elapsed_nanos);
+        hpet.borrow_mut().tick(elapsed_nanos);
 
         // 4. Poll host events (keyboard, quit).
         let mut should_quit = false;
@@ -234,7 +248,7 @@ fn main() {
 
         // 6. If halted and no interrupts pending, sleep briefly to avoid
         //    burning 100% CPU.
-        if halted && !pic.borrow().pending_irqs() {
+        if halted && !pic.borrow().pending_irqs() && lapic.borrow().pending_vector.is_none() {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
