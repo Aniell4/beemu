@@ -88,6 +88,8 @@ pub struct BiosServices {
     vga: Rc<RefCell<VgaText>>,
     kbc: Rc<RefCell<Kbc8042>>,
     pic: Rc<RefCell<Pic>>,
+    /// Total RAM size in bytes (for INT 15h E820 memory map).
+    ram_size: usize,
 }
 
 impl BiosServices {
@@ -95,8 +97,9 @@ impl BiosServices {
         vga: Rc<RefCell<VgaText>>,
         kbc: Rc<RefCell<Kbc8042>>,
         pic: Rc<RefCell<Pic>>,
+        ram_size: usize,
     ) -> Self {
-        Self { vga, kbc, pic }
+        Self { vga, kbc, pic, ram_size }
     }
 }
 
@@ -104,33 +107,28 @@ impl BiosHandler for BiosServices {
     fn handle_int(
         &mut self,
         n: u8,
-        _bus: &mut dyn Bus,
+        bus: &mut dyn Bus,
         _pio: &mut dyn PioBus,
         regs: &mut Regs,
     ) -> bool {
         match n {
             0x10 => handle_int10(self, regs),
             0x16 => handle_int16(self, regs),
+            0x15 => handle_int15(self, bus, regs),
             // Hardware interrupts (PIC vector base 0x08 + IRQ number).
-            // Phase 1: send EOI and return. The timer tick is a no-op (no
-            // tick counter yet), and keyboard scancodes are already in the KBC
-            // buffer (pushed by the run loop from host events).
             0x08 => {
-                // IRQ 0 (timer): send EOI.
                 use beemu_devices::pic::PIC_EOI;
                 use beemu_mem::Pio;
                 self.pic.borrow_mut().pio_write(0, 1, PIC_EOI as u64);
                 true
             }
             0x09 => {
-                // IRQ 1 (keyboard): send EOI. Scancodes are already in the KBC
-                // buffer; INT 16h reads them.
                 use beemu_devices::pic::PIC_EOI;
                 use beemu_mem::Pio;
                 self.pic.borrow_mut().pio_write(0, 1, PIC_EOI as u64);
                 true
             }
-            _ => false, // Not handled — fall through to IVT.
+            _ => false,
         }
     }
 }
@@ -243,5 +241,124 @@ fn handle_int16(svc: &BiosServices, regs: &mut Regs) -> bool {
             true
         }
         _ => true, // Acknowledge unknown INT 16h functions.
+    }
+}
+
+/// INT 15h: system services (memory map, CPU info, etc.).
+/// Linux uses these during boot to detect memory and configure the machine.
+fn handle_int15(svc: &BiosServices, bus: &mut dyn Bus, regs: &mut Regs) -> bool {
+    let ah = regs.gpr8(4); // AH
+
+    match ah {
+        0xE8 => {
+            let al = regs.gpr8(0); // AL = sub-function
+            match al {
+                0x20 => {
+                    // INT 15h AX=E820: get memory map.
+                    // ES:DI points to a buffer for the 20-byte entry.
+                    // EBX = continuation index (0 = start).
+                    // ECX = buffer size (should be >= 20).
+                    // EDX = 'SMAP' signature (0x534D4150).
+                    let ebx = regs.gpr32(3); // EBX = continuation index
+
+                    // We provide a simple 3-entry memory map:
+                    // 0: 0x00000000 - 0x0009FFFF  (640KB conventional RAM)
+                    // 1: 0x00100000 - <ram_size>   (extended RAM)
+                    // 2: 0xFEE00000 - 0xFEEFFFFF  (LAPIC MMIO, reserved)
+                    let (base, length, entry_type, next_ebx) = match ebx {
+                        0 => (0x00000000u64, 0x000A0000u64, 1u32, 1u32),  // 640KB usable
+                        1 => (0x00100000u64, (svc.ram_size - 0x100000) as u64, 1u32, 2u32), // extended
+                        2 => (0xFEE00000u64, 0x00100000u64, 2u32, 0u32),  // reserved (APIC)
+                        _ => {
+                            // End of map: CF=1, EBX=0
+            use beemu_cpu::regs::CF;
+                            regs.set_flag(CF, true);
+                            regs.set_gpr32(3, 0); // EBX = 0
+                            return true;
+                        }
+                    };
+
+                    // Write the 20-byte entry to ES:DI.
+                    let es = regs.sreg(0); // ES
+                    let di = regs.gpr16(7); // DI
+                    let seg_base = (es as u64) << 4;
+                    let _addr = seg_base + di as u64;
+
+                    // We need bus access to write the entry. But handle_int15
+                    // doesn't have bus access. Let's use the Mmio trait on
+                    // the PhysBus... actually, we have _bus.
+                    // Wait, the handle_int signature has _bus: &mut dyn Bus.
+                    // But handle_int15 is a standalone function that doesn't
+                    // receive bus. Let me refactor to pass bus.
+                    // For now, let's write the entry via the regs and return
+                    // the values in registers (some BIOSes do this in-register).
+                    // Actually, Linux needs the entry written to ES:DI.
+                    // Let me restructure to pass bus to handle_int15.
+
+                    // Write the 20-byte E820 entry to ES:DI in guest memory.
+                    // Entry format: base(8) + length(8) + type(4) + flags(1) + reserved(3)
+                    // We write 20 bytes: base(8), length(8), type(4).
+                    let es = regs.sreg(0); // ES
+                    let di = regs.gpr16(7); // DI
+                    let seg_base = (es as u64) << 4;
+                    let addr = seg_base + di as u64;
+
+                    // Write base (8 bytes, little-endian)
+                    for i in 0..8u32 {
+                        bus.write8(addr + i as u64, (base >> (i * 8)) as u8);
+                    }
+                    // Write length (8 bytes)
+                    for i in 0..8u32 {
+                        bus.write8(addr + 8 + i as u64, (length >> (i * 8)) as u8);
+                    }
+                    // Write type (4 bytes)
+                    for i in 0..4u32 {
+                        bus.write8(addr + 16 + i as u64, (entry_type >> (i * 8)) as u8);
+                    }
+
+                    // Set output registers.
+                    regs.set_gpr32(0, 0x534D4150); // EAX = 'SMAP'
+                    regs.set_gpr32(3, next_ebx);   // EBX = next continuation
+                    regs.set_gpr32(1, 20);         // ECX = actual length returned
+
+                    // Clear CF (success).
+            use beemu_cpu::regs::CF;
+                    regs.set_flag(CF, false);
+                    true
+                }
+                _ => {
+                    // E8 sub-functions other than 0x20: not supported.
+            use beemu_cpu::regs::CF;
+                    regs.set_flag(CF, true);
+                    true
+                }
+            }
+        }
+        0x88 => {
+            // INT 15h AH=88: get extended memory size (max 64MB).
+            let mem_above_1mb = if svc.ram_size > 0x100000 {
+                (svc.ram_size - 0x100000) / 1024
+            } else {
+                0
+            };
+            regs.set_gpr16(0, std::cmp::min(mem_above_1mb, 0x3C00) as u16);
+            use beemu_cpu::regs::CF;
+            regs.set_flag(CF, false);
+            true
+        }
+        0xC0 => {
+            // INT 15h AH=C0: get BIOS feature flags.
+            // Return model byte = 0xFC (unknown), feature flags = 0.
+            regs.set_gpr8(4, 0); // AH = 0 (success)
+            use beemu_cpu::regs::CF;
+            regs.set_flag(CF, false);
+            true
+        }
+        _ => {
+            // Unknown INT 15h function: set CF and return.
+            use beemu_cpu::regs::CF;
+            regs.set_flag(CF, true);
+            true
+        }
     }
 }

@@ -1,13 +1,15 @@
 //! beemu — the VM binary. Wires memory, devices, CPU, timing, and the host
 //! display into an interactive machine.
 //!
-//! Phase 1 run loop: interleaves CPU execution with SDL event polling, PIT
-//! ticking, and display rendering (~60 fps). When the guest HLTs, the loop
-//! keeps ticking timers and checking for interrupts to wake it.
+//! Usage:
+//!   beemu                     — boot the built-in Phase 3 kernel
+//!   beemu <disk-image>        — boot from a disk image file (raw or ISO)
+//!   BEEMU_HEADLESS=1 beemu    — headless mode (terminal output, no SDL window)
 
 mod bios;
 
 use std::cell::RefCell;
+use std::env;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -21,75 +23,103 @@ use beemu_timing::VirtualClock;
 
 use bios::BiosServices;
 
-/// Embedded Phase-3 kernel: 64-bit long-mode test with LAPIC.
+/// Embedded Phase-3 kernel (fallback when no disk image is provided).
 const PHASE3_MBR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/phase3.bin"));
 
 /// Real-mode MBR load address.
 const MBR_LOAD: u64 = 0x7C00;
 
 /// Safety cap per batch of instructions before yielding to the event loop.
-const BATCH_SIZE: u64 = 10_000;
+const BATCH_SIZE: u64 = 50_000;
 /// Safety cap so a runaway guest can't loop forever.
-const MAX_INSTRUCTIONS: u64 = 100_000_000;
+const MAX_INSTRUCTIONS: u64 = 1_000_000_000;
 /// Target frame rate for display updates.
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
+/// RAM size for disk-image boot (256 MB).
+const RAM_SIZE_DISK: usize = 256 * 1024 * 1024;
+/// RAM size for built-in kernel boot (4 MB — enough for page tables).
+const RAM_SIZE_BUILTIN: usize = 4 * 1024 * 1024;
+
 fn main() {
+    let args: Vec<String> = env::args().collect();
+    let disk_path = if args.len() >= 2 {
+        Some(args[1].as_str())
+    } else {
+        None
+    };
+
     let profile = MachineProfile::intel_q370_coffee_lake();
     println!("beemu: target profile = {}", profile.name);
-    println!("beemu: Phase 3 — 64-bit long mode, LAPIC, HPET");
 
-    assert!(
-        PHASE3_MBR.len() == 512,
-        "MBR must be exactly 512 bytes, got {}",
-        PHASE3_MBR.len()
-    );
+    // Load disk image if provided.
+    let disk_data: Vec<u8> = if let Some(path) = disk_path {
+        println!("beemu: loading disk image from {path}");
+        match std::fs::read(path) {
+            Ok(data) => {
+                println!("beemu: disk image loaded ({} bytes, {} sectors)",
+                    data.len(), data.len() / 512);
+                data
+            }
+            Err(e) => {
+                eprintln!("beemu: failed to read disk image: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        println!("beemu: no disk image specified, booting built-in Phase 3 kernel");
+        Vec::new()
+    };
 
-    // 4 MB of RAM (enough for page tables and MMIO regions).
-    let mut bus = PhysBus::new(4 * 1024 * 1024);
+    let booting_disk = !disk_data.is_empty();
+    let ram_size = if booting_disk { RAM_SIZE_DISK } else { RAM_SIZE_BUILTIN };
+
+    // Physical address space (RAM).
+    let mut bus = PhysBus::new(ram_size);
 
     // VGA text device at 0xB8000.
     let vga: Rc<RefCell<VgaText>> = VgaText::shared();
     bus.register_mmio(VGA_TEXT_BASE, VGA_TEXT_LEN, vga.clone());
 
-    // Port I/O bus with all Phase 1 devices.
+    // Port I/O bus with all devices.
     let mut pio = PioBusImpl::new();
 
-    // PIC (interrupt controller) — shared so other devices can raise IRQs.
+    // PIC (8259A interrupt controller).
     let pic: Rc<RefCell<Pic>> = Rc::new(RefCell::new(Pic::new()));
-    // Register PIC at its I/O ports (command=0x20, data=0x21).
     pio.register(0x20, 2, pic.clone());
 
     // UART (serial port COM1 at 0x3F8).
     let uart: Rc<RefCell<Uart16550>> = Rc::new(RefCell::new(Uart16550::com1()));
     pio.register(0x3F8, 8, uart.clone());
 
-    // PIT (programmable interval timer at 0x40).
+    // PIT (8253 timer at 0x40).
     let pit: Rc<RefCell<Pit>> = Rc::new(RefCell::new(Pit::new(pic.clone())));
     pio.register(0x40, 4, pit.clone());
 
-    // KBC (keyboard controller at 0x60-0x64).
+    // KBC (8042 keyboard controller at 0x60-0x64).
     let kbc: Rc<RefCell<Kbc8042>> = Rc::new(RefCell::new(Kbc8042::new(pic.clone())));
     pio.register(0x60, 5, kbc.clone());
 
-    // PCI host bridge (config space at 0xCF8/0xCFC).
+    // PCI host bridge.
     let pci_hb: Rc<RefCell<PciHostBridge>> = Rc::new(RefCell::new(PciHostBridge::new()));
     pci_hb.borrow_mut().register(Box::new(IntelHostBridge::new()));
-    pio.register(0xCF8, 1, pci_hb.clone()); // config address
-    pio.register(0xCFC, 4, pci_hb.clone()); // config data
+    pio.register(0xCF8, 1, pci_hb.clone());
+    pio.register(0xCFC, 4, pci_hb.clone());
 
     // IDE/ATA controller (primary, ports 0x1F0-0x1F7 + 0x3F6).
-    // 16 MB disk image (32768 sectors).
-    let ide: Rc<RefCell<IdeController>> =
-        Rc::new(RefCell::new(IdeController::with_size(32768)));
+    let ide: Rc<RefCell<IdeController>> = if booting_disk {
+        Rc::new(RefCell::new(IdeController::primary(disk_data)))
+    } else {
+        Rc::new(RefCell::new(IdeController::with_size(32768)))
+    };
     pio.register(0x1F0, 8, ide.clone());
     pio.register(0x3F6, 1, ide.clone());
 
-    // Local APIC (MMIO at 0xFEE00000).
+    // LAPIC (MMIO at 0xFEE00000).
     let lapic: Rc<RefCell<Lapic>> = Rc::new(RefCell::new(Lapic::new()));
     bus.register_mmio(Lapic::BASE, 0x1000, lapic.clone());
 
-    // I/O APIC (MMIO at 0xFEC00000).
+    // IOAPIC (MMIO at 0xFEC00000).
     let ioapic: Rc<RefCell<IoApic>> = Rc::new(RefCell::new(IoApic::new(lapic.clone())));
     bus.register_mmio(IoApic::BASE, 0x1000, ioapic.clone());
 
@@ -97,55 +127,91 @@ fn main() {
     let hpet: Rc<RefCell<Hpet>> = Rc::new(RefCell::new(Hpet::new(ioapic.clone())));
     bus.register_mmio(Hpet::BASE, 0x1000, hpet.clone());
 
-    // Load the MBR and set the BIOS-standard real-mode entry state.
-    bus.load_ram(MBR_LOAD, PHASE3_MBR);
-
-    // Set up PAE page tables for long mode (identity-map first 2MB).
-    // PML4 at 0x10000, PDP at 0x11000, PD at 0x12000.
-    let pml4e = (0x11000u64 | 0x03).to_le_bytes();
-    let pdpe = (0x12000u64 | 0x03).to_le_bytes();
-    let pde = (0x83u64).to_le_bytes(); // 2MB page, P=1, R/W=1, PS=1
-    bus.load_ram(0x10000, &pml4e);
-    bus.load_ram(0x11000, &pdpe);
-    bus.load_ram(0x12000, &pde);
+    // Set up the CPU and load the boot sector.
     let mut cpu = Interpreter::new();
-    cpu.regs.seg.cs = 0;
-    cpu.regs.rip = MBR_LOAD;
-    cpu.regs.seg.ds = 0;
-    cpu.regs.seg.es = 0;
-    cpu.regs.seg.ss = 0;
-    cpu.regs.set_gpr16(4, 0x7C00); // SP
 
-    // Install BIOS services (INT 10h, INT 16h, timer/keyboard IRQs).
-    let bios = BiosServices::new(vga.clone(), kbc.clone(), pic.clone());
+    if booting_disk {
+        // Boot from disk: read the first 512-byte sector (MBR) from the
+        // IDE controller into memory at 0x7C00, then start executing.
+        // The IDE controller already has the disk data; we read sector 0
+        // directly from the backing store.
+        let ide_ref = ide.borrow();
+        // Read sector 0 from the IDE controller's backing disk.
+        // We access the disk via the controller's internal data.
+        // Actually, IdeController doesn't expose the disk directly.
+        // Let's just read the first 512 bytes from the disk data via
+        // the ATA PIO protocol by manually issuing commands.
+        // Simpler: load the MBR from the disk image directly into RAM.
+        // Since we loaded the disk into IdeController::primary(disk_data),
+        // and disk_data was consumed, we need a different approach.
+        // Let's re-read the file for the MBR.
+        drop(ide_ref);
+        // Read the MBR sector from the file.
+        if let Ok(mbr_data) = std::fs::read(disk_path.unwrap()) {
+            if mbr_data.len() >= 512 {
+                bus.load_ram(MBR_LOAD, &mbr_data[..512]);
+                println!("beemu: MBR loaded from disk sector 0");
+            } else {
+                eprintln!("beemu: disk image too small for MBR");
+                std::process::exit(1);
+            }
+        }
+        // Set real-mode entry state.
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = MBR_LOAD;
+        cpu.regs.seg.ds = 0;
+        cpu.regs.seg.es = 0;
+        cpu.regs.seg.ss = 0;
+        cpu.regs.set_gpr16(4, 0x7C00); // SP
+    } else {
+        // Boot the built-in Phase 3 kernel.
+        assert!(PHASE3_MBR.len() == 512, "built-in MBR must be 512 bytes");
+        bus.load_ram(MBR_LOAD, PHASE3_MBR);
+
+        // Set up PAE page tables for long mode (identity-map first 2MB).
+        let pml4e = (0x11000u64 | 0x03).to_le_bytes();
+        let pdpe = (0x12000u64 | 0x03).to_le_bytes();
+        let pde = (0x83u64).to_le_bytes();
+        bus.load_ram(0x10000, &pml4e);
+        bus.load_ram(0x11000, &pdpe);
+        bus.load_ram(0x12000, &pde);
+
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = MBR_LOAD;
+        cpu.regs.seg.ds = 0;
+        cpu.regs.seg.es = 0;
+        cpu.regs.seg.ss = 0;
+        cpu.regs.set_gpr16(4, 0x7C00); // SP
+    }
+
+    // Install BIOS services (INT 10h, INT 16h, INT 15h E820, IRQs).
+    let ram_size_for_bios = ram_size;
+    let bios = BiosServices::new(vga.clone(), kbc.clone(), pic.clone(), ram_size_for_bios);
     cpu.set_bios_handler(Rc::new(RefCell::new(bios)));
 
     let mut clock = VirtualClock::new();
 
-    // Initialize the PIC: vector base 0x08, unmask IRQ 0 (timer) and IRQ 1 (keyboard).
+    // Initialize the PIC.
     {
         use beemu_devices::pic::{ICW1_ICW4, ICW4_8086};
         let mut p = pic.borrow_mut();
-        p.pio_write(0, 1, ICW1_ICW4 as u64); // ICW1
-        p.pio_write(1, 1, 0x08); // ICW2: vector base 0x08
-        p.pio_write(1, 1, ICW4_8086 as u64); // ICW4: 8086 mode
-        p.pio_write(1, 1, 0x00); // OCW1: unmask all IRQs
+        p.pio_write(0, 1, ICW1_ICW4 as u64);
+        p.pio_write(1, 1, 0x08);
+        p.pio_write(1, 1, ICW4_8086 as u64);
+        p.pio_write(1, 1, 0x00);
     }
 
-    // Program the PIT: channel 0, mode 2 (rate generator), reload ~65536
-    // (~18.2 Hz, the classic PC timer tick).
+    // Program the PIT.
     {
         use beemu_devices::pit::MODE_CMD;
         let mut p = pit.borrow_mut();
-        // Control word: ch0, access=3 (lobyte+hibyte), mode 2, binary.
         p.pio_write(MODE_CMD, 1, 0x34u64);
-        p.pio_write(0x40, 1, 0x00); // Low byte of reload
-        p.pio_write(0x40, 1, 0x01); // High byte of reload (0x0100 = 256)
-        // This gives ~4660 Hz (1193182/256), fast enough for interactive testing.
+        p.pio_write(0x40, 1, 0x00);
+        p.pio_write(0x40, 1, 0x01);
     }
 
     // Display: try SDL, fall back to terminal.
-    let headless = std::env::var("BEEMU_HEADLESS").is_ok();
+    let headless = env::var("BEEMU_HEADLESS").is_ok();
     let mut display = if headless {
         None
     } else {
@@ -166,8 +232,7 @@ fn main() {
     let mut last_terminal_print = Instant::now();
 
     loop {
-        // 1. Deliver pending interrupts (if IF=1 and not halted by error).
-        // Check both the LAPIC and the PIC for pending interrupts.
+        // 1. Deliver pending interrupts.
         if cpu.regs.get_flag(beemu_cpu::regs::IF) {
             let vec = lapic.borrow_mut().ack_interrupt()
                 .or_else(|| pic.borrow_mut().ack_interrupt());
@@ -180,7 +245,7 @@ fn main() {
             }
         }
 
-        // 2. Execute a batch of instructions (unless halted).
+        // 2. Execute a batch of instructions.
         if !halted {
             for _ in 0..BATCH_SIZE {
                 if instructions >= MAX_INSTRUCTIONS {
@@ -195,8 +260,11 @@ fn main() {
                         break;
                     }
                     Err(CpuError::Unimplemented { ip, opcode, note }) => {
+                        // In disk-boot mode, unimplemented instructions are
+                        // expected (real OSes use many instructions we don't
+                        // support yet). Log and halt.
                         eprintln!(
-                            "beemu: unimplemented @{ip:#06x}: opcode {opcode:#06x} ({note})"
+                            "beemu: unimplemented @{ip:#018x}: opcode {opcode:#06x} ({note})"
                         );
                         halted = true;
                         break;
@@ -210,7 +278,7 @@ fn main() {
             }
         }
 
-        // 3. Tick timers by elapsed wall-clock time.
+        // 3. Tick timers.
         let now = Instant::now();
         let elapsed = now.duration_since(last_tick);
         last_tick = now;
@@ -219,7 +287,7 @@ fn main() {
         lapic.borrow_mut().tick(elapsed_nanos);
         hpet.borrow_mut().tick(elapsed_nanos);
 
-        // 4. Poll host events (keyboard, quit).
+        // 4. Poll host events.
         let mut should_quit = false;
         if let Some(d) = &mut display {
             for ev in d.poll_events() {
@@ -235,26 +303,23 @@ fn main() {
             }
         }
 
-        // 5. Render the display (~60 fps).
+        // 5. Render.
         if let Some(d) = &mut display {
             if now.duration_since(last_frame) >= FRAME_INTERVAL {
                 d.present(&vga.borrow());
                 last_frame = now;
             }
-        } else if headless {
-            // In headless mode, print the screen periodically (every 2 seconds).
-            if now.duration_since(last_terminal_print) >= Duration::from_secs(2) {
+        } else if headless
+            && now.duration_since(last_terminal_print) >= Duration::from_secs(5) {
                 run_terminal(&vga.borrow());
                 last_terminal_print = now;
             }
-        }
 
         if should_quit {
             break;
         }
 
-        // 6. If halted and no interrupts pending, sleep briefly to avoid
-        //    burning 100% CPU.
+        // 6. Sleep if halted with no pending interrupts.
         if halted && !pic.borrow().pending_irqs() && lapic.borrow().pending_vector.is_none() {
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -266,7 +331,7 @@ fn main() {
     }
 
     println!(
-        "beemu: halted after {instructions} instructions, tsc={:#x}, rip={:#06x}",
+        "beemu: halted after {instructions} instructions, tsc={:#x}, rip={:#018x}",
         clock.tsc(),
         cpu.regs().rip
     );
