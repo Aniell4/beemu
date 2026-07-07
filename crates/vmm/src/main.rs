@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use beemu_cpu::{CpuBackend, CpuError, Interpreter, StopReason};
-use beemu_devices::{IntelHostBridge, IrqController, Kbc8042, PciHostBridge, Pic, Pit, Uart16550};
+use beemu_devices::{IdeController, IntelHostBridge, IrqController, Kbc8042, PciHostBridge, Pic, Pit, Uart16550};
 use beemu_gpu::{VgaText, VGA_TEXT_BASE, VGA_TEXT_LEN};
 use beemu_host_ui::{run_terminal, Display, InputEvent};
 use beemu_mem::{PhysBus, Pio, PioBusImpl};
@@ -78,6 +78,13 @@ fn main() {
     pci_hb.borrow_mut().register(Box::new(IntelHostBridge::new()));
     pio.register(0xCF8, 1, pci_hb.clone()); // config address
     pio.register(0xCFC, 4, pci_hb.clone()); // config data
+
+    // IDE/ATA controller (primary, ports 0x1F0-0x1F7 + 0x3F6).
+    // 16 MB disk image (32768 sectors).
+    let ide: Rc<RefCell<IdeController>> =
+        Rc::new(RefCell::new(IdeController::with_size(32768)));
+    pio.register(0x1F0, 8, ide.clone());
+    pio.register(0x3F6, 1, ide.clone());
 
     // Load the MBR and set the BIOS-standard real-mode entry state.
     bus.load_ram(MBR_LOAD, PHASE1_MBR);
