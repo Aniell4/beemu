@@ -27,17 +27,40 @@ pub const VM: u64 = 1 << 17;
 pub const AC: u64 = 1 << 18;
 
 /// CR0 bit positions.
-pub const CR0_PE: u32 = 1 << 0;  // Protection Enable
-pub const CR0_MP: u32 = 1 << 1;  // Monitor coprocessor
-pub const CR0_EM: u32 = 1 << 2;  // Emulate coprocessor
-pub const CR0_TS: u32 = 1 << 3;  // Task switched
-pub const CR0_ET: u32 = 1 << 4;  // Extension type
-pub const CR0_NE: u32 = 1 << 5;  // Numeric error
-pub const CR0_WP: u32 = 1 << 16; // Write protect
-pub const CR0_AM: u32 = 1 << 18; // Alignment mask
-pub const CR0_NW: u32 = 1 << 29; // Not write-through
-pub const CR0_CD: u32 = 1 << 30; // Cache disable
-pub const CR0_PG: u32 = 1 << 31; // Paging enable
+pub const CR0_PE: u64 = 1 << 0;  // Protection Enable
+pub const CR0_MP: u64 = 1 << 1;  // Monitor coprocessor
+pub const CR0_EM: u64 = 1 << 2;  // Emulate coprocessor
+pub const CR0_TS: u64 = 1 << 3;  // Task switched
+pub const CR0_ET: u64 = 1 << 4;  // Extension type
+pub const CR0_NE: u64 = 1 << 5;  // Numeric error
+pub const CR0_WP: u64 = 1 << 16; // Write protect
+pub const CR0_AM: u64 = 1 << 18; // Alignment mask
+pub const CR0_NW: u64 = 1 << 29; // Not write-through
+pub const CR0_CD: u64 = 1 << 30; // Cache disable
+pub const CR0_PG: u64 = 1 << 31; // Paging enable
+
+/// EFER bit positions.
+pub const EFER_SCE: u64 = 1 << 0;  // SYSCALL enable
+pub const EFER_LME: u64 = 1 << 8;  // Long mode enable
+pub const EFER_LMA: u64 = 1 << 10; // Long mode active (read-only)
+pub const EFER_NXE: u64 = 1 << 11; // No-execute enable
+
+/// CR4 bit positions.
+pub const CR4_PAE: u64 = 1 << 5;   // Physical Address Extension
+
+/// MSR addresses.
+pub const MSR_EFER: u32 = 0xC0000080;
+pub const MSR_STAR: u32 = 0xC0000081;
+pub const MSR_LSTAR: u32 = 0xC0000082;
+pub const MSR_CSTAR: u32 = 0xC0000083;
+pub const MSR_FMASK: u32 = 0xC0000084;
+pub const MSR_FS_BASE: u32 = 0xC0000100;
+pub const MSR_GS_BASE: u32 = 0xC0000101;
+pub const MSR_KERNEL_GS_BASE: u32 = 0xC0000102;
+pub const MSR_APIC_BASE: u32 = 0x1B;
+pub const MSR_SYSENTER_CS: u32 = 0x174;
+pub const MSR_SYSENTER_ESP: u32 = 0x175;
+pub const MSR_SYSENTER_EIP: u32 = 0x176;
 
 /// Cached segment descriptor (loaded from GDT/LDT in protected mode).
 #[derive(Clone, Copy, Default, Debug)]
@@ -119,6 +142,7 @@ pub struct SegCaches {
 /// The architectural register file.
 #[derive(Clone, Copy, Debug)]
 pub struct Regs {
+    // General-purpose registers (RAX-RDI + R8-R15).
     pub rax: u64,
     pub rbx: u64,
     pub rcx: u64,
@@ -127,53 +151,69 @@ pub struct Regs {
     pub rdi: u64,
     pub rbp: u64,
     pub rsp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
     pub rip: u64,
     pub rflags: u64,
     pub seg: SegRegs,
     /// Cached segment descriptors for protected mode.
     pub seg_cache: SegCaches,
-    // Control registers (Phase 2: protected mode + paging).
-    pub cr0: u32,
-    pub cr2: u32,
-    pub cr3: u32,
-    pub cr4: u32,
-    // System table registers.
-    /// GDTR: base + limit (16-bit limit, 32-bit base).
-    pub gdtr_base: u32,
+    // Control registers (64-bit for long mode).
+    pub cr0: u64,
+    pub cr2: u64,
+    pub cr3: u64,
+    pub cr4: u64,
+    pub cr8: u64,
+    // System table registers (64-bit base for long mode).
+    pub gdtr_base: u64,
     pub gdtr_limit: u16,
-    /// IDTR: base + limit.
-    pub idtr_base: u32,
+    pub idtr_base: u64,
     pub idtr_limit: u16,
-    // LDT and Task registers (selectors).
     pub ldtr: u16,
     pub tr: u16,
+    // Model-Specific Registers.
+    pub efer: u64,
+    pub star: u64,
+    pub lstar: u64,
+    pub cstar: u64,
+    pub fmask: u64,
+    pub kernel_gs_base: u64,
+    pub apic_base: u64,
+    pub sysenter_cs: u64,
+    pub sysenter_esp: u64,
+    pub sysenter_eip: u64,
+    /// FS base (for 64-bit FS segment base addressing).
+    pub fs_base: u64,
+    /// GS base (for 64-bit GS segment base addressing).
+    pub gs_base: u64,
 }
 
 impl Default for Regs {
     fn default() -> Self {
         let mut r = Self {
-            rax: 0,
-            rbx: 0,
-            rcx: 0,
-            rdx: 0,
-            rsi: 0,
-            rdi: 0,
-            rbp: 0,
-            rsp: 0,
+            rax: 0, rbx: 0, rcx: 0, rdx: 0,
+            rsi: 0, rdi: 0, rbp: 0, rsp: 0,
+            r8: 0, r9: 0, r10: 0, r11: 0,
+            r12: 0, r13: 0, r14: 0, r15: 0,
             rip: 0,
             rflags: 0x0002,
             seg: SegRegs::default(),
             seg_cache: SegCaches::default(),
-            cr0: 0,
-            cr2: 0,
-            cr3: 0,
-            cr4: 0,
-            gdtr_base: 0,
-            gdtr_limit: 0,
-            idtr_base: 0,
-            idtr_limit: 0,
-            ldtr: 0,
-            tr: 0,
+            cr0: 0, cr2: 0, cr3: 0, cr4: 0, cr8: 0,
+            gdtr_base: 0, gdtr_limit: 0,
+            idtr_base: 0, idtr_limit: 0,
+            ldtr: 0, tr: 0,
+            efer: 0, star: 0, lstar: 0, cstar: 0, fmask: 0,
+            kernel_gs_base: 0,
+            apic_base: 0xFEE00000,
+            sysenter_cs: 0, sysenter_esp: 0, sysenter_eip: 0,
+            fs_base: 0, gs_base: 0,
         };
         r.set_flag(IF, true);
         r
@@ -346,6 +386,36 @@ impl Regs {
         (self.cr0 & (CR0_PE | CR0_PG)) == (CR0_PE | CR0_PG)
     }
 
+    /// True if long mode is active (EFER.LMA = 1). This bit is set by the CPU
+    /// when CR0.PG=1, CR4.PAE=1, and EFER.LME=1.
+    pub fn long_mode_active(&self) -> bool {
+        self.efer & EFER_LMA != 0
+    }
+
+    /// True if long mode is enabled (EFER.LME = 1), not necessarily active.
+    pub fn long_mode_enabled(&self) -> bool {
+        self.efer & EFER_LME != 0
+    }
+
+    /// True if PAE is enabled (CR4.PAE = 1).
+    pub fn pae_enabled(&self) -> bool {
+        self.cr4 & CR4_PAE != 0
+    }
+
+    /// Update EFER.LMA based on CR0.PG, CR4.PAE, and EFER.LME. Called after
+    /// any CR0, CR4, or EFER write.
+    pub fn update_lma(&mut self) {
+        if (self.cr0 & CR0_PE != 0)
+            && (self.cr0 & CR0_PG != 0)
+            && (self.cr4 & CR4_PAE != 0)
+            && (self.efer & EFER_LME != 0)
+        {
+            self.efer |= EFER_LMA;
+        } else {
+            self.efer &= !EFER_LMA;
+        }
+    }
+
     // ---- 32-bit GPR access (index 0..8 = EAX,ECX,EDX,EBX,ESP,EBP,ESI,EDI) ----
     pub fn gpr32(&self, i: u8) -> u32 {
         match i & 7 {
@@ -393,6 +463,134 @@ impl Regs {
             2 => self.set_gpr16(i, v as u16),
             4 => self.set_gpr32(i, v),
             _ => unreachable!(),
+        }
+    }
+
+    // ---- 64-bit GPR access (index 0..15 = RAX,RCX,RDX,RBX,RSP,RBP,RSI,RDI,
+    // R8,R9,R10,R11,R12,R13,R14,R15) ----
+    pub fn gpr64(&self, i: u8) -> u64 {
+        match i & 0xF {
+            0 => self.rax,
+            1 => self.rcx,
+            2 => self.rdx,
+            3 => self.rbx,
+            4 => self.rsp,
+            5 => self.rbp,
+            6 => self.rsi,
+            7 => self.rdi,
+            8 => self.r8,
+            9 => self.r9,
+            10 => self.r10,
+            11 => self.r11,
+            12 => self.r12,
+            13 => self.r13,
+            14 => self.r14,
+            15 => self.r15,
+            _ => unreachable!(),
+        }
+    }
+    pub fn set_gpr64(&mut self, i: u8, v: u64) {
+        match i & 0xF {
+            0 => self.rax = v,
+            1 => self.rcx = v,
+            2 => self.rdx = v,
+            3 => self.rbx = v,
+            4 => self.rsp = v,
+            5 => self.rbp = v,
+            6 => self.rsi = v,
+            7 => self.rdi = v,
+            8 => self.r8 = v,
+            9 => self.r9 = v,
+            10 => self.r10 = v,
+            11 => self.r11 = v,
+            12 => self.r12 = v,
+            13 => self.r13 = v,
+            14 => self.r14 = v,
+            15 => self.r15 = v,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Generic GPR read for 64-bit index (0-15) by operand width (1, 2, 4, 8).
+    pub fn gpr64x(&self, i: u8, width: u8) -> u64 {
+        match width {
+            1 => {
+                // With REX prefix: no AH/CH/DH/BH; index 4-7 = SPL,BPL,SIL,DIL
+                if i < 4 {
+                    self.gpr64(i) & 0xFF
+                } else if i < 8 {
+                    (self.gpr64(i) >> 8) & 0xFF
+                } else {
+                    self.gpr64(i) & 0xFF
+                }
+            }
+            2 => self.gpr64(i) & 0xFFFF,
+            4 => self.gpr64(i) & 0xFFFFFFFF,
+            8 => self.gpr64(i),
+            _ => unreachable!(),
+        }
+    }
+    /// Generic GPR write for 64-bit index (0-15) by operand width (1, 2, 4, 8).
+    /// 32-bit writes zero-extend to 64 bits; 8/16-bit writes preserve upper bits.
+    pub fn set_gpr64x(&mut self, i: u8, width: u8, v: u64) {
+        match width {
+            1 => {
+                if i < 4 {
+                    self.set_gpr64(i, (self.gpr64(i) & !0xFF) | (v & 0xFF));
+                } else if i < 8 {
+                    // SPL, BPL, SIL, DIL (low byte when REX is present)
+                    self.set_gpr64(i, (self.gpr64(i) & !0xFF) | (v & 0xFF));
+                } else {
+                    self.set_gpr64(i, (self.gpr64(i) & !0xFF) | (v & 0xFF));
+                }
+            }
+            2 => self.set_gpr64(i, (self.gpr64(i) & !0xFFFF) | (v & 0xFFFF)),
+            4 => self.set_gpr64(i, v & 0xFFFFFFFF), // zero-extend
+            8 => self.set_gpr64(i, v),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Read an MSR by address. Returns (edx, eax) = high32:low32.
+    pub fn rdmsr(&self, addr: u32) -> (u32, u32) {
+        let val = match addr {
+            MSR_EFER => self.efer,
+            MSR_STAR => self.star,
+            MSR_LSTAR => self.lstar,
+            MSR_CSTAR => self.cstar,
+            MSR_FMASK => self.fmask,
+            MSR_FS_BASE => self.fs_base,
+            MSR_GS_BASE => self.gs_base,
+            MSR_KERNEL_GS_BASE => self.kernel_gs_base,
+            MSR_APIC_BASE => self.apic_base,
+            MSR_SYSENTER_CS => self.sysenter_cs,
+            MSR_SYSENTER_ESP => self.sysenter_esp,
+            MSR_SYSENTER_EIP => self.sysenter_eip,
+            _ => 0,
+        };
+        ((val >> 32) as u32, val as u32)
+    }
+
+    /// Write an MSR by address. (edx, eax) = high32:low32.
+    pub fn wrmsr(&mut self, addr: u32, edx: u32, eax: u32) {
+        let val = ((edx as u64) << 32) | eax as u64;
+        match addr {
+            MSR_EFER => {
+                self.efer = val;
+                self.update_lma();
+            }
+            MSR_STAR => self.star = val,
+            MSR_LSTAR => self.lstar = val,
+            MSR_CSTAR => self.cstar = val,
+            MSR_FMASK => self.fmask = val,
+            MSR_FS_BASE => self.fs_base = val,
+            MSR_GS_BASE => self.gs_base = val,
+            MSR_KERNEL_GS_BASE => self.kernel_gs_base = val,
+            MSR_APIC_BASE => self.apic_base = val,
+            MSR_SYSENTER_CS => self.sysenter_cs = val,
+            MSR_SYSENTER_ESP => self.sysenter_esp = val,
+            MSR_SYSENTER_EIP => self.sysenter_eip = val,
+            _ => {}
         }
     }
 }

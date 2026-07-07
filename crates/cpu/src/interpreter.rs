@@ -159,7 +159,7 @@ impl Interpreter {
             // LDT base — Phase 2 uses GDT only for now.
             self.regs.gdtr_base
         };
-        let desc_addr = (table_base + index * 8) as u64;
+        let desc_addr = table_base + index as u64 * 8;
 
         let b0 = bus.read8(desc_addr) as u32;
         let b1 = bus.read8(desc_addr + 1) as u32;
@@ -218,7 +218,7 @@ impl Interpreter {
         let tbl_idx = ((linear >> 12) & 0x3FF) as u64;
 
         // Read the page directory entry (PDE) from CR3 + dir_idx * 4.
-        let pde_addr = (self.regs.cr3 & 0xFFFFF000) as u64 + dir_idx * 4;
+        let pde_addr = (self.regs.cr3 & 0xFFFFF000) + dir_idx * 4;
         let pde = bus.read32(pde_addr);
         if pde & 1 == 0 {
             // PDE not present.
@@ -1680,20 +1680,20 @@ impl CpuBackend for Interpreter {
                         let m = self.decode_modrm_auto(bus, use_32addr);
                         match m.reg {
                             2 => {
-                                // LGDT m16&32
+                                // LGDT m16&32 (or m16&64 in long mode)
                                 let off = self.rm_off_auto(&m);
                                 let seg = self.seg(m.seg);
                                 let limit = self.read_mem16_32(bus, seg, off);
-                                let base = self.read_mem32_32(bus, seg, off.wrapping_add(2));
+                                let base = self.read_mem32_32(bus, seg, off.wrapping_add(2)) as u64;
                                 self.regs.gdtr_limit = limit;
                                 self.regs.gdtr_base = base;
                             }
                             3 => {
-                                // LIDT m16&32
+                                // LIDT m16&32 (or m16&64 in long mode)
                                 let off = self.rm_off_auto(&m);
                                 let seg = self.seg(m.seg);
                                 let limit = self.read_mem16_32(bus, seg, off);
-                                let base = self.read_mem32_32(bus, seg, off.wrapping_add(2));
+                                let base = self.read_mem32_32(bus, seg, off.wrapping_add(2)) as u64;
                                 self.regs.idtr_limit = limit;
                                 self.regs.idtr_base = base;
                             }
@@ -1702,30 +1702,34 @@ impl CpuBackend for Interpreter {
                                 let off = self.rm_off_auto(&m);
                                 let seg = self.seg(m.seg);
                                 self.write_mem16_32(bus, seg, off, self.regs.gdtr_limit);
-                                self.write_mem32_32(bus, seg, off.wrapping_add(2), self.regs.gdtr_base);
+                                self.write_mem32_32(bus, seg, off.wrapping_add(2), self.regs.gdtr_base as u32);
                             }
                             1 => {
                                 // SIDT m16&32
                                 let off = self.rm_off_auto(&m);
                                 let seg = self.seg(m.seg);
                                 self.write_mem16_32(bus, seg, off, self.regs.idtr_limit);
-                                self.write_mem32_32(bus, seg, off.wrapping_add(2), self.regs.idtr_base);
+                                self.write_mem32_32(bus, seg, off.wrapping_add(2), self.regs.idtr_base as u32);
                             }
                             6 => {
                                 // LMSW r/m16 — load low 16 bits of CR0
                                 let v = self.read_rm16(bus, &m);
-                                self.regs.cr0 = (self.regs.cr0 & !0xFFFF) | v as u32;
+                                self.regs.cr0 = (self.regs.cr0 & !0xFFFFu64) | v as u64;
                             }
                             4 => {
                                 // SMSW r/m16 — store low 16 bits of CR0
                                 self.write_rm16(bus, &m, self.regs.cr0 as u16);
                             }
                             7 => {
-                                // INVLPG m: invalidate TLB entry for the
-                                // effective address.
+                                // reg=7 in the 0F 01 group:
+                                // - Memory operand: INVLPG m (invalidate TLB entry)
+                                // - Register operand, rm=0: SWAPGS (swap GS/KERNEL_GS_BASE)
+                                // - Register operand, rm=1: RDTSCP (not implemented)
                                 if m.is_mem {
                                     let addr = self.rm_off_auto(&m);
                                     self.tlb.invalidate(addr >> 12);
+                                } else if m.rm_reg == 0 {
+                                    std::mem::swap(&mut self.regs.gs_base, &mut self.regs.kernel_gs_base);
                                 }
                             }
                             _ => return Err(self.unimpl(0x0F01, "0F 01 group")),
@@ -1744,10 +1748,11 @@ impl CpuBackend for Interpreter {
                         let cr = (modrm >> 3) & 7;
                         let gpr = modrm & 7;
                         let val = match cr {
-                            0 => self.regs.cr0,
-                            2 => self.regs.cr2,
-                            3 => self.regs.cr3,
-                            4 => self.regs.cr4,
+                            0 => self.regs.cr0 as u32,
+                            2 => self.regs.cr2 as u32,
+                            3 => self.regs.cr3 as u32,
+                            4 => self.regs.cr4 as u32,
+                            8 => self.regs.cr8 as u32,
                             _ => return Err(self.unimpl(0x0F20, "CRx read")),
                         };
                         self.regs.set_gpr32(gpr, val);
@@ -1757,19 +1762,22 @@ impl CpuBackend for Interpreter {
                         let modrm = self.fetch8(bus);
                         let cr = (modrm >> 3) & 7;
                         let gpr = modrm & 7;
-                        let val = self.regs.gpr32(gpr);
+                        let val = self.regs.gpr32(gpr) as u64;
                         match cr {
                             0 => {
                                 self.regs.cr0 = val;
-                                // Enabling PG without PE is #GP, but we don't
-                                // raise exceptions yet (Phase 2d).
+                                self.regs.update_lma();
                             }
                             2 => self.regs.cr2 = val,
                             3 => {
                                 self.regs.cr3 = val;
                                 self.tlb.flush();
                             }
-                            4 => self.regs.cr4 = val,
+                            4 => {
+                                self.regs.cr4 = val;
+                                self.regs.update_lma();
+                            }
+                            8 => self.regs.cr8 = val,
                             _ => return Err(self.unimpl(0x0F22, "CRx write")),
                         }
                     }
@@ -1785,6 +1793,22 @@ impl CpuBackend for Interpreter {
                     0x23 => {
                         let _modrm = self.fetch8(bus);
                         // Accept and ignore DR writes.
+                    }
+
+                    // ---- RDMSR (0x0F 0x32) ----
+                    0x32 => {
+                        let addr = self.regs.gpr32(1); // ECX = MSR address
+                        let (edx, eax) = self.regs.rdmsr(addr);
+                        self.regs.set_gpr32(2, edx); // EDX
+                        self.regs.set_gpr32(0, eax); // EAX
+                    }
+
+                    // ---- WRMSR (0x0F 0x30) ----
+                    0x30 => {
+                        let addr = self.regs.gpr32(1); // ECX = MSR address
+                        let edx = self.regs.gpr32(2);
+                        let eax = self.regs.gpr32(0);
+                        self.regs.wrmsr(addr, edx, eax);
                     }
 
                     // ---- Jcc rel32 (0x0F 0x80-0x8F) ----
@@ -1898,7 +1922,7 @@ impl CpuBackend for Interpreter {
         // the stack writes.
         if let Some((addr, error_code)) = self.page_fault {
             self.regs.rip = instr_start;
-            self.regs.cr2 = addr;
+            self.regs.cr2 = addr as u64;
             self.page_fault = None;
             self.exception(bus, pio, EX_PF, Some(error_code))?;
             return Ok(StopReason::Done);
@@ -2184,7 +2208,7 @@ impl Interpreter {
 
         if self.regs.protected_mode() {
             // Protected mode: read the IDT gate descriptor.
-            let idt_addr = self.regs.idtr_base as u64 + (n as u64) * 8;
+            let idt_addr = self.regs.idtr_base + (n as u64) * 8;
             let b0 = bus.read8(idt_addr) as u32;
             let b1 = bus.read8(idt_addr + 1) as u32;
             let b2 = bus.read8(idt_addr + 2) as u32;
@@ -3506,5 +3530,78 @@ mod tests {
             }
         }
         assert_eq!(cpu.regs.gpr32(0), 0xAB);
+    }
+
+    // ---- Phase 3a: RDMSR/WRMSR, EFER, SWAPGS ----
+
+    #[test]
+    fn wrmsr_rdmsr_efer() {
+        // WRMSR: ECX = MSR_EFER (0xC0000080), EDX:EAX = 0x00000100 (LME)
+        // Then RDMSR to read it back into EDX:EAX.
+        // Note: update_lma() clears LMA since CR0.PG/CR4.PAE aren't set.
+        let cpu = run(&[
+            0x66, 0xB9, 0x80, 0x00, 0x00, 0xC0, // MOV ECX, 0xC0000080 (MSR_EFER)
+            0x66, 0xB8, 0x00, 0x01, 0x00, 0x00, // MOV EAX, 0x0100 (LME)
+            0x66, 0x31, 0xD2,                   // XOR EDX, EDX
+            0x0F, 0x30,                         // WRMSR
+            0x66, 0x31, 0xC0,                   // XOR EAX, EAX
+            0x66, 0x31, 0xD2,                   // XOR EDX, EDX
+            0x0F, 0x32,                         // RDMSR
+            0xF4,
+        ]);
+        assert_eq!(cpu.regs.gpr32(0), 0x100, "EAX should have EFER.LME");
+        assert_eq!(cpu.regs.gpr32(2), 0, "EDX should be 0");
+        assert_eq!(cpu.regs.efer & regs::EFER_LME, regs::EFER_LME, "EFER.LME should be set");
+    }
+
+    #[test]
+    fn wrmsr_updates_lma() {
+        // Set CR0.PE | CR0.PG, CR4.PAE, EFER.LME → EFER.LMA should be set
+        let cpu = run(&[
+            // MOV CR4, EAX with PAE bit
+            0x66, 0xB8, 0x20, 0x00, 0x00, 0x00, // MOV EAX, 0x20 (CR4.PAE)
+            0x0F, 0x22, 0xE0,                   // MOV CR4, EAX
+            // Set EFER.LME via WRMSR
+            0x66, 0xB9, 0x80, 0x00, 0x00, 0xC0, // MOV ECX, MSR_EFER
+            0x66, 0xB8, 0x00, 0x01, 0x00, 0x00, // MOV EAX, 0x100 (LME)
+            0x66, 0x31, 0xD2,                   // XOR EDX, EDX
+            0x0F, 0x30,                         // WRMSR
+            // Set CR0 with PE | PG
+            0x66, 0xB8, 0x01, 0x00, 0x00, 0x80, // MOV EAX, 0x80000001 (PE | PG)
+            0x0F, 0x22, 0xC0,                   // MOV CR0, EAX
+            0xF4,
+        ]);
+        assert!(cpu.regs.long_mode_active(), "EFER.LMA should be set");
+    }
+
+    #[test]
+    fn swapgs_swaps_gs_bases() {
+        // SWAPGS: 0x0F 0x01 0xF8 (modrm 0xF8 = mod=11 reg=111 rm=000)
+        // Set gs_base = 0x1000, kernel_gs_base = 0x2000
+        // After SWAPGS: gs_base = 0x2000, kernel_gs_base = 0x1000
+        let _cpu = run(&[
+            0x0F, 0x01, 0xF8, // SWAPGS
+            0xF4,
+        ]);
+        // We can't easily set gs_base/kernel_gs_base via instructions in real mode
+        // (they're MSRs). Let me set them directly on the CPU before running.
+        let mut cpu = Interpreter::new();
+        cpu.regs.gs_base = 0x1000;
+        cpu.regs.kernel_gs_base = 0x2000;
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.set_gpr16(4, 0x7000);
+        let mut bus = MockBus::new(0x10000);
+        bus.write_bytes(0x7C00, &[0x0F, 0x01, 0xF8, 0xF4]);
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+        for _ in 0..10 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                _ => break,
+            }
+        }
+        assert_eq!(cpu.regs.gs_base, 0x2000, "gs_base should be swapped");
+        assert_eq!(cpu.regs.kernel_gs_base, 0x1000, "kernel_gs_base should be swapped");
     }
 }
