@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/devices",
+    "crates/gpu",
+    "crates/mem",
+    "crates/platform",
+    "crates/timing",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+authors = ["lain"]
+
+[workspace.dependencies]
+beemu-cpu = { path = "crates/cpu" }
+beemu-devices = { path = "crates/devices" }
+beemu-gpu = { path = "crates/gpu" }
+beemu-host-ui = { path = "crates/host-ui" }
+beemu-mem = { path = "crates/mem" }
+beemu-platform = { path = "crates/platform" }
+beemu-timing = { path = "crates/timing" }
+
+[profile.release]
+debug = true

@@ -1,0 +1,14 @@
+[package]
+name = "beemu-devices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Device trait and (later) chipset devices"
+
+[dependencies]
+beemu-mem.workspace = true
+
+[lib]
+name = "beemu_devices"
+path = "src/lib.rs"

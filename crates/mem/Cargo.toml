@@ -1,0 +1,11 @@
+[package]
+name = "beemu-mem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Guest physical address space: RAM + MMIO dispatch"
+
+[lib]
+name = "beemu_mem"
+path = "src/lib.rs"

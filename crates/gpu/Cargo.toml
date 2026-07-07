@@ -1,0 +1,15 @@
+[package]
+name = "beemu-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "GPU device and the GpuBackend seam (Phase 0: VGA text mode)"
+
+[dependencies]
+beemu-mem.workspace = true
+beemu-devices.workspace = true
+
+[lib]
+name = "beemu_gpu"
+path = "src/lib.rs"

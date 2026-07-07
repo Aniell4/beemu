@@ -1,0 +1,11 @@
+[package]
+name = "beemu-timing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Virtual clock and TSC model"
+
+[lib]
+name = "beemu_timing"
+path = "src/lib.rs"
