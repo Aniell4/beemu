@@ -365,9 +365,26 @@ impl Regs {
             let cache = self.seg_cache(seg);
             cache.base.wrapping_add(off) as u64
         } else {
-            // Real mode: seg << 4 + off (equivalent to base=seg<<4 when cache
-            // is invalid, but we use the explicit formula for clarity).
             ((self.sreg(seg) as u64) << 4) + off as u64
+        }
+    }
+
+    /// Linear address for a 64-bit offset. In long mode, segment bases are
+    /// typically 0 (flat), but FS/GS can have non-zero bases via MSRs.
+    pub fn lin64(&self, seg: u8, off: u64) -> u64 {
+        if self.long_mode_active() {
+            // In 64-bit mode, CS/DS/ES/SS bases are ignored (treated as 0).
+            // FS and GS use their MSR bases.
+            match seg & 7 {
+                4 => self.fs_base.wrapping_add(off), // FS
+                5 => self.gs_base.wrapping_add(off), // GS
+                _ => off, // CS, DS, ES, SS: base = 0
+            }
+        } else if self.protected_mode() {
+            let cache = self.seg_cache(seg);
+            cache.base.wrapping_add(off as u32) as u64
+        } else {
+            ((self.sreg(seg) as u64) << 4) + off
         }
     }
 

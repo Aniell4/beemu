@@ -37,7 +37,7 @@ pub struct Modrm16Full {
     /// Pre-computed 32-bit effective address (set when decoded from a 32-bit
     /// ModR/M via `decode_modrm_auto`). When `Some`, this is used instead of
     /// `base_hi`/`base_lo`/`disp` for memory access.
-    pub eff_addr32: Option<u32>,
+    pub eff_addr32: Option<u64>,
 }
 
 impl Modrm16Full {
@@ -146,15 +146,13 @@ pub struct Modrm32Full {
     pub rm_reg: u8,
     pub seg: u8,
     pub has_sib: bool,
-    /// Base register index (0..7 = EAX,ECX,EDX,EBX,ESP,EBP,ESI,EDI), or None
-    /// if the base is a displacement (SIB base=101 + mod=00).
     pub base: Option<u8>,
-    /// Index register index (0..7), or None if SIB index=100 (ESP = no index).
     pub index: Option<u8>,
-    /// Scale factor: 0=1x, 1=2x, 2=4x, 3=8x.
     pub scale: u8,
-    /// Displacement (sign-extended disp8 or raw disp32).
     pub disp: i32,
+    /// True when this is RIP-relative addressing (mod=00, rm=101 in 64-bit
+    /// mode). The effective address is RIP + disp32. The caller supplies RIP.
+    pub rip_relative: bool,
 }
 
 impl Modrm32Full {
@@ -181,6 +179,7 @@ impl Modrm32Full {
                 index: None,
                 scale: 0,
                 disp: 0,
+                rip_relative: false,
             };
         }
 
@@ -226,6 +225,7 @@ impl Modrm32Full {
                 index: index_reg,
                 scale,
                 disp,
+                rip_relative: false,
             };
         }
 
@@ -243,6 +243,7 @@ impl Modrm32Full {
                 index: None,
                 scale: 0,
                 disp: d,
+                rip_relative: true, // In 64-bit mode this is [RIP+disp32]
             };
         }
 
@@ -265,6 +266,7 @@ impl Modrm32Full {
             index: None,
             scale: 0,
             disp,
+            rip_relative: false,
         }
     }
 

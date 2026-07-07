@@ -36,7 +36,7 @@ pub struct Interpreter {
     rex: u8,
     bios: Option<Rc<RefCell<dyn BiosHandler>>>,
     tlb: Tlb,
-    page_fault: Option<(u32, u32)>,
+    page_fault: Option<(u64, u32)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -98,14 +98,20 @@ impl Interpreter {
         self.do_int(bus, pio, n)
     }
 
-    // ---- instruction fetch (CS:IP/EIP, little-endian) ----
+    // ---- instruction fetch (CS:IP/EIP/RIP, little-endian) ----
     fn fetch8(&mut self, bus: &dyn Bus) -> u8 {
-        let lin = if self.regs.protected_mode() {
+        let lin = if self.regs.long_mode_active() {
+            self.regs.rip
+        } else if self.regs.protected_mode() {
             self.regs.lin32(1, self.regs.rip as u32)
         } else {
             self.regs.lin16(1, self.regs.rip as u16)
         };
-        let b = bus.read8(lin);
+        let phys = self.translate(bus, lin, false);
+        if self.page_fault.is_some() {
+            return 0xF4;
+        }
+        let b = bus.read8(phys);
         self.regs.rip = self.regs.rip.wrapping_add(1);
         b
     }
@@ -209,58 +215,179 @@ impl Interpreter {
     /// On a page table walk failure, sets `self.page_fault` to
     /// `(linear_address, error_code)` and returns 0. The caller must check
     /// `self.page_fault` before using the result.
-    fn translate(&mut self, bus: &dyn Bus, linear: u32, is_write: bool) -> u64 {
+    ///
+    /// Supports both 32-bit two-level paging (non-PAE) and 64-bit four-level
+    /// paging (long mode with PAE). 32-bit PAE paging (three-level) is not
+    /// supported (long mode uses four-level, and non-PAE 32-bit uses two-level).
+    fn translate(&mut self, bus: &dyn Bus, linear: u64, is_write: bool) -> u64 {
         if !self.regs.paging_enabled() {
-            return linear as u64;
+            return linear;
         }
 
-        let page = linear >> 12;
+        // Long mode: four-level paging (PML4 → PDP → PD → PT).
+        if self.regs.long_mode_active() {
+            return self.translate_64(bus, linear, is_write);
+        }
+
+        // 32-bit paging: two-level (page directory → page table).
+        self.translate_32(bus, linear as u32, is_write)
+    }
+
+    /// 32-bit two-level paging (non-PAE).
+    fn translate_32(&mut self, bus: &dyn Bus, linear: u32, is_write: bool) -> u64 {
+        let page = (linear >> 12) as u64;
         let offset = (linear & 0xFFF) as u64;
 
         // TLB lookup.
-        if let Some(phys_frame) = self.tlb.lookup(page, is_write) {
-            return phys_frame | offset;
+        if let Some(hit) = self.tlb.lookup(page, is_write) {
+            return hit.phys_frame | offset;
         }
 
-        // Page table walk: two-level (page directory → page table).
         let dir_idx = ((linear >> 22) & 0x3FF) as u64;
         let tbl_idx = ((linear >> 12) & 0x3FF) as u64;
 
-        // Read the page directory entry (PDE) from CR3 + dir_idx * 4.
         let pde_addr = (self.regs.cr3 & 0xFFFFF000) + dir_idx * 4;
         let pde = bus.read32(pde_addr);
         if pde & 1 == 0 {
-            // PDE not present.
             let ec = crate::mmu::PF_W * is_write as u32;
-            self.page_fault = Some((linear, ec));
+            self.page_fault = Some((linear as u64, ec));
             return 0;
         }
 
-        // Read the page table entry (PTE) from the PDE's pointed table.
+        // Check for 4MB page (PSE: PDE bit 7 = PS).
+        if pde & 0x80 != 0 {
+            // 4MB large page.
+            let phys_frame = (pde & 0xFFC00000) as u64;
+            let page_size = 4 * 1024 * 1024u64;
+            let writable = (pde & 0x02) != 0;
+            if is_write && !writable {
+                let ec = crate::mmu::PF_P | crate::mmu::PF_W;
+                self.page_fault = Some((linear as u64, ec));
+                return 0;
+            }
+            // TLB: store at the 4MB page number
+            let large_page = (linear >> 22) as u64;
+            self.tlb.insert(large_page, phys_frame, page_size, writable);
+            return phys_frame | (linear & 0x3FFFFF) as u64;
+        }
+
         let pt_base = (pde & 0xFFFFF000) as u64;
         let pte_addr = pt_base + tbl_idx * 4;
         let pte = bus.read32(pte_addr);
         if pte & 1 == 0 {
-            // PTE not present.
+            let ec = crate::mmu::PF_W * is_write as u32;
+            self.page_fault = Some((linear as u64, ec));
+            return 0;
+        }
+
+        if is_write && (pte & 0x02) == 0 {
+            let ec = crate::mmu::PF_P | crate::mmu::PF_W;
+            self.page_fault = Some((linear as u64, ec));
+            return 0;
+        }
+
+        let phys_frame = (pte & 0xFFFFF000) as u64;
+        let writable = (pte & 0x02) != 0;
+        self.tlb.insert(page, phys_frame, 4096, writable);
+
+        phys_frame | offset
+    }
+
+    /// 64-bit four-level paging (PML4 → PDP → PD → PT).
+    /// Page table entries are 64-bit. Supports 4KB, 2MB, and 1GB pages.
+    fn translate_64(&mut self, bus: &dyn Bus, linear: u64, is_write: bool) -> u64 {
+        let pml4_idx = (linear >> 39) & 0x1FF;
+        let pdp_idx = (linear >> 30) & 0x1FF;
+        let pd_idx = (linear >> 21) & 0x1FF;
+        let pt_idx = (linear >> 12) & 0x1FF;
+        let offset_4k = linear & 0xFFF;
+
+        // TLB lookup at the 4KB page level.
+        let page_4k = linear >> 12;
+        if let Some(hit) = self.tlb.lookup(page_4k, is_write) {
+            return hit.phys_frame | (linear & (hit.page_size - 1));
+        }
+
+        // Walk: PML4 → PDP → PD → PT.
+        // CR3 points to the PML4 table. Bits 51:12 of CR3 are the base.
+        let pml4_addr = self.regs.cr3 & 0x000FFFFFFFFFF000;
+        let pml4e = bus.read32(pml4_addr + pml4_idx * 8) as u64
+            | ((bus.read32(pml4_addr + pml4_idx * 8 + 4) as u64) << 32);
+        if pml4e & 1 == 0 {
             let ec = crate::mmu::PF_W * is_write as u32;
             self.page_fault = Some((linear, ec));
             return 0;
         }
 
-        // Write protection check.
+        // PDP table.
+        let pdp_addr = pml4e & 0x000FFFFFFFFFF000;
+        let pdpe = bus.read32(pdp_addr + pdp_idx * 8) as u64
+            | ((bus.read32(pdp_addr + pdp_idx * 8 + 4) as u64) << 32);
+        if pdpe & 1 == 0 {
+            let ec = crate::mmu::PF_W * is_write as u32;
+            self.page_fault = Some((linear, ec));
+            return 0;
+        }
+
+        // Check for 1GB large page (PDP bit 7 = PS).
+        if pdpe & 0x80 != 0 {
+            let phys_frame = pdpe & 0x000FFFFFC0000000;
+            let page_size = 1u64 << 30; // 1GB
+            let writable = (pdpe & 0x02) != 0;
+            if is_write && !writable {
+                let ec = crate::mmu::PF_P | crate::mmu::PF_W;
+                self.page_fault = Some((linear, ec));
+                return 0;
+            }
+            self.tlb.insert(page_4k, phys_frame, page_size, writable);
+            return phys_frame | (linear & (page_size - 1));
+        }
+
+        // PD table.
+        let pd_addr = pdpe & 0x000FFFFFFFFFF000;
+        let pde = bus.read32(pd_addr + pd_idx * 8) as u64
+            | ((bus.read32(pd_addr + pd_idx * 8 + 4) as u64) << 32);
+        if pde & 1 == 0 {
+            let ec = crate::mmu::PF_W * is_write as u32;
+            self.page_fault = Some((linear, ec));
+            return 0;
+        }
+
+        // Check for 2MB large page (PD bit 7 = PS).
+        if pde & 0x80 != 0 {
+            let phys_frame = pde & 0x000FFFFFFFE00000;
+            let page_size = 2u64 * 1024 * 1024; // 2MB
+            let writable = (pde & 0x02) != 0;
+            if is_write && !writable {
+                let ec = crate::mmu::PF_P | crate::mmu::PF_W;
+                self.page_fault = Some((linear, ec));
+                return 0;
+            }
+            self.tlb.insert(page_4k, phys_frame, page_size, writable);
+            return phys_frame | (linear & (page_size - 1));
+        }
+
+        // PT table (4KB pages).
+        let pt_addr = pde & 0x000FFFFFFFFFF000;
+        let pte = bus.read32(pt_addr + pt_idx * 8) as u64
+            | ((bus.read32(pt_addr + pt_idx * 8 + 4) as u64) << 32);
+        if pte & 1 == 0 {
+            let ec = crate::mmu::PF_W * is_write as u32;
+            self.page_fault = Some((linear, ec));
+            return 0;
+        }
+
         if is_write && (pte & 0x02) == 0 {
-            // Read-only page, write attempted.
             let ec = crate::mmu::PF_P | crate::mmu::PF_W;
             self.page_fault = Some((linear, ec));
             return 0;
         }
 
-        // Fill the TLB.
-        let phys_frame = (pte & 0xFFFFF000) as u64;
+        let phys_frame = pte & 0x000FFFFFFFFFF000;
         let writable = (pte & 0x02) != 0;
-        self.tlb.insert(page, phys_frame, writable);
+        self.tlb.insert(page_4k, phys_frame, 4096, writable);
 
-        phys_frame | offset
+        phys_frame | offset_4k
     }
 
     // ---- control flow (real mode: IP is 16-bit, wrap at 16 bits) ----
@@ -271,84 +398,84 @@ impl Interpreter {
     // ---- memory access via the bus (all go through translate for paging) ----
     fn read_mem8(&mut self, bus: &dyn Bus, seg: u8, off: u16) -> u8 {
         let lin = self.regs.lin16(seg, off);
-        let phys = self.translate(bus, lin as u32, false);
+        let phys = self.translate(bus, lin, false);
         if self.page_fault.is_some() { return 0; }
         bus.read8(phys)
     }
     fn read_mem16(&mut self, bus: &dyn Bus, seg: u8, off: u16) -> u16 {
         let lin = self.regs.lin16(seg, off);
-        let phys = self.translate(bus, lin as u32, false);
+        let phys = self.translate(bus, lin, false);
         if self.page_fault.is_some() { return 0; }
         bus.read16(phys)
     }
     fn write_mem8(&mut self, bus: &mut dyn Bus, seg: u8, off: u16, v: u8) {
         let lin = self.regs.lin16(seg, off);
-        let phys = self.translate(bus, lin as u32, true);
+        let phys = self.translate(bus, lin, true);
         if self.page_fault.is_some() { return; }
         bus.write8(phys, v);
     }
     fn write_mem16(&mut self, bus: &mut dyn Bus, seg: u8, off: u16, v: u16) {
         let lin = self.regs.lin16(seg, off);
-        let phys = self.translate(bus, lin as u32, true);
+        let phys = self.translate(bus, lin, true);
         if self.page_fault.is_some() { return; }
         bus.write16(phys, v);
     }
     fn read_mem32(&mut self, bus: &dyn Bus, seg: u8, off: u16) -> u32 {
         let lin = self.regs.lin16(seg, off);
-        let phys = self.translate(bus, lin as u32, false);
+        let phys = self.translate(bus, lin, false);
         if self.page_fault.is_some() { return 0; }
         bus.read32(phys)
     }
     fn write_mem32(&mut self, bus: &mut dyn Bus, seg: u8, off: u16, v: u32) {
         let lin = self.regs.lin16(seg, off);
-        let phys = self.translate(bus, lin as u32, true);
+        let phys = self.translate(bus, lin, true);
         if self.page_fault.is_some() { return; }
         bus.write32(phys, v);
     }
     /// 32-bit-offset memory access (protected mode with 32-bit addressing).
-    fn read_mem8_32(&mut self, bus: &dyn Bus, seg: u8, off: u32) -> u8 {
-        let lin = self.regs.lin32(seg, off);
-        let phys = self.translate(bus, lin as u32, false);
+    fn read_mem8_32(&mut self, bus: &dyn Bus, seg: u8, off: u64) -> u8 {
+        let lin = self.regs.lin64(seg, off);
+        let phys = self.translate(bus, lin, false);
         if self.page_fault.is_some() { return 0; }
         bus.read8(phys)
     }
-    fn read_mem16_32(&mut self, bus: &dyn Bus, seg: u8, off: u32) -> u16 {
-        let lin = self.regs.lin32(seg, off);
-        let phys = self.translate(bus, lin as u32, false);
+    fn read_mem16_32(&mut self, bus: &dyn Bus, seg: u8, off: u64) -> u16 {
+        let lin = self.regs.lin64(seg, off);
+        let phys = self.translate(bus, lin, false);
         if self.page_fault.is_some() { return 0; }
         bus.read16(phys)
     }
-    fn read_mem32_32(&mut self, bus: &dyn Bus, seg: u8, off: u32) -> u32 {
-        let lin = self.regs.lin32(seg, off);
-        let phys = self.translate(bus, lin as u32, false);
+    fn read_mem32_32(&mut self, bus: &dyn Bus, seg: u8, off: u64) -> u32 {
+        let lin = self.regs.lin64(seg, off);
+        let phys = self.translate(bus, lin, false);
         if self.page_fault.is_some() { return 0; }
         bus.read32(phys)
     }
-    fn write_mem8_32(&mut self, bus: &mut dyn Bus, seg: u8, off: u32, v: u8) {
-        let lin = self.regs.lin32(seg, off);
-        let phys = self.translate(bus, lin as u32, true);
+    fn write_mem8_32(&mut self, bus: &mut dyn Bus, seg: u8, off: u64, v: u8) {
+        let lin = self.regs.lin64(seg, off);
+        let phys = self.translate(bus, lin, true);
         if self.page_fault.is_some() { return; }
         bus.write8(phys, v);
     }
-    fn write_mem16_32(&mut self, bus: &mut dyn Bus, seg: u8, off: u32, v: u16) {
-        let lin = self.regs.lin32(seg, off);
-        let phys = self.translate(bus, lin as u32, true);
+    fn write_mem16_32(&mut self, bus: &mut dyn Bus, seg: u8, off: u64, v: u16) {
+        let lin = self.regs.lin64(seg, off);
+        let phys = self.translate(bus, lin, true);
         if self.page_fault.is_some() { return; }
         bus.write16(phys, v);
     }
-    fn write_mem32_32(&mut self, bus: &mut dyn Bus, seg: u8, off: u32, v: u32) {
-        let lin = self.regs.lin32(seg, off);
-        let phys = self.translate(bus, lin as u32, true);
+    fn write_mem32_32(&mut self, bus: &mut dyn Bus, seg: u8, off: u64, v: u32) {
+        let lin = self.regs.lin64(seg, off);
+        let phys = self.translate(bus, lin, true);
         if self.page_fault.is_some() { return; }
         bus.write32(phys, v);
     }
     /// 64-bit memory access (used in 64-bit mode).
-    fn read_mem64_32(&mut self, bus: &dyn Bus, seg: u8, off: u32) -> u64 {
+    fn read_mem64_32(&mut self, bus: &dyn Bus, seg: u8, off: u64) -> u64 {
         let lo = self.read_mem32_32(bus, seg, off) as u64;
         let hi = self.read_mem32_32(bus, seg, off.wrapping_add(4)) as u64;
         (hi << 32) | lo
     }
-    fn write_mem64_32(&mut self, bus: &mut dyn Bus, seg: u8, off: u32, v: u64) {
+    fn write_mem64_32(&mut self, bus: &mut dyn Bus, seg: u8, off: u64, v: u64) {
         self.write_mem32_32(bus, seg, off, v as u32);
         self.write_mem32_32(bus, seg, off.wrapping_add(4), (v >> 32) as u32);
     }
@@ -358,7 +485,7 @@ impl Interpreter {
         if self.regs.protected_mode() {
             let sp = self.regs.gpr32(4).wrapping_sub(2);
             self.regs.set_gpr32(4, sp);
-            self.write_mem16_32(bus, 2, sp, v);
+            self.write_mem16_32(bus, 2, sp as u64, v);
         } else {
             let sp = self.regs.gpr16(4).wrapping_sub(2);
             self.regs.set_gpr16(4, sp);
@@ -368,7 +495,7 @@ impl Interpreter {
     fn pop16(&mut self, bus: &mut dyn Bus) -> u16 {
         if self.regs.protected_mode() {
             let sp = self.regs.gpr32(4);
-            let v = self.read_mem16_32(bus, 2, sp);
+            let v = self.read_mem16_32(bus, 2, sp as u64);
             self.regs.set_gpr32(4, sp.wrapping_add(2));
             v
         } else {
@@ -382,7 +509,7 @@ impl Interpreter {
         if self.regs.protected_mode() {
             let sp = self.regs.gpr32(4).wrapping_sub(4);
             self.regs.set_gpr32(4, sp);
-            self.write_mem32_32(bus, 2, sp, v);
+            self.write_mem32_32(bus, 2, sp as u64, v);
         } else {
             let sp = self.regs.gpr16(4).wrapping_sub(4);
             self.regs.set_gpr16(4, sp);
@@ -392,7 +519,7 @@ impl Interpreter {
     fn pop32(&mut self, bus: &mut dyn Bus) -> u32 {
         if self.regs.protected_mode() {
             let sp = self.regs.gpr32(4);
-            let v = self.read_mem32_32(bus, 2, sp);
+            let v = self.read_mem32_32(bus, 2, sp as u64);
             self.regs.set_gpr32(4, sp.wrapping_add(4));
             v
         } else {
@@ -406,12 +533,12 @@ impl Interpreter {
     fn push64(&mut self, bus: &mut dyn Bus, v: u64) {
         let sp = self.regs.rsp.wrapping_sub(8);
         self.regs.rsp = sp;
-        self.write_mem64_32(bus, 2, sp as u32, v);
+        self.write_mem64_32(bus, 2, sp, v);
     }
     /// Pop a 64-bit value (used in 64-bit mode).
     fn pop64(&mut self, bus: &mut dyn Bus) -> u64 {
         let sp = self.regs.rsp;
-        let v = self.read_mem64_32(bus, 2, sp as u32);
+        let v = self.read_mem64_32(bus, 2, sp);
         self.regs.rsp = sp.wrapping_add(8);
         v
     }
@@ -432,9 +559,6 @@ impl Interpreter {
         if !use_32addr {
             return self.decode_modrm(bus);
         }
-        // 32-bit addressing: decode, compute effective address, pack into
-        // Modrm16Full with eff_addr32 set so memory access uses the full
-        // 32-bit address.
         let m32 = self.decode_modrm32(bus);
         if !m32.is_mem {
             return Modrm16Full {
@@ -448,7 +572,15 @@ impl Interpreter {
                 eff_addr32: None,
             };
         }
-        let addr = self.rm_addr32(&m32);
+        // Compute the effective address. In 64-bit mode, RIP-relative
+        // addressing (mod=00, rm=101) uses RIP + disp32 where RIP is the
+        // address of the next instruction (current RIP after fetching the
+        // displacement).
+        let addr = if m32.rip_relative && self.regs.long_mode_active() {
+            self.regs.rip.wrapping_add(m32.disp as u64)
+        } else {
+            self.rm_addr32(&m32) as u64
+        };
         Modrm16Full {
             reg: m32.reg,
             is_mem: true,
@@ -470,11 +602,11 @@ impl Interpreter {
     }
     /// Get the effective address for a ModR/M operand, handling both 16-bit
     /// and 32-bit (pre-computed) addressing.
-    fn rm_off_auto(&self, m: &Modrm16Full) -> u32 {
+    fn rm_off_auto(&self, m: &Modrm16Full) -> u64 {
         if let Some(addr) = m.eff_addr32 {
             addr
         } else {
-            self.rm_off(m) as u32
+            self.rm_off(m) as u64
         }
     }
 
@@ -508,7 +640,7 @@ impl Interpreter {
     #[allow(dead_code)]
     fn read_rm8_32(&mut self, bus: &dyn Bus, m: &Modrm32Full) -> u8 {
         if m.is_mem {
-            self.read_mem8_32(bus, self.seg(m.seg), self.rm_addr32(m))
+            self.read_mem8_32(bus, self.seg(m.seg), self.rm_addr32(m) as u64)
         } else {
             self.regs.gpr8(m.rm_reg)
         }
@@ -516,7 +648,7 @@ impl Interpreter {
     #[allow(dead_code)]
     fn write_rm8_32(&mut self, bus: &mut dyn Bus, m: &Modrm32Full, v: u8) {
         if m.is_mem {
-            self.write_mem8_32(bus, self.seg(m.seg), self.rm_addr32(m), v);
+            self.write_mem8_32(bus, self.seg(m.seg), self.rm_addr32(m) as u64, v);
         } else {
             self.regs.set_gpr8(m.rm_reg, v);
         }
@@ -524,7 +656,7 @@ impl Interpreter {
     #[allow(dead_code)]
     fn read_rm16_32(&mut self, bus: &dyn Bus, m: &Modrm32Full) -> u16 {
         if m.is_mem {
-            self.read_mem16_32(bus, self.seg(m.seg), self.rm_addr32(m))
+            self.read_mem16_32(bus, self.seg(m.seg), self.rm_addr32(m) as u64)
         } else {
             self.regs.gpr16(m.rm_reg)
         }
@@ -532,7 +664,7 @@ impl Interpreter {
     #[allow(dead_code)]
     fn write_rm16_32(&mut self, bus: &mut dyn Bus, m: &Modrm32Full, v: u16) {
         if m.is_mem {
-            self.write_mem16_32(bus, self.seg(m.seg), self.rm_addr32(m), v);
+            self.write_mem16_32(bus, self.seg(m.seg), self.rm_addr32(m) as u64, v);
         } else {
             self.regs.set_gpr16(m.rm_reg, v);
         }
@@ -540,7 +672,7 @@ impl Interpreter {
     #[allow(dead_code)]
     fn read_rm32_32(&mut self, bus: &dyn Bus, m: &Modrm32Full) -> u32 {
         if m.is_mem {
-            self.read_mem32_32(bus, self.seg(m.seg), self.rm_addr32(m))
+            self.read_mem32_32(bus, self.seg(m.seg), self.rm_addr32(m) as u64)
         } else {
             self.regs.gpr32(m.rm_reg)
         }
@@ -548,7 +680,7 @@ impl Interpreter {
     #[allow(dead_code)]
     fn write_rm32_32(&mut self, bus: &mut dyn Bus, m: &Modrm32Full, v: u32) {
         if m.is_mem {
-            self.write_mem32_32(bus, self.seg(m.seg), self.rm_addr32(m), v);
+            self.write_mem32_32(bus, self.seg(m.seg), self.rm_addr32(m) as u64, v);
         } else {
             self.regs.set_gpr32(m.rm_reg, v);
         }
@@ -655,7 +787,7 @@ impl Interpreter {
                 if let Some(addr) = m.eff_addr32 {
                     return self.read_mem64_32(bus, self.seg(m.seg), addr) as u32;
                 } else {
-                    return self.read_mem64_32(bus, self.seg(m.seg), self.rm_off(m) as u32) as u32;
+                    return self.read_mem64_32(bus, self.seg(m.seg), self.rm_off(m) as u64) as u32;
                 }
             }
             return self.regs.gpr64(reg) as u32;
@@ -679,7 +811,7 @@ impl Interpreter {
                 if let Some(addr) = m.eff_addr32 {
                     self.write_mem64_32(bus, self.seg(m.seg), addr, v as u64);
                 } else {
-                    self.write_mem64_32(bus, self.seg(m.seg), self.rm_off(m) as u32, v as u64);
+                    self.write_mem64_32(bus, self.seg(m.seg), self.rm_off(m) as u64, v as u64);
                 }
             } else {
                 self.regs.set_gpr64(reg, v as u64);
@@ -1359,7 +1491,7 @@ impl CpuBackend for Interpreter {
             0xA0 => {
                 if use_32addr {
                     let off = self.fetch32(bus);
-                    let v = self.read_mem8_32(bus, self.seg(3), off);
+                    let v = self.read_mem8_32(bus, self.seg(3), off as u64);
                     self.regs.set_gpr8(0, v);
                 } else {
                     let off = self.fetch16(bus);
@@ -1371,10 +1503,10 @@ impl CpuBackend for Interpreter {
                 if use_32addr {
                     let off = self.fetch32(bus);
                     if osize == 4 {
-                        let v = self.read_mem32_32(bus, self.seg(3), off);
+                        let v = self.read_mem32_32(bus, self.seg(3), off as u64);
                         self.regs.set_gpr32(0, v);
                     } else {
-                        let v = self.read_mem16_32(bus, self.seg(3), off);
+                        let v = self.read_mem16_32(bus, self.seg(3), off as u64);
                         self.regs.set_gpr16(0, v);
                     }
                 } else {
@@ -1391,7 +1523,7 @@ impl CpuBackend for Interpreter {
             0xA2 => {
                 if use_32addr {
                     let off = self.fetch32(bus);
-                    self.write_mem8_32(bus, self.seg(3), off, self.regs.gpr8(0));
+                    self.write_mem8_32(bus, self.seg(3), off as u64, self.regs.gpr8(0));
                 } else {
                     let off = self.fetch16(bus);
                     self.write_mem8(bus, self.seg(3), off, self.regs.gpr8(0));
@@ -1401,9 +1533,9 @@ impl CpuBackend for Interpreter {
                 if use_32addr {
                     let off = self.fetch32(bus);
                     if osize == 4 {
-                        self.write_mem32_32(bus, self.seg(3), off, self.regs.gpr32(0));
+                        self.write_mem32_32(bus, self.seg(3), off as u64, self.regs.gpr32(0));
                     } else {
-                        self.write_mem16_32(bus, self.seg(3), off, self.regs.gpr16(0));
+                        self.write_mem16_32(bus, self.seg(3), off as u64, self.regs.gpr16(0));
                     }
                 } else {
                     let off = self.fetch16(bus);
@@ -1845,7 +1977,7 @@ impl CpuBackend for Interpreter {
                         if let Some(addr) = m.eff_addr32 {
                             self.write_mem64_32(bus, self.seg(m.seg), addr, r);
                         } else {
-                            self.write_mem64_32(bus, self.seg(m.seg), self.rm_off(&m) as u32, r);
+                            self.write_mem64_32(bus, self.seg(m.seg), self.rm_off(&m) as u64, r);
                         }
                     } else {
                         self.regs.set_gpr64(rm_idx, r);
@@ -1876,7 +2008,7 @@ impl CpuBackend for Interpreter {
                         if let Some(addr) = m.eff_addr32 {
                             self.read_mem64_32(bus, self.seg(m.seg), addr)
                         } else {
-                            self.read_mem64_32(bus, self.seg(m.seg), self.rm_off(&m) as u32)
+                            self.read_mem64_32(bus, self.seg(m.seg), self.rm_off(&m) as u64)
                         }
                     } else {
                         self.regs.gpr64(rm_idx)
@@ -1899,7 +2031,7 @@ impl CpuBackend for Interpreter {
                     return Err(self.unimpl(op.into(), "lea with register operand"));
                 }
                 let off = self.rm_off_auto(&m);
-                self.regs.set_gpr(m.reg, osize, off);
+                self.regs.set_gpr(m.reg, osize, off as u32);
             }
             0x8E => {
                 let m = self.decode_modrm_auto(bus, use_32addr);
@@ -2181,7 +2313,7 @@ impl CpuBackend for Interpreter {
         // the stack writes.
         if let Some((addr, error_code)) = self.page_fault {
             self.regs.rip = instr_start;
-            self.regs.cr2 = addr as u64;
+            self.regs.cr2 = addr;
             self.page_fault = None;
             self.exception(bus, pio, EX_PF, Some(error_code))?;
             return Ok(StopReason::Done);
@@ -2226,14 +2358,14 @@ impl Interpreter {
             if word {
                 let v = pio.pio_read16(port);
                 if this.regs.protected_mode() {
-                    this.write_mem16_32(bus, 0, di, v);
+                    this.write_mem16_32(bus, 0, di as u64, v);
                 } else {
                     this.write_mem16(bus, 0, di as u16, v);
                 }
             } else {
                 let v = pio.pio_read8(port);
                 if this.regs.protected_mode() {
-                    this.write_mem8_32(bus, 0, di, v);
+                    this.write_mem8_32(bus, 0, di as u64, v);
                 } else {
                     this.write_mem8(bus, 0, di as u16, v);
                 }
@@ -2273,14 +2405,14 @@ impl Interpreter {
             let ds = this.seg(3);
             if word {
                 let v = if this.regs.protected_mode() {
-                    this.read_mem16_32(bus, ds, si)
+                    this.read_mem16_32(bus, ds, si as u64)
                 } else {
                     this.read_mem16(bus, ds, si as u16)
                 };
                 pio.pio_write16(port, v);
             } else {
                 let v = if this.regs.protected_mode() {
-                    this.read_mem8_32(bus, ds, si)
+                    this.read_mem8_32(bus, ds, si as u64)
                 } else {
                     this.read_mem8(bus, ds, si as u16)
                 };
@@ -2331,48 +2463,48 @@ impl Interpreter {
                     // 32-bit string op
                     let val = this.regs.gpr32(0);
                     if is_movs {
-                        let v = if pm { this.read_mem32_32(bus, ds, si) } else { this.read_mem32(bus, ds, si as u16) };
-                        if pm { this.write_mem32_32(bus, 0, di, v); } else { this.write_mem32(bus, 0, di as u16, v); }
+                        let v = if pm { this.read_mem32_32(bus, ds, si as u64) } else { this.read_mem32(bus, ds, si as u16) };
+                        if pm { this.write_mem32_32(bus, 0, di as u64, v); } else { this.write_mem32(bus, 0, di as u16, v); }
                         this.step_si_di_ptr(si, di, delta, ptr_width);
                     } else if is_stos {
-                        if pm { this.write_mem32_32(bus, 0, di, val); } else { this.write_mem32(bus, 0, di as u16, val); }
+                        if pm { this.write_mem32_32(bus, 0, di as u64, val); } else { this.write_mem32(bus, 0, di as u16, val); }
                         this.step_one_ptr_w(7, di, delta, ptr_width);
                     } else if is_lods {
-                        let v = if pm { this.read_mem32_32(bus, ds, si) } else { this.read_mem32(bus, ds, si as u16) };
+                        let v = if pm { this.read_mem32_32(bus, ds, si as u64) } else { this.read_mem32(bus, ds, si as u16) };
                         this.regs.set_gpr32(0, v);
                         this.step_one_ptr_w(6, si, delta, ptr_width);
                     } else if is_cmps {
-                        let l = if pm { this.read_mem32_32(bus, ds, si) } else { this.read_mem32(bus, ds, si as u16) };
-                        let r = if pm { this.read_mem32_32(bus, 0, di) } else { this.read_mem32(bus, 0, di as u16) };
+                        let l = if pm { this.read_mem32_32(bus, ds, si as u64) } else { this.read_mem32(bus, ds, si as u16) };
+                        let r = if pm { this.read_mem32_32(bus, 0, di as u64) } else { this.read_mem32(bus, 0, di as u16) };
                         this.alu_sub(l, r, 32);
                         this.step_si_di_ptr(si, di, delta, ptr_width);
                     } else if is_scas {
-                        let r = if pm { this.read_mem32_32(bus, 0, di) } else { this.read_mem32(bus, 0, di as u16) };
+                        let r = if pm { this.read_mem32_32(bus, 0, di as u64) } else { this.read_mem32(bus, 0, di as u16) };
                         this.alu_sub(val, r, 32);
                         this.step_one_ptr_w(7, di, delta, ptr_width);
                     }
                 } else {
                     // 16-bit string op
                     if is_movs {
-                        let v = if pm { this.read_mem16_32(bus, ds, si) } else { this.read_mem16(bus, ds, si as u16) };
-                        if pm { this.write_mem16_32(bus, 0, di, v); } else { this.write_mem16(bus, 0, di as u16, v); }
+                        let v = if pm { this.read_mem16_32(bus, ds, si as u64) } else { this.read_mem16(bus, ds, si as u16) };
+                        if pm { this.write_mem16_32(bus, 0, di as u64, v); } else { this.write_mem16(bus, 0, di as u16, v); }
                         this.step_si_di_ptr(si, di, delta, ptr_width);
                     } else if is_stos {
                         let val = this.regs.gpr16(0);
-                        if pm { this.write_mem16_32(bus, 0, di, val); } else { this.write_mem16(bus, 0, di as u16, val); }
+                        if pm { this.write_mem16_32(bus, 0, di as u64, val); } else { this.write_mem16(bus, 0, di as u16, val); }
                         this.step_one_ptr_w(7, di, delta, ptr_width);
                     } else if is_lods {
-                        let v = if pm { this.read_mem16_32(bus, ds, si) } else { this.read_mem16(bus, ds, si as u16) };
+                        let v = if pm { this.read_mem16_32(bus, ds, si as u64) } else { this.read_mem16(bus, ds, si as u16) };
                         this.regs.set_gpr16(0, v);
                         this.step_one_ptr_w(6, si, delta, ptr_width);
                     } else if is_cmps {
-                        let l = if pm { this.read_mem16_32(bus, ds, si) as u32 } else { this.read_mem16(bus, ds, si as u16) as u32 };
-                        let r = if pm { this.read_mem16_32(bus, 0, di) as u32 } else { this.read_mem16(bus, 0, di as u16) as u32 };
+                        let l = if pm { this.read_mem16_32(bus, ds, si as u64) as u32 } else { this.read_mem16(bus, ds, si as u16) as u32 };
+                        let r = if pm { this.read_mem16_32(bus, 0, di as u64) as u32 } else { this.read_mem16(bus, 0, di as u16) as u32 };
                         this.alu_sub(l, r, 16);
                         this.step_si_di_ptr(si, di, delta, ptr_width);
                     } else if is_scas {
                         let val = this.regs.gpr16(0) as u32;
-                        let r = if pm { this.read_mem16_32(bus, 0, di) as u32 } else { this.read_mem16(bus, 0, di as u16) as u32 };
+                        let r = if pm { this.read_mem16_32(bus, 0, di as u64) as u32 } else { this.read_mem16(bus, 0, di as u16) as u32 };
                         this.alu_sub(val, r, 16);
                         this.step_one_ptr_w(7, di, delta, ptr_width);
                     }
@@ -2380,25 +2512,25 @@ impl Interpreter {
             } else {
                 // 8-bit string op
                 if is_movs {
-                    let v = if pm { this.read_mem8_32(bus, ds, si) } else { this.read_mem8(bus, ds, si as u16) };
-                    if pm { this.write_mem8_32(bus, 0, di, v); } else { this.write_mem8(bus, 0, di as u16, v); }
+                    let v = if pm { this.read_mem8_32(bus, ds, si as u64) } else { this.read_mem8(bus, ds, si as u16) };
+                    if pm { this.write_mem8_32(bus, 0, di as u64, v); } else { this.write_mem8(bus, 0, di as u16, v); }
                     this.step_si_di_ptr(si, di, delta, ptr_width);
                 } else if is_stos {
                     let val = this.regs.gpr8(0);
-                    if pm { this.write_mem8_32(bus, 0, di, val); } else { this.write_mem8(bus, 0, di as u16, val); }
+                    if pm { this.write_mem8_32(bus, 0, di as u64, val); } else { this.write_mem8(bus, 0, di as u16, val); }
                     this.step_one_ptr_w(7, di, delta, ptr_width);
                 } else if is_lods {
-                    let v = if pm { this.read_mem8_32(bus, ds, si) } else { this.read_mem8(bus, ds, si as u16) };
+                    let v = if pm { this.read_mem8_32(bus, ds, si as u64) } else { this.read_mem8(bus, ds, si as u16) };
                     this.regs.set_gpr8(0, v);
                     this.step_one_ptr_w(6, si, delta, ptr_width);
                 } else if is_cmps {
-                    let l = if pm { this.read_mem8_32(bus, ds, si) as u32 } else { this.read_mem8(bus, ds, si as u16) as u32 };
-                    let r = if pm { this.read_mem8_32(bus, 0, di) as u32 } else { this.read_mem8(bus, 0, di as u16) as u32 };
+                    let l = if pm { this.read_mem8_32(bus, ds, si as u64) as u32 } else { this.read_mem8(bus, ds, si as u16) as u32 };
+                    let r = if pm { this.read_mem8_32(bus, 0, di as u64) as u32 } else { this.read_mem8(bus, 0, di as u16) as u32 };
                     this.alu_sub(l, r, 8);
                     this.step_si_di_ptr(si, di, delta, ptr_width);
                 } else if is_scas {
                     let val = this.regs.gpr8(0) as u32;
-                    let r = if pm { this.read_mem8_32(bus, 0, di) as u32 } else { this.read_mem8(bus, 0, di as u16) as u32 };
+                    let r = if pm { this.read_mem8_32(bus, 0, di as u64) as u32 } else { this.read_mem8(bus, 0, di as u16) as u32 };
                     this.alu_sub(val, r, 8);
                     this.step_one_ptr_w(7, di, delta, ptr_width);
                 }
@@ -4048,5 +4180,102 @@ mod tests {
         assert!(cpu.regs.long_mode_active(), "should be in 64-bit long mode");
         assert_eq!(cpu.regs.rax, 0, "RAX should be 0 (XORed)");
         assert_eq!(cpu.regs.rbx, 0x0123456789ABCDEF, "RBX should have the original RAX value");
+    }
+
+    // ---- Phase 3c: 64-bit paging test ----
+
+    #[test]
+    fn paging_64bit_4kb_pages() {
+        // Test: in 64-bit long mode, write to a mapped 4KB page and read back.
+        // Set up full four-level paging (PML4 → PDP → PD → PT) with a single
+        // 4KB page mapping linear 0x10000 → physical 0x20000.
+        let mut bus = MockBus::new(0x400000);
+
+        // GDT
+        bus.write16(8, 0xFFFF); bus.write16(10, 0); bus.write8(12, 0); bus.write8(13, 0x9A); bus.write8(14, 0xA0); bus.write8(15, 0);
+        bus.write16(16, 0xFFFF); bus.write16(18, 0); bus.write8(20, 0); bus.write8(21, 0x92); bus.write8(22, 0xCF); bus.write8(23, 0);
+        bus.write16(0x8000, 23); bus.write32(0x8002, 0);
+
+        // PAE page tables for identity-mapping the first 2MB via a 2MB page
+        // (so the boot code at 0x7C00 works), plus a 4KB page mapping
+        // linear 0x10000 → physical 0x20000.
+        //
+        // PML4 at 0x100000: entry 0 → PDP at 0x101000
+        bus.write64(0x100000, 0x101000 | 0x01);
+        // PDP at 0x101000: entry 0 → PD at 0x102000
+        bus.write64(0x101000, 0x102000 | 0x01);
+        // PD at 0x102000: entry 0 → 2MB page at physical 0 (identity map)
+        bus.write64(0x102000, 0x83); // P=1, R/W=1, PS=1
+        // PD at 0x102000: entry 1 → PT at 0x103000 (for linear 0x200000-0x207FFF)
+        // Actually, 0x10000 is within the first 2MB, so the 2MB identity page
+        // covers it. We need a different test: map a linear address OUTSIDE
+        // the 2MB identity-mapped region. Let's map linear 0x400000 (4MB)
+        // to physical 0x100000.
+        // PD entry for 0x400000: pd_idx = (0x400000 >> 21) & 0x1FF = 2
+        bus.write64(0x102000 + 2 * 8, 0x103000 | 0x01); // PD[2] → PT at 0x103000
+        // PT at 0x103000: entry 0 maps linear 0x400000 → physical 0x100000
+        bus.write64(0x103000, 0x100000 | 0x03); // P=1, R/W=1
+
+        // Boot code (same as mov_rax_imm64 but with CR3 = 0x100000 and
+        // test code that writes to 0x400000).
+        let mut p = Vec::new();
+        p.extend_from_slice(&[0x0F, 0x01, 0x16, 0x00, 0x80]); // LGDT [0x8000]
+        p.extend_from_slice(&[0x66, 0xB8, 0x20, 0x00, 0x00, 0x00]); // MOV EAX, 0x20 (PAE)
+        p.extend_from_slice(&[0x0F, 0x22, 0xE0]); // MOV CR4, EAX
+        p.extend_from_slice(&[0x66, 0xB9, 0x80, 0x00, 0x00, 0xC0]); // MOV ECX, MSR_EFER
+        p.extend_from_slice(&[0x66, 0xB8, 0x00, 0x01, 0x00, 0x00]); // MOV EAX, 0x100 (LME)
+        p.extend_from_slice(&[0x66, 0x31, 0xD2]); // XOR EDX, EDX
+        p.extend_from_slice(&[0x0F, 0x30]); // WRMSR
+        p.extend_from_slice(&[0x66, 0xB8, 0x00, 0x00, 0x10, 0x00]); // MOV EAX, 0x100000 (CR3)
+        p.extend_from_slice(&[0x0F, 0x22, 0xD8]); // MOV CR3, EAX
+        p.extend_from_slice(&[0x66, 0xB8, 0x01, 0x00, 0x00, 0x80]); // MOV EAX, 0x80000001 (PE|PG)
+        p.extend_from_slice(&[0x0F, 0x22, 0xC0]); // MOV CR0, EAX
+        let pm_off = p.len() + 8;
+        let pm_addr = 0x7C00 + pm_off;
+        p.extend_from_slice(&[0x66, 0xEA]); // far jmp
+        p.extend_from_slice(&(pm_addr as u32).to_le_bytes());
+        p.extend_from_slice(&[0x08, 0x00]); // selector
+
+        // 64-bit code:
+        // MOV QWORD [0x400000], 0xDEADBEEFCAFEBABE
+        // 48 C7 05 <disp32> <imm32>  — but MOV r/m64, imm32 sign-extends.
+        // Let's use MOV RAX, imm64 then MOV [0x400000], RAX.
+        p.extend_from_slice(&[0x48, 0xB8, 0xBE, 0xBA, 0xFE, 0xCA, 0xEF, 0xBE, 0xAD, 0xDE]); // MOV RAX, 0xDEADBEEFCAFEBABE
+        // MOV [0x400000], RAX: 48 89 05 <disp32>
+        // RIP-relative: disp32 = 0x400000 - (RIP after this instruction)
+        // RIP after = pm_addr + 10 + 7 = pm_addr + 17
+        // disp = 0x400000 - (0x7C00 + pm_off + 17)
+        let rip_after = 0x7C00 + p.len() + 7; // 7 = REX(1) + 89(1) + ModRM(1) + disp32(4)
+        let disp = 0x400000u64.wrapping_sub(rip_after as u64) as i32;
+        p.extend_from_slice(&[0x48, 0x89, 0x05]); // MOV [RIP+disp32], RAX
+        p.extend_from_slice(&disp.to_le_bytes());
+        // Read it back: MOV RBX, [0x400000]
+        let rip_after2 = 0x7C00 + p.len() + 7;
+        let disp2 = 0x400000u64.wrapping_sub(rip_after2 as u64) as i32;
+        p.extend_from_slice(&[0x48, 0x8B, 0x1D]); // MOV RBX, [RIP+disp32]
+        p.extend_from_slice(&disp2.to_le_bytes());
+        p.extend_from_slice(&[0xF4]); // HLT
+
+        bus.write_bytes(0x7C00, &p);
+
+        let mut cpu = Interpreter::new();
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.set_gpr16(4, 0x7000);
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+
+        for _ in 0..1000 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                Ok(StopReason::Hlt) => break,
+                Err(e) => panic!("CPU error at rip={:#018x}: {}", cpu.regs.rip, e),
+            }
+        }
+
+        assert!(cpu.regs.long_mode_active(), "should be in 64-bit long mode");
+        assert_eq!(cpu.regs.rbx, 0xDEADBEEFCAFEBABE, "RBX should read back the value");
+        assert_eq!(bus.read32(0x100000), 0xCAFEBABE, "physical 0x100000 should have low 32 bits");
+        assert_eq!(bus.read32(0x100004), 0xDEADBEEF, "physical 0x100004 should have high 32 bits");
     }
 }
