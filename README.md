@@ -35,4 +35,26 @@ See `docs/` for the full plan:
 
 ## Status
 
-Phase 0 — scaffold & first pixels. See `docs/ROADMAP.md`.
+Phase 0 — scaffold & first pixels: **done**. The end-to-end pipeline (CPU
+fetch/decode/execute, memory + MMIO, VGA text device, virtual clock, display)
+is proven by a hand-written MBR that prints "HELLO" to the screen. See
+[`docs/ROADMAP.md`](docs/ROADMAP.md) for what's next (Phase 1: real-mode
+breadth + basic I/O).
+
+## Prerequisites
+
+- Rust (rustc/cargo, edition 2021).
+- `nasm` — assembles the boot sector from source (build.rs).
+- `libsdl2-dev` and `libsdl2-ttf-dev` — the display window (SDL2_ttf + a
+  system monospace font such as DejaVu Sans Mono).
+
+On Debian/Ubuntu: `sudo apt-get install nasm libsdl2-dev libsdl2-ttf-dev`.
+
+## Build & run
+
+```sh
+cargo run                       # opens an SDL2 window showing the framebuffer
+BEEMU_HEADLESS=1 cargo run      # headless: dumps the VGA text buffer to stdout
+cargo test                      # decoder + interpreter unit tests
+cargo clippy --all-targets      # zero warnings
+```
