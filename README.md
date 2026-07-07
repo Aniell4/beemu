@@ -35,11 +35,13 @@ See `docs/` for the full plan:
 
 ## Status
 
-Phase 0 — scaffold & first pixels: **done**. The end-to-end pipeline (CPU
-fetch/decode/execute, memory + MMIO, VGA text device, virtual clock, display)
-is proven by a hand-written MBR that prints "HELLO" to the screen. See
-[`docs/ROADMAP.md`](docs/ROADMAP.md) for what's next (Phase 1: real-mode
-breadth + basic I/O).
+Phase 1 — real-mode I/O, interrupts, keyboard, serial: **done**. The VM now has
+port I/O (IN/OUT), a 16550 UART (serial debug to stdout), an 8259A PIC
+(interrupt controller), an 8253 PIT (wall-clock-driven timer), an 8042 PS/2
+KBC (keyboard), BIOS INT 10h/16h services, and an interactive run loop. The
+Phase 1 MBR prints a UART debug message, shows a VGA prompt, and waits for
+keystrokes. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for what's next (Phase 2:
+protected mode / 32-bit).
 
 ## Prerequisites
 
