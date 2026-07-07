@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/cpu",
     "crates/devices",
     "crates/gpu",
     "crates/mem",

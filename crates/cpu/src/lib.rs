@@ -1,0 +1,14 @@
+//! x86-64 CPU: register file, decoder, and the reference interpreter.
+//!
+//! The [`backend::CpuBackend`] trait is the accel-backend seam. Phase 0 ships
+//! the real-mode [`interpreter::Interpreter`]; a cranelift JIT and a VT-x
+//! backend arrive in Phase 8 and implement the same trait.
+
+pub mod backend;
+pub mod interpreter;
+pub mod modrm;
+pub mod regs;
+
+pub use backend::{CpuBackend, CpuError, StopReason};
+pub use interpreter::Interpreter;
+pub use regs::Regs;

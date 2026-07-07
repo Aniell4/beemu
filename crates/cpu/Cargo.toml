@@ -1,0 +1,15 @@
+[package]
+name = "beemu-cpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "x86-64 CPU: decoder, interpreter, CpuBackend trait"
+
+[dependencies]
+beemu-mem.workspace = true
+beemu-timing.workspace = true
+
+[lib]
+name = "beemu_cpu"
+path = "src/lib.rs"
