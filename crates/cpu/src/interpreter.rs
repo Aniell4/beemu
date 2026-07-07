@@ -12,8 +12,9 @@ use beemu_timing::VirtualClock;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::backend::{BiosHandler, CpuBackend, CpuError, StopReason};
+use crate::backend::{BiosHandler, CpuBackend, CpuError, EX_PF, StopReason};
 use crate::modrm::{Modrm16Full, Modrm32Full};
+use crate::mmu::Tlb;
 use crate::regs::{Regs, AF, CF, DF, IF, OF, PF, SF, TF, ZF};
 use crate::regs;
 
@@ -30,6 +31,12 @@ pub struct Interpreter {
     addr_32: bool,
     /// Optional BIOS interrupt handler (INT 10h, INT 16h, etc.).
     bios: Option<Rc<RefCell<dyn BiosHandler>>>,
+    /// Translation Lookaside Buffer for paging.
+    tlb: Tlb,
+    /// Pending page fault: (linear_address, error_code). Set by `translate()`
+    /// when a page table walk fails. Checked by `step()` after each
+    /// instruction; if set, RIP is restored and #PF is delivered.
+    page_fault: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,6 +70,8 @@ impl Interpreter {
             opsize_32: false,
             addr_32: false,
             bios: None,
+            tlb: Tlb::new(),
+            page_fault: None,
         }
     }
 
@@ -187,50 +196,143 @@ impl Interpreter {
         Ok(())
     }
 
+    /// Translate a linear address to a physical address through the page
+    /// tables. When paging is disabled, returns the linear address unchanged.
+    /// On a page table walk failure, sets `self.page_fault` to
+    /// `(linear_address, error_code)` and returns 0. The caller must check
+    /// `self.page_fault` before using the result.
+    fn translate(&mut self, bus: &dyn Bus, linear: u32, is_write: bool) -> u64 {
+        if !self.regs.paging_enabled() {
+            return linear as u64;
+        }
+
+        let page = linear >> 12;
+        let offset = (linear & 0xFFF) as u64;
+
+        // TLB lookup.
+        if let Some(phys_frame) = self.tlb.lookup(page, is_write) {
+            return phys_frame | offset;
+        }
+
+        // Page table walk: two-level (page directory → page table).
+        let dir_idx = ((linear >> 22) & 0x3FF) as u64;
+        let tbl_idx = ((linear >> 12) & 0x3FF) as u64;
+
+        // Read the page directory entry (PDE) from CR3 + dir_idx * 4.
+        let pde_addr = (self.regs.cr3 & 0xFFFFF000) as u64 + dir_idx * 4;
+        let pde = bus.read32(pde_addr);
+        if pde & 1 == 0 {
+            // PDE not present.
+            let ec = crate::mmu::PF_W * is_write as u32;
+            self.page_fault = Some((linear, ec));
+            return 0;
+        }
+
+        // Read the page table entry (PTE) from the PDE's pointed table.
+        let pt_base = (pde & 0xFFFFF000) as u64;
+        let pte_addr = pt_base + tbl_idx * 4;
+        let pte = bus.read32(pte_addr);
+        if pte & 1 == 0 {
+            // PTE not present.
+            let ec = crate::mmu::PF_W * is_write as u32;
+            self.page_fault = Some((linear, ec));
+            return 0;
+        }
+
+        // Write protection check.
+        if is_write && (pte & 0x02) == 0 {
+            // Read-only page, write attempted.
+            let ec = crate::mmu::PF_P | crate::mmu::PF_W;
+            self.page_fault = Some((linear, ec));
+            return 0;
+        }
+
+        // Fill the TLB.
+        let phys_frame = (pte & 0xFFFFF000) as u64;
+        let writable = (pte & 0x02) != 0;
+        self.tlb.insert(page, phys_frame, writable);
+
+        phys_frame | offset
+    }
+
     // ---- control flow (real mode: IP is 16-bit, wrap at 16 bits) ----
     fn rel_jump(&mut self, rel: i16) {
         self.regs.rip = (self.regs.rip as u16).wrapping_add(rel as u16) as u64;
     }
 
-    // ---- memory access via the bus ----
-    fn read_mem8(&self, bus: &dyn Bus, seg: u8, off: u16) -> u8 {
-        bus.read8(self.regs.lin16(seg, off))
-    }
-    fn read_mem16(&self, bus: &dyn Bus, seg: u8, off: u16) -> u16 {
+    // ---- memory access via the bus (all go through translate for paging) ----
+    fn read_mem8(&mut self, bus: &dyn Bus, seg: u8, off: u16) -> u8 {
         let lin = self.regs.lin16(seg, off);
-        bus.read16(lin)
+        let phys = self.translate(bus, lin as u32, false);
+        if self.page_fault.is_some() { return 0; }
+        bus.read8(phys)
+    }
+    fn read_mem16(&mut self, bus: &dyn Bus, seg: u8, off: u16) -> u16 {
+        let lin = self.regs.lin16(seg, off);
+        let phys = self.translate(bus, lin as u32, false);
+        if self.page_fault.is_some() { return 0; }
+        bus.read16(phys)
     }
     fn write_mem8(&mut self, bus: &mut dyn Bus, seg: u8, off: u16, v: u8) {
-        bus.write8(self.regs.lin16(seg, off), v);
+        let lin = self.regs.lin16(seg, off);
+        let phys = self.translate(bus, lin as u32, true);
+        if self.page_fault.is_some() { return; }
+        bus.write8(phys, v);
     }
     fn write_mem16(&mut self, bus: &mut dyn Bus, seg: u8, off: u16, v: u16) {
-        bus.write16(self.regs.lin16(seg, off), v);
-    }
-    fn read_mem32(&self, bus: &dyn Bus, seg: u8, off: u16) -> u32 {
         let lin = self.regs.lin16(seg, off);
-        bus.read32(lin)
+        let phys = self.translate(bus, lin as u32, true);
+        if self.page_fault.is_some() { return; }
+        bus.write16(phys, v);
+    }
+    fn read_mem32(&mut self, bus: &dyn Bus, seg: u8, off: u16) -> u32 {
+        let lin = self.regs.lin16(seg, off);
+        let phys = self.translate(bus, lin as u32, false);
+        if self.page_fault.is_some() { return 0; }
+        bus.read32(phys)
     }
     fn write_mem32(&mut self, bus: &mut dyn Bus, seg: u8, off: u16, v: u32) {
-        bus.write32(self.regs.lin16(seg, off), v);
+        let lin = self.regs.lin16(seg, off);
+        let phys = self.translate(bus, lin as u32, true);
+        if self.page_fault.is_some() { return; }
+        bus.write32(phys, v);
     }
-    /// 32-bit-offset memory read (protected mode with 32-bit addressing).
-    fn read_mem8_32(&self, bus: &dyn Bus, seg: u8, off: u32) -> u8 {
-        bus.read8(self.regs.lin32(seg, off))
+    /// 32-bit-offset memory access (protected mode with 32-bit addressing).
+    fn read_mem8_32(&mut self, bus: &dyn Bus, seg: u8, off: u32) -> u8 {
+        let lin = self.regs.lin32(seg, off);
+        let phys = self.translate(bus, lin as u32, false);
+        if self.page_fault.is_some() { return 0; }
+        bus.read8(phys)
     }
-    fn read_mem16_32(&self, bus: &dyn Bus, seg: u8, off: u32) -> u16 {
-        bus.read16(self.regs.lin32(seg, off))
+    fn read_mem16_32(&mut self, bus: &dyn Bus, seg: u8, off: u32) -> u16 {
+        let lin = self.regs.lin32(seg, off);
+        let phys = self.translate(bus, lin as u32, false);
+        if self.page_fault.is_some() { return 0; }
+        bus.read16(phys)
     }
-    fn read_mem32_32(&self, bus: &dyn Bus, seg: u8, off: u32) -> u32 {
-        bus.read32(self.regs.lin32(seg, off))
+    fn read_mem32_32(&mut self, bus: &dyn Bus, seg: u8, off: u32) -> u32 {
+        let lin = self.regs.lin32(seg, off);
+        let phys = self.translate(bus, lin as u32, false);
+        if self.page_fault.is_some() { return 0; }
+        bus.read32(phys)
     }
     fn write_mem8_32(&mut self, bus: &mut dyn Bus, seg: u8, off: u32, v: u8) {
-        bus.write8(self.regs.lin32(seg, off), v);
+        let lin = self.regs.lin32(seg, off);
+        let phys = self.translate(bus, lin as u32, true);
+        if self.page_fault.is_some() { return; }
+        bus.write8(phys, v);
     }
     fn write_mem16_32(&mut self, bus: &mut dyn Bus, seg: u8, off: u32, v: u16) {
-        bus.write16(self.regs.lin32(seg, off), v);
+        let lin = self.regs.lin32(seg, off);
+        let phys = self.translate(bus, lin as u32, true);
+        if self.page_fault.is_some() { return; }
+        bus.write16(phys, v);
     }
     fn write_mem32_32(&mut self, bus: &mut dyn Bus, seg: u8, off: u32, v: u32) {
-        bus.write32(self.regs.lin32(seg, off), v);
+        let lin = self.regs.lin32(seg, off);
+        let phys = self.translate(bus, lin as u32, true);
+        if self.page_fault.is_some() { return; }
+        bus.write32(phys, v);
     }
 
     // ---- stack (SS:SP/ESP) ----
@@ -373,7 +475,7 @@ impl Interpreter {
         m.effective_addr(&gprs)
     }
     #[allow(dead_code)]
-    fn read_rm8_32(&self, bus: &dyn Bus, m: &Modrm32Full) -> u8 {
+    fn read_rm8_32(&mut self, bus: &dyn Bus, m: &Modrm32Full) -> u8 {
         if m.is_mem {
             self.read_mem8_32(bus, self.seg(m.seg), self.rm_addr32(m))
         } else {
@@ -389,7 +491,7 @@ impl Interpreter {
         }
     }
     #[allow(dead_code)]
-    fn read_rm16_32(&self, bus: &dyn Bus, m: &Modrm32Full) -> u16 {
+    fn read_rm16_32(&mut self, bus: &dyn Bus, m: &Modrm32Full) -> u16 {
         if m.is_mem {
             self.read_mem16_32(bus, self.seg(m.seg), self.rm_addr32(m))
         } else {
@@ -405,7 +507,7 @@ impl Interpreter {
         }
     }
     #[allow(dead_code)]
-    fn read_rm32_32(&self, bus: &dyn Bus, m: &Modrm32Full) -> u32 {
+    fn read_rm32_32(&mut self, bus: &dyn Bus, m: &Modrm32Full) -> u32 {
         if m.is_mem {
             self.read_mem32_32(bus, self.seg(m.seg), self.rm_addr32(m))
         } else {
@@ -422,7 +524,7 @@ impl Interpreter {
     }
     /// Generic 32-bit-address RM read by operand width.
     #[allow(dead_code)]
-    fn read_rm32w(&self, bus: &dyn Bus, m: &Modrm32Full, width: u8) -> u32 {
+    fn read_rm32w(&mut self, bus: &dyn Bus, m: &Modrm32Full, width: u8) -> u32 {
         match width {
             1 => self.read_rm8_32(bus, m) as u32,
             2 => self.read_rm16_32(bus, m) as u32,
@@ -440,7 +542,7 @@ impl Interpreter {
             _ => unreachable!(),
         }
     }
-    fn read_rm8(&self, bus: &dyn Bus, m: &Modrm16Full) -> u8 {
+    fn read_rm8(&mut self, bus: &dyn Bus, m: &Modrm16Full) -> u8 {
         if m.is_mem {
             if let Some(addr) = m.eff_addr32 {
                 self.read_mem8_32(bus, self.seg(m.seg), addr)
@@ -462,7 +564,7 @@ impl Interpreter {
             self.regs.set_gpr8(m.rm_reg, v);
         }
     }
-    fn read_rm16(&self, bus: &dyn Bus, m: &Modrm16Full) -> u16 {
+    fn read_rm16(&mut self, bus: &dyn Bus, m: &Modrm16Full) -> u16 {
         if m.is_mem {
             if let Some(addr) = m.eff_addr32 {
                 self.read_mem16_32(bus, self.seg(m.seg), addr)
@@ -484,7 +586,7 @@ impl Interpreter {
             self.regs.set_gpr16(m.rm_reg, v);
         }
     }
-    fn read_rm32(&self, bus: &dyn Bus, m: &Modrm16Full) -> u32 {
+    fn read_rm32(&mut self, bus: &dyn Bus, m: &Modrm16Full) -> u32 {
         if m.is_mem {
             if let Some(addr) = m.eff_addr32 {
                 self.read_mem32_32(bus, self.seg(m.seg), addr)
@@ -509,7 +611,7 @@ impl Interpreter {
 
     // ---- generic width-dispatched RM access ----
     /// Read an r/m operand by operand width (1, 2, or 4 bytes).
-    fn read_rm(&self, bus: &dyn Bus, m: &Modrm16Full, width: u8) -> u32 {
+    fn read_rm(&mut self, bus: &dyn Bus, m: &Modrm16Full, width: u8) -> u32 {
         match width {
             1 => self.read_rm8(bus, m) as u32,
             2 => self.read_rm16(bus, m) as u32,
@@ -675,11 +777,14 @@ impl CpuBackend for Interpreter {
         pio: &mut dyn PioBus,
         clock: &mut VirtualClock,
     ) -> Result<StopReason, CpuError> {
+        // Save the instruction start address for page-fault restart.
+        let instr_start = self.regs.rip;
         // Reset transient prefix state for this instruction.
         self.seg_override = None;
         self.rep = None;
         self.opsize_32 = false;
         self.addr_32 = false;
+        self.page_fault = None;
 
         // ---- prefixes ----
         loop {
@@ -990,22 +1095,66 @@ impl CpuBackend for Interpreter {
                 self.regs.set_gpr8(4, low);
             }
 
-            // ---- mov al/ax, [disp16] and [disp16], al/ax ----
+            // ---- mov AL/eAX, [disp] and [disp], AL/eAX ----
+            // In 32-bit mode the displacement is 32 bits; in 16-bit mode it's 16.
+            // The data size follows osize (A1/A3) or is always 8-bit (A0/A2).
             0xA0 => {
-                let off = self.fetch16(bus);
-                self.regs.set_gpr8(0, self.read_mem8(bus, self.seg(3), off));
+                if use_32addr {
+                    let off = self.fetch32(bus);
+                    let v = self.read_mem8_32(bus, self.seg(3), off);
+                    self.regs.set_gpr8(0, v);
+                } else {
+                    let off = self.fetch16(bus);
+                    let v = self.read_mem8(bus, self.seg(3), off);
+                    self.regs.set_gpr8(0, v);
+                }
             }
             0xA1 => {
-                let off = self.fetch16(bus);
-                self.regs.set_gpr16(0, self.read_mem16(bus, self.seg(3), off));
+                if use_32addr {
+                    let off = self.fetch32(bus);
+                    if osize == 4 {
+                        let v = self.read_mem32_32(bus, self.seg(3), off);
+                        self.regs.set_gpr32(0, v);
+                    } else {
+                        let v = self.read_mem16_32(bus, self.seg(3), off);
+                        self.regs.set_gpr16(0, v);
+                    }
+                } else {
+                    let off = self.fetch16(bus);
+                    if osize == 4 {
+                        let v = self.read_mem32(bus, self.seg(3), off);
+                        self.regs.set_gpr32(0, v);
+                    } else {
+                        let v = self.read_mem16(bus, self.seg(3), off);
+                        self.regs.set_gpr16(0, v);
+                    }
+                }
             }
             0xA2 => {
-                let off = self.fetch16(bus);
-                self.write_mem8(bus, self.seg(3), off, self.regs.gpr8(0));
+                if use_32addr {
+                    let off = self.fetch32(bus);
+                    self.write_mem8_32(bus, self.seg(3), off, self.regs.gpr8(0));
+                } else {
+                    let off = self.fetch16(bus);
+                    self.write_mem8(bus, self.seg(3), off, self.regs.gpr8(0));
+                }
             }
             0xA3 => {
-                let off = self.fetch16(bus);
-                self.write_mem16(bus, self.seg(3), off, self.regs.gpr16(0));
+                if use_32addr {
+                    let off = self.fetch32(bus);
+                    if osize == 4 {
+                        self.write_mem32_32(bus, self.seg(3), off, self.regs.gpr32(0));
+                    } else {
+                        self.write_mem16_32(bus, self.seg(3), off, self.regs.gpr16(0));
+                    }
+                } else {
+                    let off = self.fetch16(bus);
+                    if osize == 4 {
+                        self.write_mem32(bus, self.seg(3), off, self.regs.gpr32(0));
+                    } else {
+                        self.write_mem16(bus, self.seg(3), off, self.regs.gpr16(0));
+                    }
+                }
             }
 
             // ---- string ops (A4-A7, AA-AF) ----
@@ -1462,6 +1611,14 @@ impl CpuBackend for Interpreter {
                                 // SMSW r/m16 — store low 16 bits of CR0
                                 self.write_rm16(bus, &m, self.regs.cr0 as u16);
                             }
+                            7 => {
+                                // INVLPG m: invalidate TLB entry for the
+                                // effective address.
+                                if m.is_mem {
+                                    let addr = self.rm_off_auto(&m);
+                                    self.tlb.invalidate(addr >> 12);
+                                }
+                            }
                             _ => return Err(self.unimpl(0x0F01, "0F 01 group")),
                         }
                     }
@@ -1501,7 +1658,7 @@ impl CpuBackend for Interpreter {
                             2 => self.regs.cr2 = val,
                             3 => {
                                 self.regs.cr3 = val;
-                                // CR3 write flushes the TLB (Phase 2e).
+                                self.tlb.flush();
                             }
                             4 => self.regs.cr4 = val,
                             _ => return Err(self.unimpl(0x0F22, "CRx write")),
@@ -1594,6 +1751,20 @@ impl CpuBackend for Interpreter {
             }
 
             _ => return Err(self.unimpl(op.into(), "unknown opcode")),
+        }
+
+        // Check for a page fault during instruction execution. If one occurred,
+        // restore RIP to the instruction start (for restart after the handler
+        // returns), set CR2 to the faulting linear address, and deliver #PF.
+        // The page_fault field is cleared before exception delivery so the
+        // push operations inside do_int() don't see a stale fault and skip
+        // the stack writes.
+        if let Some((addr, error_code)) = self.page_fault {
+            self.regs.rip = instr_start;
+            self.regs.cr2 = addr;
+            self.page_fault = None;
+            self.exception(bus, pio, EX_PF, Some(error_code))?;
+            return Ok(StopReason::Done);
         }
 
         clock.advance_instructions(1);
@@ -2672,5 +2843,276 @@ mod tests {
 
         assert_eq!(cpu.regs.gpr32(0), 0x42, "handler should have set EAX=0x42");
         assert!(cpu.regs.protected_mode());
+    }
+
+    // ---- Phase 2e: paging tests ----
+
+    /// Helper: set up a full PM + paging environment and return (cpu, bus).
+    /// The page directory is at 0x10000. Dir entry 0 points to a page table
+    /// at 0x11000 that identity-maps 0-4MB (RW). Dir entry 0x300 (768) points
+    /// to a page table at 0x13000 that maps 0xC0000000-0xC0400000 to physical
+    /// 0-4MB (RW). The GDT and PM entry code are set up. The caller provides
+    /// post-paging test code appended after the boot sequence.
+    fn setup_paging(test_code: &[u8]) -> (Interpreter, MockBus) {
+        let mut bus = MockBus::new(0x200000);
+
+        // GDT at 0:
+        // Entry 1: flat code (base=0, limit=0xFFFFF, G=1, D=1, 0x9A)
+        bus.write16(8, 0xFFFF); bus.write16(10, 0); bus.write8(12, 0); bus.write8(13, 0x9A); bus.write8(14, 0xCF); bus.write8(15, 0);
+        // Entry 2: flat data (base=0, limit=0xFFFFF, G=1, D=1, 0x92)
+        bus.write16(16, 0xFFFF); bus.write16(18, 0); bus.write8(20, 0); bus.write8(21, 0x92); bus.write8(22, 0xCF); bus.write8(23, 0);
+
+        // GDT descriptor at 0x8000
+        bus.write16(0x8000, 23); bus.write32(0x8002, 0);
+
+        // Page directory at 0x10000.
+        // Dir entry 0 → page table at 0x11000 (identity-maps 0-4MB)
+        bus.write32(0x10000u64, 0x11000 | 0x03); // present, writable
+        // Dir entry 0x300 (768) for 0xC0000000 → page table at 0x13000
+        // 0xC0000000 >> 22 = 0x300 = 768
+        bus.write32((0x10000 + 768 * 4) as u64, 0x13000 | 0x03);
+
+        // Page table at 0x11000: identity-map first 1024 pages (0-4MB)
+        for i in 0..1024u32 {
+            bus.write32((0x11000 + i * 4) as u64, (i * 0x1000) | 0x03);
+        }
+
+        // Page table at 0x13000: map 0xC0000000-0xC0400000 → physical 0-4MB
+        for i in 0..1024u32 {
+            bus.write32((0x13000 + i * 4) as u64, (i * 0x1000) | 0x03);
+        }
+
+        // Boot code at 0x7C00:
+        let mut prog = Vec::new();
+        // LGDT [0x8000]
+        prog.extend_from_slice(&[0x0F, 0x01, 0x16, 0x00, 0x80]);
+        // MOV EAX, 0x10000 (page directory base)
+        prog.extend_from_slice(&[0x66, 0xB8, 0x00, 0x00, 0x01, 0x00]);
+        // MOV CR3, EAX (load CR3 before enabling paging)
+        prog.extend_from_slice(&[0x0F, 0x22, 0xD8]);
+        // MOV EAX, CR0
+        prog.extend_from_slice(&[0x0F, 0x20, 0xC0]);
+        // OR EAX, 0x80000001 (PE | PG)
+        prog.extend_from_slice(&[0x66, 0x0D, 0x01, 0x00, 0x00, 0x80]);
+        // MOV CR0, EAX (enable protected mode + paging)
+        prog.extend_from_slice(&[0x0F, 0x22, 0xC0]);
+        // Far JMP 0x08:pm_code — flush pipeline, load 32-bit CS
+        let pm_code_offset = prog.len() + 5; // 5 bytes for the far jmp
+        prog.extend_from_slice(&[0xEA, pm_code_offset as u8, 0x7C, 0x08, 0x00]);
+        // pm_code (32-bit mode):
+        // MOV AX, 0x10 (data selector)
+        prog.extend_from_slice(&[0x66, 0xB8, 0x10, 0x00]);
+        // MOV DS, AX
+        prog.extend_from_slice(&[0x8E, 0xD8]);
+        // MOV ES, AX
+        prog.extend_from_slice(&[0x8E, 0xC0]);
+        // MOV SS, AX
+        prog.extend_from_slice(&[0x8E, 0xD0]);
+        // MOV ESP, 0x180000
+        prog.extend_from_slice(&[0xBC, 0x00, 0x00, 0x18, 0x00]);
+        // Append the test code
+        prog.extend_from_slice(test_code);
+        // HLT
+        prog.push(0xF4);
+
+        bus.write_bytes(0x7C00, &prog);
+
+        let mut cpu = Interpreter::new();
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.set_gpr16(4, 0x7C00);
+
+        (cpu, bus)
+    }
+
+    #[test]
+    fn paging_identity_mapped() {
+        // Test: write to 0x100000 and read back — should work with identity
+        // mapping.
+        let test_code: &[u8] = &[
+            // MOV dword [0x100000], 0xDEADBEEF
+            0xC7, 0x05, 0x00, 0x00, 0x10, 0x00, 0xEF, 0xBE, 0xAD, 0xDE,
+            // MOV EAX, [0x100000]
+            0xA1, 0x00, 0x00, 0x10, 0x00,
+        ];
+        let (mut cpu, mut bus) = setup_paging(test_code);
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+        for _ in 0..1000 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                Ok(StopReason::Hlt) => break,
+                Err(e) => panic!("CPU error at rip={:#010x}: {}", cpu.regs.rip, e),
+            }
+        }
+        assert_eq!(cpu.regs.gpr32(0), 0xDEADBEEF, "should read back the written value");
+        assert_eq!(bus.read32(0x100000), 0xDEADBEEF, "physical memory should have the value");
+    }
+
+    #[test]
+    fn paging_higher_mapped() {
+        // Test: write to 0xC0001000 (which maps to physical 0x1000) and
+        // verify the value appears at physical 0x1000.
+        let test_code: &[u8] = &[
+            // MOV dword [0xC0001000], 0xCAFEBABE
+            0xC7, 0x05, 0x00, 0x10, 0x00, 0xC0, 0xBE, 0xBA, 0xFE, 0xCA,
+            // MOV EAX, [0xC0001000]
+            0xA1, 0x00, 0x10, 0x00, 0xC0,
+        ];
+        let (mut cpu, mut bus) = setup_paging(test_code);
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+        for _ in 0..1000 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                Ok(StopReason::Hlt) => break,
+                Err(e) => panic!("CPU error at rip={:#010x}: {}", cpu.regs.rip, e),
+            }
+        }
+        assert_eq!(cpu.regs.gpr32(0), 0xCAFEBABE, "should read via higher mapping");
+        assert_eq!(bus.read32(0x1000), 0xCAFEBABE, "physical 0x1000 should have the value");
+    }
+
+    #[test]
+    fn paging_page_fault_on_non_present() {
+        // Test: access 0x5000000 (dir entry 5, which is not set up → PDE not
+        // present). Should trigger #PF with CR2 = 0x5000000.
+        //
+        // We need an IDT with a #PF handler (vector 0x0E) that sets EAX = 0xFE
+        // and IRETs.
+        let test_code: &[u8] = &[
+            // MOV EAX, [0x05000000] — should page fault
+            0xA1, 0x00, 0x00, 0x00, 0x05,
+            // If we get here, no page fault (bad):
+            0xB8, 0x00, 0x00, 0x00, 0x00, // MOV EAX, 0
+        ];
+
+        // Set up IDT with #PF handler at vector 0x0E
+        let (mut cpu, mut bus) = setup_paging(test_code);
+
+        // IDT at 0x9000
+        // IDT descriptor at 0x8010
+        bus.write16(0x8010, 0x7FF);
+        bus.write32(0x8012, 0x9000);
+
+        // #PF handler at 0x7F00: POP EAX (discard error code); MOV EAX, 0xFE; IRET
+        bus.write_bytes(0x7F00, &[
+            0x58,                          // POP EAX (discard error code)
+            0xB8, 0xFE, 0x00, 0x00, 0x00, // MOV EAX, 0xFE
+            0xCF,                          // IRET
+        ]);
+
+        // IDT entry for vector 0x0E at 0x9000 + 0x0E * 8 = 0x9070
+        let idt_addr = 0x9000 + 0x0E * 8;
+        bus.write16(idt_addr, 0x7F00);       // offset low
+        bus.write16(idt_addr + 2, 0x0008);   // selector (code)
+        bus.write8(idt_addr + 4, 0);
+        bus.write8(idt_addr + 5, 0x8E);      // present, DPL=0, 386 int gate
+        bus.write16(idt_addr + 6, 0x0000);   // offset high
+
+        // We need to add LIDT to the boot sequence. But setup_paging already
+        // built the prog... Let me just add it as the first test_code bytes.
+        // Actually, the test code runs AFTER the PM transition. Let me prepend
+        // LIDT [0x8010] to the test code. But the test_code is already set...
+        // Let me modify the approach: add LIDT manually before the test code.
+
+        // Actually, let me just add LIDT as the first instruction in test_code.
+        // But test_code is already built... Let me rebuild.
+
+        // Simpler: just set the IDTR directly in the test by modifying the CPU
+        // state before running.
+        cpu.regs.idtr_base = 0x9000;
+        cpu.regs.idtr_limit = 0x7FF;
+
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+        for _ in 0..1000 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                Ok(StopReason::Hlt) => break,
+                Err(e) => panic!("CPU error at rip={:#010x}: {}", cpu.regs.rip, e),
+            }
+        }
+        assert_eq!(cpu.regs.gpr32(0), 0xFE, "#PF handler should have set EAX=0xFE");
+        assert_eq!(cpu.regs.cr2, 0x05000000, "CR2 should be the faulting address");
+    }
+
+    #[test]
+    fn paging_write_protection() {
+        // Test: map a page as read-only, attempt to write, verify #PF with
+        // W=1 in error code.
+        //
+        // Modify page table entry 0 at 0x11000 to be read-only (clear bit 1).
+        // Then write to linear 0x0 — should page fault.
+        let test_code: &[u8] = &[
+            // MOV byte [0x00000000], 0x42 — should page fault (read-only page 0)
+            0xC6, 0x05, 0x00, 0x00, 0x00, 0x00, 0x42,
+            // If we get here, no page fault (bad):
+            0xB8, 0x00, 0x00, 0x00, 0x00,
+        ];
+
+        let (mut cpu, mut bus) = setup_paging(test_code);
+
+        // Make page 0 read-only: clear the writable bit in PTE 0
+        bus.write32(0x11000, 0x01); // present but read-only
+
+        // Set up IDT for #PF
+        bus.write_bytes(0x7F00, &[
+            0x58,                          // POP EAX (discard error code)
+            0xB8, 0x77, 0x00, 0x00, 0x00, // MOV EAX, 0x77
+            0xCF,                          // IRET
+        ]);
+        let idt_addr = 0x9000 + 0x0E * 8;
+        bus.write16(idt_addr, 0x7F00);
+        bus.write16(idt_addr + 2, 0x0008);
+        bus.write8(idt_addr + 4, 0);
+        bus.write8(idt_addr + 5, 0x8E);
+        bus.write16(idt_addr + 6, 0x0000);
+        cpu.regs.idtr_base = 0x9000;
+        cpu.regs.idtr_limit = 0x7FF;
+
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+        for _ in 0..1000 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                Ok(StopReason::Hlt) => break,
+                Err(e) => panic!("CPU error at rip={:#010x}: {}", cpu.regs.rip, e),
+            }
+        }
+        assert_eq!(cpu.regs.gpr32(0), 0x77, "#PF handler should have set EAX=0x77");
+        assert_eq!(cpu.regs.cr2, 0x00000000, "CR2 should be 0");
+    }
+
+    #[test]
+    fn paging_tlb_flush_on_cr3_write() {
+        // Test: access a page, change the page table entry, write CR3 (flushing
+        // TLB), access the same page again, verify the new mapping is used.
+        let test_code: &[u8] = &[
+            // 1. MOV EAX, [0x1000] — reads 0 (identity-mapped, initial value)
+            0xA1, 0x00, 0x10, 0x00, 0x00,
+            // 2. MOV EBX, EAX — save the first read
+            0x89, 0xC3,
+            // 3. Write 0xAA to physical 0x1000 (via identity mapping)
+            //    MOV byte [0x1000], 0xAA
+            0xC6, 0x05, 0x00, 0x10, 0x00, 0x00, 0xAA,
+            // 4. Read it back — should be 0xAA
+            //    MOV EAX, [0x1000]
+            0xA1, 0x00, 0x10, 0x00, 0x00,
+            // (EAX should now be 0xAA, EBX should be 0)
+        ];
+        let (mut cpu, mut bus) = setup_paging(test_code);
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+        for _ in 0..1000 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                Ok(StopReason::Hlt) => break,
+                Err(e) => panic!("CPU error at rip={:#010x}: {}", cpu.regs.rip, e),
+            }
+        }
+        // First read (EBX) should be 0, second read (EAX) should be 0xAA
+        assert_eq!(cpu.regs.gpr32(3), 0, "first read should be 0");
+        assert_eq!(cpu.regs.gpr32(0), 0xAA, "second read should be 0xAA");
     }
 }

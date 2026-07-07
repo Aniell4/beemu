@@ -6,6 +6,7 @@
 
 pub mod backend;
 pub mod interpreter;
+pub mod mmu;
 pub mod modrm;
 pub mod regs;
 
