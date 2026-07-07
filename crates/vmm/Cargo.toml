@@ -1,0 +1,20 @@
+[package]
+name = "beemu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "beemu: a from-scratch x86-64 VM"
+
+[dependencies]
+beemu-cpu.workspace = true
+beemu-devices.workspace = true
+beemu-gpu.workspace = true
+beemu-host-ui.workspace = true
+beemu-mem.workspace = true
+beemu-platform.workspace = true
+beemu-timing.workspace = true
+
+[[bin]]
+name = "beemu"
+path = "src/main.rs"

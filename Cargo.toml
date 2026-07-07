@@ -4,9 +4,11 @@ members = [
     "crates/cpu",
     "crates/devices",
     "crates/gpu",
+    "crates/host-ui",
     "crates/mem",
     "crates/platform",
     "crates/timing",
+    "crates/vmm",
 ]
 
 [workspace.package]

@@ -1,0 +1,15 @@
+[package]
+name = "beemu-host-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Host frontend: SDL2 window + terminal fallback"
+
+[dependencies]
+beemu-gpu.workspace = true
+sdl2 = { version = "0.37", features = ["ttf"] }
+
+[lib]
+name = "beemu_host_ui"
+path = "src/lib.rs"
