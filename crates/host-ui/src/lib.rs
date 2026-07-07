@@ -1,14 +1,15 @@
-//! Host frontend: an SDL2 window rendering the VGA text buffer, with a
-//! terminal fallback if SDL or the font can't be initialized.
+//! Host frontend: an SDL2 window rendering the VGA text buffer, with keyboard
+//! input and a terminal fallback.
 //!
-//! Phase 0 renders a *snapshot*: the CPU runs to completion (until `HLT`),
-//! then the display opens with the final framebuffer and stays until the user
-//! closes the window. Interactive (concurrent CPU + display) mode arrives in
-//! Phase 1 when the guest handles keyboard input.
-
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::time::Duration;
+//! Phase 1 introduces a [`Display`] struct for live (concurrent with CPU
+//! execution) rendering and event polling. The run loop calls
+//! [`Display::present`] periodically (~60 fps) and [`Display::poll_events`] to
+//! get keyboard input.
+//!
+//! SDL2's Rust bindings have lifetime parameters that tie the `Font` and
+//! `EventPump` to their parent contexts. Since a Display lives for the entire
+//! program run, we leak the SDL and TTF contexts to obtain `'static` lifetimes,
+//! avoiding complex self-referential struct gymnastics.
 
 use beemu_gpu::{VgaText, VGA_TEXT_COLS, VGA_TEXT_ROWS};
 
@@ -32,105 +33,219 @@ const VGA_PALETTE: [(u8, u8, u8); 16] = [
     (0xFF, 0xFF, 0xFF), // 15 white
 ];
 
-/// Render the current VGA text buffer. Always dumps to the terminal first (so
-/// output is visible in headless contexts), then opens an SDL window unless
-/// `BEEMU_HEADLESS` is set.
-pub fn run(vga: Rc<RefCell<VgaText>>) {
-    run_terminal(&vga);
-    if std::env::var("BEEMU_HEADLESS").is_ok() {
-        return;
-    }
-    match try_sdl(&vga) {
-        Ok(()) => {}
-        Err(e) => {
-            eprintln!("beemu: SDL display unavailable ({e}).");
-        }
-    }
+/// Cell geometry for the SDL window.
+const CELL_W: u32 = 9;
+const CELL_H: u32 = 16;
+const SCALE: u32 = 2;
+
+/// Input event from the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputEvent {
+    /// Window close or Escape — the run loop should exit.
+    Quit,
+    /// XT Set 1 make scancode (key press).
+    KeyDown(u8),
+    /// XT Set 1 break scancode (key release).
+    KeyUp(u8),
 }
 
-fn try_sdl(vga: &Rc<RefCell<VgaText>>) -> Result<(), String> {
-    let sdl = sdl2::init().map_err(|e| e.to_string())?;
-    let video = sdl.video().map_err(|e| e.to_string())?;
+/// The SDL2 display. Created once; `present` renders the VGA buffer;
+/// `poll_events` returns input events.
+pub struct Display {
+    canvas: sdl2::render::Canvas<sdl2::video::Window>,
+    font: sdl2::ttf::Font<'static, 'static>,
+    event_pump: sdl2::EventPump,
+    texture_creator: sdl2::render::TextureCreator<sdl2::video::WindowContext>,
+}
 
-    // Cell geometry. 9x16 monospace cells, scaled up 2x for readability.
-    const CELL_W: u32 = 9;
-    const CELL_H: u32 = 16;
-    const SCALE: u32 = 2;
-    let win_w = VGA_TEXT_COLS as u32 * CELL_W * SCALE;
-    let win_h = VGA_TEXT_ROWS as u32 * CELL_H * SCALE;
+impl Display {
+    /// Create the SDL window. Returns Err if SDL or the font can't initialize.
+    pub fn new() -> Result<Self, String> {
+        // Leak the SDL and TTF contexts to obtain 'static lifetimes. A Display
+        // lives for the entire program run, so the leaked memory is never
+        // reclaimed — acceptable for a desktop VM frontend.
+        let sdl = Box::leak(Box::new(sdl2::init().map_err(|e| e.to_string())?));
+        let ttf = Box::leak(Box::new(
+            sdl2::ttf::init().map_err(|e| e.to_string())?,
+        ));
 
-    let window = video
-        .window("beemu", win_w, win_h)
-        .position_centered()
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut canvas = window
-        .into_canvas()
-        .build()
-        .map_err(|e| e.to_string())?;
+        let video = sdl.video().map_err(|e| e.to_string())?;
+        let win_w = VGA_TEXT_COLS as u32 * CELL_W * SCALE;
+        let win_h = VGA_TEXT_ROWS as u32 * CELL_H * SCALE;
 
-    let ttf = sdl2::ttf::init().map_err(|e| e.to_string())?;
-    let font = find_font()?
-        .and_then(|p| ttf.load_font(p, CELL_H as u16).ok())
-        .ok_or("no monospace font found")?;
+        let window = video
+            .window("beemu", win_w, win_h)
+            .position_centered()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let canvas = window.into_canvas().build().map_err(|e| e.to_string())?;
 
-    let texture_creator = canvas.texture_creator();
+        let font = find_font()?
+            .and_then(|p| ttf.load_font(p, CELL_H as u16).ok())
+            .ok_or("no monospace font found")?;
 
-    // Render the snapshot once.
-    let buf = vga.borrow().buffer().to_vec();
-    canvas.set_draw_color(sdl2::pixels::Color::BLACK);
-    canvas.clear();
-    for row in 0..VGA_TEXT_ROWS {
-        for col in 0..VGA_TEXT_COLS {
-            let i = (row * VGA_TEXT_COLS + col) * 2;
-            let ch = buf[i];
-            let attr = buf[i + 1];
-            let fg = VGA_PALETTE[(attr & 0x0F) as usize];
-            let bg = VGA_PALETTE[(attr >> 4) as usize];
-            let dst = sdl2::rect::Rect::new(
-                (col as u32 * CELL_W * SCALE) as i32,
-                (row as u32 * CELL_H * SCALE) as i32,
-                CELL_W * SCALE,
-                CELL_H * SCALE,
-            );
-            canvas.set_draw_color(sdl2::pixels::Color::RGB(bg.0, bg.1, bg.2));
-            canvas.fill_rect(dst).map_err(|e| e.to_string())?;
-            if ch.is_ascii_graphic() || ch == b' ' {
-                let surface = font
-                    .render_char(ch as char)
-                    .blended(sdl2::pixels::Color::RGB(fg.0, fg.1, fg.2))
-                    .map_err(|e| e.to_string())?;
-                let tex = texture_creator
-                    .create_texture_from_surface(&surface)
-                    .map_err(|e| e.to_string())?;
-                let dest = sdl2::rect::Rect::new(
-                    dst.x(),
-                    dst.y(),
-                    surface.width() * SCALE,
-                    surface.height() * SCALE,
+        let event_pump = sdl.event_pump().map_err(|e| e.to_string())?;
+        let texture_creator = canvas.texture_creator();
+
+        Ok(Self {
+            canvas,
+            font,
+            event_pump,
+            texture_creator,
+        })
+    }
+
+    /// Render the current VGA text buffer to the window.
+    pub fn present(&mut self, vga: &VgaText) {
+        let buf = vga.buffer();
+        self.canvas.set_draw_color(sdl2::pixels::Color::BLACK);
+        self.canvas.clear();
+        for row in 0..VGA_TEXT_ROWS {
+            for col in 0..VGA_TEXT_COLS {
+                let i = (row * VGA_TEXT_COLS + col) * 2;
+                let ch = buf[i];
+                let attr = buf[i + 1];
+                let fg = VGA_PALETTE[(attr & 0x0F) as usize];
+                let bg = VGA_PALETTE[(attr >> 4) as usize];
+                let dst = sdl2::rect::Rect::new(
+                    (col as u32 * CELL_W * SCALE) as i32,
+                    (row as u32 * CELL_H * SCALE) as i32,
+                    CELL_W * SCALE,
+                    CELL_H * SCALE,
                 );
-                canvas.copy(&tex, None, Some(dest)).map_err(|e| e.to_string())?;
+                self.canvas
+                    .set_draw_color(sdl2::pixels::Color::RGB(bg.0, bg.1, bg.2));
+                let _ = self.canvas.fill_rect(dst);
+                if ch.is_ascii_graphic() || ch == b' ' {
+                    if let Ok(surface) = self
+                        .font
+                        .render_char(ch as char)
+                        .blended(sdl2::pixels::Color::RGB(fg.0, fg.1, fg.2))
+                    {
+                        if let Ok(tex) =
+                            self.texture_creator.create_texture_from_surface(&surface)
+                        {
+                            let dest = sdl2::rect::Rect::new(
+                                dst.x(),
+                                dst.y(),
+                                surface.width() * SCALE,
+                                surface.height() * SCALE,
+                            );
+                            let _ = self.canvas.copy(&tex, None, Some(dest));
+                        }
+                    }
+                }
             }
         }
+        self.canvas.present();
     }
-    canvas.present();
 
-    // Hold the window until the user closes it or presses Escape.
-    let mut events = sdl.event_pump().map_err(|e| e.to_string())?;
-    'running: loop {
-        for ev in events.poll_iter() {
+    /// Poll SDL events and return input events for the VM.
+    pub fn poll_events(&mut self) -> Vec<InputEvent> {
+        let mut events = Vec::new();
+        for ev in self.event_pump.poll_iter() {
             match ev {
-                sdl2::event::Event::Quit { .. }
-                | sdl2::event::Event::KeyDown {
+                sdl2::event::Event::Quit { .. } => events.push(InputEvent::Quit),
+                sdl2::event::Event::KeyDown {
                     keycode: Some(sdl2::keyboard::Keycode::Escape),
                     ..
-                } => break 'running,
+                } => events.push(InputEvent::Quit),
+                sdl2::event::Event::KeyDown {
+                    scancode: Some(sc),
+                    ..
+                } => {
+                    if let Some(xt) = sdl_to_xt1(sc) {
+                        events.push(InputEvent::KeyDown(xt));
+                    }
+                }
+                sdl2::event::Event::KeyUp {
+                    scancode: Some(sc),
+                    ..
+                } => {
+                    if let Some(xt) = sdl_to_xt1(sc) {
+                        events.push(InputEvent::KeyUp(xt | 0x80));
+                    }
+                }
                 _ => {}
             }
         }
-        std::thread::sleep(Duration::from_millis(16));
+        events
     }
-    Ok(())
+}
+
+/// Map SDL2 scancodes to XT Set 1 scancodes for common keys.
+fn sdl_to_xt1(sc: sdl2::keyboard::Scancode) -> Option<u8> {
+    use sdl2::keyboard::Scancode::*;
+    Some(match sc {
+        Escape => 0x01,
+        Num1 => 0x02,
+        Num2 => 0x03,
+        Num3 => 0x04,
+        Num4 => 0x05,
+        Num5 => 0x06,
+        Num6 => 0x07,
+        Num7 => 0x08,
+        Num8 => 0x09,
+        Num9 => 0x0A,
+        Num0 => 0x0B,
+        Minus => 0x0C,
+        Equals => 0x0D,
+        Backspace => 0x0E,
+        Tab => 0x0F,
+        Q => 0x10,
+        W => 0x11,
+        E => 0x12,
+        R => 0x13,
+        T => 0x14,
+        Y => 0x15,
+        U => 0x16,
+        I => 0x17,
+        O => 0x18,
+        P => 0x19,
+        LeftBracket => 0x1A,
+        RightBracket => 0x1B,
+        Return => 0x1C,
+        LShift => 0x2A,
+        RShift => 0x36,
+        A => 0x1E,
+        S => 0x1F,
+        D => 0x20,
+        F => 0x21,
+        G => 0x22,
+        H => 0x23,
+        J => 0x24,
+        K => 0x25,
+        L => 0x26,
+        Semicolon => 0x27,
+        Apostrophe => 0x28,
+        Grave => 0x29,
+        Backslash => 0x2B,
+        Z => 0x2C,
+        X => 0x2D,
+        C => 0x2E,
+        V => 0x2F,
+        B => 0x30,
+        N => 0x31,
+        M => 0x32,
+        Comma => 0x33,
+        Period => 0x34,
+        Slash => 0x35,
+        Space => 0x39,
+        LCtrl => 0x1D,
+        RCtrl => 0x1D,
+        CapsLock => 0x3A,
+        F1 => 0x3B,
+        F2 => 0x3C,
+        F3 => 0x3D,
+        F4 => 0x3E,
+        F5 => 0x3F,
+        F6 => 0x40,
+        F7 => 0x41,
+        F8 => 0x42,
+        F9 => 0x43,
+        F10 => 0x44,
+        _ => return None,
+    })
 }
 
 fn find_font() -> Result<Option<&'static str>, String> {
@@ -147,9 +262,10 @@ fn find_font() -> Result<Option<&'static str>, String> {
     Ok(None)
 }
 
-fn run_terminal(vga: &Rc<RefCell<VgaText>>) {
-    let borrow = vga.borrow();
-    let buf = borrow.buffer();
+/// Terminal fallback: dump the VGA text buffer to stdout. Used when SDL is
+/// unavailable or under `BEEMU_HEADLESS`.
+pub fn run_terminal(vga: &VgaText) {
+    let buf = vga.buffer();
     println!("--- beemu VGA text ({VGA_TEXT_COLS}x{VGA_TEXT_ROWS}) ---");
     for row in 0..VGA_TEXT_ROWS {
         let mut line = String::with_capacity(VGA_TEXT_COLS);

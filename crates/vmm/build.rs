@@ -1,21 +1,26 @@
-// Assemble the Phase-0 boot sector from source so the firmware is always built
-// from its checked-in .S file. Requires nasm on PATH.
+// Assemble boot sectors from source so firmware is always built from checked-in
+// .S files. Requires nasm on PATH.
 
 use std::path::PathBuf;
 use std::process::Command;
 
-fn main() {
+fn assemble(src: &str, out_name: &str) {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    let src = PathBuf::from(&manifest).join("firmware/mbr/hello.S");
-    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("hello.bin");
+    let src_path = PathBuf::from(&manifest).join("firmware/mbr").join(src);
+    let out_path = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join(out_name);
 
-    println!("cargo:rerun-if-changed={}", src.display());
+    println!("cargo:rerun-if-changed={}", src_path.display());
 
     let status = Command::new("nasm")
         .args(["-f", "bin", "-o"])
-        .arg(&out)
-        .arg(&src)
+        .arg(&out_path)
+        .arg(&src_path)
         .status()
         .expect("nasm not found on PATH (apt-get install nasm)");
-    assert!(status.success(), "nasm failed to assemble hello.S");
+    assert!(status.success(), "nasm failed to assemble {src}");
+}
+
+fn main() {
+    assemble("hello.S", "hello.bin");
+    assemble("phase1.S", "phase1.bin");
 }

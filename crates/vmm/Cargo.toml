@@ -15,6 +15,8 @@ beemu-mem.workspace = true
 beemu-platform.workspace = true
 beemu-timing.workspace = true
 
+[build-dependencies]
+
 [[bin]]
 name = "beemu"
 path = "src/main.rs"
