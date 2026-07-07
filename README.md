@@ -35,13 +35,12 @@ See `docs/` for the full plan:
 
 ## Status
 
-Phase 2 — protected mode / 32-bit: **done**. beemu now supports 32-bit
-protected mode with GDT/IDT, segmentation, paging (TLB + two-level page table
-walk + page faults), exceptions (#PF with CR2/error codes), PCI config space
-(Intel host bridge 8086:3EC6), IDE/ATA disk (LBA28 PIO), and a 32-bit
-protected-mode kernel that boots, reads a disk sector, prints it, and runs a
-shell. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for what's next (Phase 3: long
-mode / 64-bit).
+Phase 3 — long mode / 64-bit: **in progress**. beemu now supports full x86-64
+long mode: REX prefixes, 64-bit GPRs (RAX-R15), four-level paging (PML4→PDP→
+PD→PT with 4KB/2MB/1GB pages), RIP-relative addressing, SYSCALL/SYSRET,
+SWAPGS, LAPIC, IOAPIC, and HPET. A 64-bit kernel boots in long mode and
+prints to VGA and serial. The next step is booting a real Linux kernel. See
+[`docs/ROADMAP.md`](docs/ROADMAP.md) for the full plan.
 
 ## Prerequisites
 
