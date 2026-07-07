@@ -15,6 +15,7 @@ use std::rc::Rc;
 use crate::backend::{BiosHandler, CpuBackend, CpuError, StopReason};
 use crate::modrm::Modrm16Full;
 use crate::regs::{Regs, AF, CF, DF, IF, OF, PF, SF, TF, ZF};
+use crate::regs;
 
 /// The real-mode interpreter (the reference `CpuBackend`).
 pub struct Interpreter {
@@ -1070,8 +1071,186 @@ impl CpuBackend for Interpreter {
                 return Ok(StopReason::Hlt);
             }
 
-            // ---- two-byte opcode escape ----
-            0x0F => return Err(self.unimpl(0x0F, "two-byte opcode (Phase 1+)")),
+            // ---- two-byte opcode escape (0x0F xx) ----
+            0x0F => {
+                let op2 = self.fetch8(bus);
+                match op2 {
+                    // ---- LGDT / LIDT / SGDT / SIDT / LMSW / SMSW (0x0F 0x01) ----
+                    0x01 => {
+                        let m = self.decode_modrm(bus);
+                        match m.reg {
+                            2 => {
+                                // LGDT m16&32 (or m16&64 in long mode — Phase 3)
+                                // Load 6 bytes: limit(16) + base(32)
+                                let off = self.rm_off(&m);
+                                let seg = self.seg(m.seg);
+                                let limit = self.read_mem16(bus, seg, off);
+                                let base = self.read_mem32(bus, seg, off.wrapping_add(2));
+                                self.regs.gdtr_limit = limit;
+                                self.regs.gdtr_base = base;
+                            }
+                            3 => {
+                                // LIDT m16&32
+                                let off = self.rm_off(&m);
+                                let seg = self.seg(m.seg);
+                                let limit = self.read_mem16(bus, seg, off);
+                                let base = self.read_mem32(bus, seg, off.wrapping_add(2));
+                                self.regs.idtr_limit = limit;
+                                self.regs.idtr_base = base;
+                            }
+                            0 => {
+                                // SGDT m16&32 — store limit + base
+                                let off = self.rm_off(&m);
+                                let seg = self.seg(m.seg);
+                                self.write_mem16(bus, seg, off, self.regs.gdtr_limit);
+                                self.write_mem32(bus, seg, off.wrapping_add(2), self.regs.gdtr_base);
+                            }
+                            1 => {
+                                // SIDT m16&32
+                                let off = self.rm_off(&m);
+                                let seg = self.seg(m.seg);
+                                self.write_mem16(bus, seg, off, self.regs.idtr_limit);
+                                self.write_mem32(bus, seg, off.wrapping_add(2), self.regs.idtr_base);
+                            }
+                            6 => {
+                                // LMSW r/m16 — load low 16 bits of CR0
+                                let v = self.read_rm16(bus, &m);
+                                self.regs.cr0 = (self.regs.cr0 & !0xFFFF) | v as u32;
+                            }
+                            4 => {
+                                // SMSW r/m16 — store low 16 bits of CR0
+                                self.write_rm16(bus, &m, self.regs.cr0 as u16);
+                            }
+                            _ => return Err(self.unimpl(0x0F01, "0F 01 group")),
+                        }
+                    }
+
+                    // ---- CLTS (0x0F 0x06): clear task-switched flag ----
+                    0x06 => {
+                        self.regs.cr0 &= !regs::CR0_TS;
+                    }
+
+                    // ---- MOV CRx, r32 / MOV r32, CRx (0x0F 0x20/0x22) ----
+                    0x20 => {
+                        // MOV r32, CRx: the ModR/M reg field = CR number, rm = GPR
+                        let modrm = self.fetch8(bus);
+                        let cr = (modrm >> 3) & 7;
+                        let gpr = modrm & 7;
+                        let val = match cr {
+                            0 => self.regs.cr0,
+                            2 => self.regs.cr2,
+                            3 => self.regs.cr3,
+                            4 => self.regs.cr4,
+                            _ => return Err(self.unimpl(0x0F20, "CRx read")),
+                        };
+                        self.regs.set_gpr32(gpr, val);
+                    }
+                    0x22 => {
+                        // MOV CRx, r32: reg field = CR number, rm = GPR
+                        let modrm = self.fetch8(bus);
+                        let cr = (modrm >> 3) & 7;
+                        let gpr = modrm & 7;
+                        let val = self.regs.gpr32(gpr);
+                        match cr {
+                            0 => {
+                                self.regs.cr0 = val;
+                                // Enabling PG without PE is #GP, but we don't
+                                // raise exceptions yet (Phase 2d).
+                            }
+                            2 => self.regs.cr2 = val,
+                            3 => {
+                                self.regs.cr3 = val;
+                                // CR3 write flushes the TLB (Phase 2e).
+                            }
+                            4 => self.regs.cr4 = val,
+                            _ => return Err(self.unimpl(0x0F22, "CRx write")),
+                        }
+                    }
+
+                    // ---- MOV DRx, r32 / MOV r32, DRx (0x0F 0x21/0x23) ----
+                    // Stub: debug registers are not implemented.
+                    0x21 => {
+                        let modrm = self.fetch8(bus);
+                        let _dr = (modrm >> 3) & 7;
+                        let gpr = modrm & 7;
+                        self.regs.set_gpr32(gpr, 0);
+                    }
+                    0x23 => {
+                        let _modrm = self.fetch8(bus);
+                        // Accept and ignore DR writes.
+                    }
+
+                    // ---- Jcc rel32 (0x0F 0x80-0x8F) ----
+                    0x80..=0x8F => {
+                        let rel = if osize == 4 {
+                            self.fetch32(bus) as i32 as i64
+                        } else {
+                            self.fetch_s16(bus) as i64
+                        };
+                        if self.cond(op2) {
+                            self.regs.rip =
+                                (self.regs.rip as u32).wrapping_add(rel as u32) as u64;
+                        }
+                    }
+
+                    // ---- SETcc r/m8 (0x0F 0x90-0x9F) ----
+                    0x90..=0x9F => {
+                        let m = self.decode_modrm(bus);
+                        let val: u8 = if self.cond(op2) { 1 } else { 0 };
+                        self.write_rm8(bus, &m, val);
+                    }
+
+                    // ---- IMUL r, r/m, imm (0x0F 0x69/0x6B) ----
+                    0x69 => {
+                        // IMUL r32, r/m32, imm32
+                        let m = self.decode_modrm(bus);
+                        let rm = self.read_rm(bus, &m, osize) as i64;
+                        let imm = if osize == 4 {
+                            self.fetch32(bus) as i32 as i64
+                        } else {
+                            self.fetch_s16(bus) as i64
+                        };
+                        let result = (rm.wrapping_mul(imm)) as u32;
+                        self.regs.set_gpr(m.reg, osize, result);
+                    }
+                    0x6B => {
+                        // IMUL r, r/m, imm8
+                        let m = self.decode_modrm(bus);
+                        let rm = self.read_rm(bus, &m, osize) as i64;
+                        let imm = self.fetch_s8(bus) as i64;
+                        let result = (rm.wrapping_mul(imm)) as u32;
+                        self.regs.set_gpr(m.reg, osize, result);
+                    }
+
+                    // ---- BT / BTS / BTR / BTC (0x0F 0xBA group) ----
+                    0xBA => {
+                        let m = self.decode_modrm(bus);
+                        let bit = self.fetch8(bus) as u32;
+                        let val = self.read_rm(bus, &m, osize);
+                        let bit_pos = bit & (if osize == 4 { 31 } else { 15 });
+                        let bit_val = (val >> bit_pos) & 1;
+                        self.regs.set_flag(CF, bit_val != 0);
+                        match m.reg {
+                            4 => {} // BT: just test
+                            5 => {
+                                // BTS: set the bit
+                                self.write_rm(bus, &m, osize, val | (1 << bit_pos));
+                            }
+                            6 => {
+                                // BTR: clear the bit
+                                self.write_rm(bus, &m, osize, val & !(1 << bit_pos));
+                            }
+                            7 => {
+                                // BTC: complement the bit
+                                self.write_rm(bus, &m, osize, val ^ (1 << bit_pos));
+                            }
+                            _ => return Err(self.unimpl(0x0FBA, "0F BA group")),
+                        }
+                    }
+
+                    _ => return Err(self.unimpl(op2 as u16, "two-byte opcode")),
+                }
+            }
 
             _ => return Err(self.unimpl(op.into(), "unknown opcode")),
         }
@@ -1746,5 +1925,148 @@ mod tests {
         assert_eq!(cpu.regs.gpr32(0), 0x99);
         // Should return to the hlt at 0x7C06, then halt; rip after hlt = 0x7C07.
         assert_eq!(cpu.regs.rip, 0x7C07);
+    }
+
+    // ---- Phase 2b: system instructions ----
+
+    #[test]
+    fn lgdt_loads_gdtr() {
+        // Set up a 6-byte GDT descriptor at 0x8000: limit=0x00FF, base=0x00090000
+        let mut bus = MockBus::new(0x100000);
+        bus.write16(0x8000, 0x00FF); // limit
+        bus.write32(0x8002, 0x00090000); // base
+        // 0x0F 0x01 0x16 0x00 0x80: LGDT [0x8000]
+        // modrm 0x16 = mod=00 reg=010 rm=110 -> [disp16], reg=2 (LGDT)
+        bus.write_bytes(0x7C00, &[0x0F, 0x01, 0x16, 0x00, 0x80, 0xF4]);
+        let mut cpu = Interpreter::new();
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.set_gpr16(4, 0x7000);
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+        for _ in 0..100 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                _ => break,
+            }
+        }
+        assert_eq!(cpu.regs.gdtr_limit, 0x00FF);
+        assert_eq!(cpu.regs.gdtr_base, 0x00090000);
+    }
+
+    #[test]
+    fn lidt_loads_idtr() {
+        let mut bus = MockBus::new(0x100000);
+        bus.write16(0x8000, 0x07FF); // limit
+        bus.write32(0x8002, 0x00000000); // base
+        // 0x0F 0x01 0x1E 0x00 0x80: LIDT [0x8000]
+        // modrm 0x1E = mod=00 reg=011 rm=110 -> [disp16], reg=3 (LIDT)
+        bus.write_bytes(0x7C00, &[0x0F, 0x01, 0x1E, 0x00, 0x80, 0xF4]);
+        let mut cpu = Interpreter::new();
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.set_gpr16(4, 0x7000);
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+        for _ in 0..100 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                _ => break,
+            }
+        }
+        assert_eq!(cpu.regs.idtr_limit, 0x07FF);
+        assert_eq!(cpu.regs.idtr_base, 0x00000000);
+    }
+
+    #[test]
+    fn mov_cr0_enters_protected_mode() {
+        // 0x0F 0x22 0xC0: MOV CR0, EAX (modrm 0xC0 = mod=11 reg=000 rm=000)
+        // First: load EAX with CR0_PE | CR0_NE (bit 0 + bit 5 = 0x21)
+        let cpu = run(&[
+            0x66, 0xB8, 0x21, 0x00, 0x00, 0x00, // mov eax, 0x21 (PE | NE)
+            0x0F, 0x22, 0xC0,                   // mov cr0, eax
+            0xF4,
+        ]);
+        assert!(cpu.regs.protected_mode());
+        assert!(cpu.regs.cr0 & regs::CR0_NE != 0);
+    }
+
+    #[test]
+    fn mov_from_cr0_reads_pe() {
+        // 0x0F 0x20 0xC0: MOV EAX, CR0 (modrm 0xC0 = mod=11 reg=000 rm=000)
+        // First set CR0.PE via MOV CR0, EAX
+        let cpu = run(&[
+            0x66, 0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 0x01 (PE)
+            0x0F, 0x22, 0xC0,                   // mov cr0, eax
+            0x66, 0x31, 0xC0,                   // xor eax, eax
+            0x0F, 0x20, 0xC0,                   // mov eax, cr0
+            0xF4,
+        ]);
+        assert_eq!(cpu.regs.gpr32(0) & 1, 1); // PE bit should be set
+    }
+
+    #[test]
+    fn lmsw_sets_pe() {
+        // 0x0F 0x01 0xF0: LMSW EAX (modrm 0xF0 = mod=11 reg=110 rm=000)
+        // First: mov eax, 0x01 (PE)
+        let cpu = run(&[
+            0x66, 0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 0x01
+            0x0F, 0x01, 0xF0,                   // lmsw eax
+            0xF4,
+        ]);
+        assert!(cpu.regs.protected_mode());
+    }
+
+    #[test]
+    fn smsw_reads_cr0() {
+        // 0x0F 0x01 0xE0: SMSW EAX (modrm 0xE0 = mod=11 reg=100 rm=000)
+        // First: set CR0.PE via LMSW, then clear AX, then SMSW
+        let cpu = run(&[
+            0x66, 0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 0x01 (PE)
+            0x0F, 0x01, 0xF0,                   // lmsw eax
+            0x66, 0x31, 0xC0,                   // xor eax, eax
+            0x0F, 0x01, 0xE0,                   // smsw eax
+            0xF4,
+        ]);
+        assert_eq!(cpu.regs.gpr32(0) & 1, 1);
+    }
+
+    #[test]
+    fn clts_clears_ts() {
+        // Set CR0 with TS, then CLTS.
+        let cpu = run(&[
+            0x66, 0xB8, 0x08, 0x00, 0x00, 0x00, // mov eax, 0x08 (TS)
+            0x0F, 0x22, 0xC0,                   // mov cr0, eax
+            0x0F, 0x06,                         // clts
+            0xF4,
+        ]);
+        assert_eq!(cpu.regs.cr0 & regs::CR0_TS, 0);
+    }
+
+    #[test]
+    fn jcc_rel32_0f_prefix() {
+        // 0x0F 0x85 rel32: JNZ rel32
+        // mov eax, 1 ; jnz +6 ; hlt (skipped) ; nop*n ; hlt
+        let cpu = run(&[
+            0x66, 0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1 (6 bytes, offset 0)
+            0x0F, 0x85, 0x06, 0x00, 0x00, 0x00, // jnz +6 (6 bytes, offset 6)
+            0xF4,                               // hlt (skipped, offset 12)
+            0x90, 0x90, 0x90, 0x90, 0x90,       // 5 nops (offset 13-17)
+            0xF4,                               // hlt (target, offset 18 = 0x7C12)
+        ]);
+        // JNZ taken: IP after jnz fetch = 0x7C0C, +6 = 0x7C12 (the final hlt)
+        // rip after executing hlt = 0x7C13
+        assert_eq!(cpu.regs.rip, 0x7C13);
+    }
+
+    #[test]
+    fn setcc_sets_byte() {
+        // xor eax,eax (ZF=1) ; sete al (0x0F 0x94 0xC0) ; hlt
+        let cpu = run(&[
+            0x66, 0x31, 0xC0, // xor eax, eax (ZF=1)
+            0x0F, 0x94, 0xC0, // sete al
+            0xF4,
+        ]);
+        assert_eq!(cpu.regs.gpr8(0), 1);
     }
 }

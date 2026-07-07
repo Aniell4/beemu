@@ -15,6 +15,29 @@ pub const TF: u64 = 1 << 8;
 pub const IF: u64 = 1 << 9;
 pub const DF: u64 = 1 << 10;
 pub const OF: u64 = 1 << 11;
+/// I/O privilege level (bits 13:12).
+pub const IOPL: u64 = 3 << 12;
+/// Nested task flag.
+pub const NT: u64 = 1 << 14;
+/// Resume flag.
+pub const RF: u64 = 1 << 16;
+/// Virtual-8086 mode.
+pub const VM: u64 = 1 << 17;
+/// Alignment check.
+pub const AC: u64 = 1 << 18;
+
+/// CR0 bit positions.
+pub const CR0_PE: u32 = 1 << 0;  // Protection Enable
+pub const CR0_MP: u32 = 1 << 1;  // Monitor coprocessor
+pub const CR0_EM: u32 = 1 << 2;  // Emulate coprocessor
+pub const CR0_TS: u32 = 1 << 3;  // Task switched
+pub const CR0_ET: u32 = 1 << 4;  // Extension type
+pub const CR0_NE: u32 = 1 << 5;  // Numeric error
+pub const CR0_WP: u32 = 1 << 16; // Write protect
+pub const CR0_AM: u32 = 1 << 18; // Alignment mask
+pub const CR0_NW: u32 = 1 << 29; // Not write-through
+pub const CR0_CD: u32 = 1 << 30; // Cache disable
+pub const CR0_PG: u32 = 1 << 31; // Paging enable
 
 /// Segment registers, by index (0=ES,1=CS,2=SS,3=DS,4=FS,5=GS).
 #[derive(Clone, Copy, Default, Debug)]
@@ -41,6 +64,21 @@ pub struct Regs {
     pub rip: u64,
     pub rflags: u64,
     pub seg: SegRegs,
+    // Control registers (Phase 2: protected mode + paging).
+    pub cr0: u32,
+    pub cr2: u32,
+    pub cr3: u32,
+    pub cr4: u32,
+    // System table registers.
+    /// GDTR: base + limit (16-bit limit, 32-bit base).
+    pub gdtr_base: u32,
+    pub gdtr_limit: u16,
+    /// IDTR: base + limit.
+    pub idtr_base: u32,
+    pub idtr_limit: u16,
+    // LDT and Task registers (selectors).
+    pub ldtr: u16,
+    pub tr: u16,
 }
 
 impl Default for Regs {
@@ -57,6 +95,16 @@ impl Default for Regs {
             rip: 0,
             rflags: 0x0002,
             seg: SegRegs::default(),
+            cr0: 0,
+            cr2: 0,
+            cr3: 0,
+            cr4: 0,
+            gdtr_base: 0,
+            gdtr_limit: 0,
+            idtr_base: 0,
+            idtr_limit: 0,
+            ldtr: 0,
+            tr: 0,
         };
         r.set_flag(IF, true);
         r
@@ -162,6 +210,16 @@ impl Regs {
     /// Real-mode linear address for `seg:off`.
     pub fn lin(&self, seg: u8, off: u16) -> u64 {
         ((self.sreg(seg) as u64) << 4) + off as u64
+    }
+
+    /// True if protected mode is enabled (CR0.PE = 1).
+    pub fn protected_mode(&self) -> bool {
+        self.cr0 & CR0_PE != 0
+    }
+
+    /// True if paging is enabled (CR0.PG = 1 and CR0.PE = 1).
+    pub fn paging_enabled(&self) -> bool {
+        (self.cr0 & (CR0_PE | CR0_PG)) == (CR0_PE | CR0_PG)
     }
 
     // ---- 32-bit GPR access (index 0..8 = EAX,ECX,EDX,EBX,ESP,EBP,ESI,EDI) ----
