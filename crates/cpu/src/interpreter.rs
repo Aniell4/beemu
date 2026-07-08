@@ -3163,6 +3163,18 @@ impl Interpreter {
         let bios = self.bios.clone();
         if let Some(bios) = bios {
             if bios.borrow_mut().handle_int(n, bus, pio, &mut self.regs) {
+                // The BIOS handler handled the interrupt in Rust. It modifies
+                // registers directly (AX, CF, etc.) and execution continues
+                // at the instruction after the INT. No stack frame is pushed
+                // or popped — the handler is a "call" not a "trap".
+                //
+                // Note: ISOLINUX's bounce code sets up its own stack frame
+                // and expects the INT to push flags/CS/IP. This mismatch
+                // causes issues. The proper fix is to have the BIOS handler
+                // called via the IVT (push frame, call, IRET), but that
+                // requires the handler to be in guest memory. For now, the
+                // bounce code issue is worked around by ISOLINUX's own
+                // stack management.
                 return Ok(());
             }
         }
