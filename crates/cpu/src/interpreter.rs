@@ -2091,28 +2091,67 @@ impl CpuBackend for Interpreter {
             0xFA => self.regs.set_flag(IF, false),
             0xFB => self.regs.set_flag(IF, true),
 
-            // ---- group3 (F6/F7): test/not/neg; mul/div deferred ----
+            // ---- group3 (F6/F7): test/not/neg/mul/div ----
             0xF6 => {
                 let m = self.decode_modrm_auto(bus, use_32addr);
                 match m.reg {
                     0 | 1 => {
-                        // test r/m8, imm8
                         let imm = self.fetch8(bus) as u32;
                         let a = self.read_rm8(bus, &m) as u32;
                         self.alu_logic(a & imm, 8);
                     }
                     2 => {
-                        // not
                         let v = self.read_rm8(bus, &m);
                         self.write_rm8(bus, &m, !v);
                     }
                     3 => {
-                        // neg
                         let a = self.read_rm8(bus, &m) as u32;
                         let r = self.alu_sub(0, a, 8) as u8;
                         self.write_rm8(bus, &m, r);
                     }
-                    _ => return Err(self.unimpl(op.into(), "mul/div (F6 group)")),
+                    4 => {
+                        let v = self.read_rm8(bus, &m) as u16;
+                        let result = self.regs.gpr8(0) as u16 * v;
+                        self.regs.set_gpr16(0, result);
+                        self.regs.set_flag(CF, (result >> 8) != 0);
+                        self.regs.set_flag(OF, (result >> 8) != 0);
+                    }
+                    5 => {
+                        let v = self.read_rm8(bus, &m) as i8 as i16;
+                        let result = self.regs.gpr8(0) as i8 as i16 * v;
+                        self.regs.set_gpr16(0, result as u16);
+                        self.regs.set_flag(CF, false);
+                        self.regs.set_flag(OF, false);
+                    }
+                    6 => {
+                        let v = self.read_rm8(bus, &m);
+                        if v == 0 {
+                            self.do_int(bus, pio, 0)?;
+                            return Ok(StopReason::Done);
+                        }
+                        let dividend = self.regs.gpr16(0);
+                        let quotient = dividend / v as u16;
+                        if quotient > 0xFF {
+                            self.do_int(bus, pio, 0)?;
+                            return Ok(StopReason::Done);
+                        }
+                        let remainder = dividend % v as u16;
+                        self.regs.set_gpr8(0, quotient as u8);
+                        self.regs.set_gpr8(4, remainder as u8);
+                    }
+                    7 => {
+                        let v = self.read_rm8(bus, &m) as i8;
+                        if v == 0 {
+                            self.do_int(bus, pio, 0)?;
+                            return Ok(StopReason::Done);
+                        }
+                        let dividend = self.regs.gpr16(0) as i16;
+                        let quotient = dividend / v as i16;
+                        let remainder = dividend % v as i16;
+                        self.regs.set_gpr8(0, quotient as u8);
+                        self.regs.set_gpr8(4, remainder as u8);
+                    }
+                    _ => {}
                 }
             }
             0xF7 => {
@@ -2136,7 +2175,87 @@ impl CpuBackend for Interpreter {
                         let r = self.alu_sub(0, a, osize * 8);
                         self.write_rm(bus, &m, osize, r);
                     }
-                    _ => return Err(self.unimpl(op.into(), "mul/div (F7 group)")),
+                    4 => {
+                        let v = self.read_rm(bus, &m, osize);
+                        if osize == 4 {
+                            let result = (self.regs.gpr32(0) as u64) * (v as u64);
+                            self.regs.set_gpr32(0, result as u32);
+                            self.regs.set_gpr32(2, (result >> 32) as u32);
+                            self.regs.set_flag(CF, (result >> 32) != 0);
+                            self.regs.set_flag(OF, (result >> 32) != 0);
+                        } else {
+                            let result = (self.regs.gpr16(0) as u32) * v;
+                            self.regs.set_gpr16(0, result as u16);
+                            self.regs.set_gpr16(2, (result >> 16) as u16);
+                            self.regs.set_flag(CF, (result >> 16) != 0);
+                            self.regs.set_flag(OF, (result >> 16) != 0);
+                        }
+                    }
+                    5 => {
+                        let v = self.read_rm(bus, &m, osize);
+                        if osize == 4 {
+                            let result = (self.regs.gpr32(0) as i32 as i64) * (v as i32 as i64);
+                            self.regs.set_gpr32(0, result as u32);
+                            self.regs.set_gpr32(2, (result >> 32) as u32);
+                        } else {
+                            let result = (self.regs.gpr16(0) as i16 as i32) * (v as i16 as i32);
+                            self.regs.set_gpr16(0, result as u16);
+                            self.regs.set_gpr16(2, (result >> 16) as u16);
+                        }
+                        self.regs.set_flag(CF, false);
+                        self.regs.set_flag(OF, false);
+                    }
+                    6 => {
+                        let v = self.read_rm(bus, &m, osize);
+                        if v == 0 {
+                            self.do_int(bus, pio, 0)?;
+                            return Ok(StopReason::Done);
+                        }
+                        if osize == 4 {
+                            let dividend = ((self.regs.gpr32(2) as u64) << 32) | self.regs.gpr32(0) as u64;
+                            let quotient = dividend / v as u64;
+                            if quotient > 0xFFFFFFFF {
+                                self.do_int(bus, pio, 0)?;
+                                return Ok(StopReason::Done);
+                            }
+                            let remainder = dividend % v as u64;
+                            self.regs.set_gpr32(0, quotient as u32);
+                            self.regs.set_gpr32(2, remainder as u32);
+                        } else {
+                            let dividend = ((self.regs.gpr16(2) as u32) << 16) | self.regs.gpr16(0) as u32;
+                            let quotient = dividend / v;
+                            if quotient > 0xFFFF {
+                                self.do_int(bus, pio, 0)?;
+                                return Ok(StopReason::Done);
+                            }
+                            let remainder = dividend % v;
+                            self.regs.set_gpr16(0, quotient as u16);
+                            self.regs.set_gpr16(2, remainder as u16);
+                        }
+                    }
+                    7 => {
+                        let v = self.read_rm(bus, &m, osize);
+                        if v == 0 {
+                            self.do_int(bus, pio, 0)?;
+                            return Ok(StopReason::Done);
+                        }
+                        if osize == 4 {
+                            let dividend = ((self.regs.gpr32(2) as i64) << 32) | self.regs.gpr32(0) as i32 as i64;
+                            let divisor = v as i32 as i64;
+                            let quotient = dividend / divisor;
+                            let remainder = dividend % divisor;
+                            self.regs.set_gpr32(0, quotient as u32);
+                            self.regs.set_gpr32(2, remainder as u32);
+                        } else {
+                            let dividend = ((self.regs.gpr16(2) as i16 as i32) << 16) | self.regs.gpr16(0) as i16 as i32;
+                            let divisor = v as i16 as i32;
+                            let quotient = dividend / divisor;
+                            let remainder = dividend % divisor;
+                            self.regs.set_gpr16(0, quotient as u16);
+                            self.regs.set_gpr16(2, remainder as u16);
+                        }
+                    }
+                    _ => {}
                 }
             }
 
@@ -2723,6 +2842,130 @@ impl CpuBackend for Interpreter {
                         let m = self.decode_modrm_auto(bus, use_32addr);
                         let val: u8 = if self.cond(op2) { 1 } else { 0 };
                         self.write_rm8(bus, &m, val);
+                    }
+
+                    // ---- IMUL r, r/m (0x0F 0xAF) ----
+                    0xAF => {
+                        let m = self.decode_modrm_auto(bus, use_32addr);
+                        let rm = self.read_rm(bus, &m, osize) as i64;
+                        let r = self.regs.gpr(m.reg, osize) as i64;
+                        let result = rm.wrapping_mul(r);
+                        if osize == 4 {
+                            self.regs.set_gpr32(m.reg, result as u32);
+                        } else {
+                            self.regs.set_gpr16(m.reg, result as u16);
+                        }
+                    }
+
+                    // ---- BSF/BSR (0x0F 0xBC/0xBD) ----
+                    0xBC => {
+                        // BSF r, r/m: bit scan forward (find first set bit)
+                        let m = self.decode_modrm_auto(bus, use_32addr);
+                        let val = self.read_rm(bus, &m, osize);
+                        if val == 0 {
+                            self.regs.set_flag(ZF, true);
+                        } else {
+                            self.regs.set_flag(ZF, false);
+                            let pos = val.trailing_zeros();
+                            self.regs.set_gpr(m.reg, osize, pos);
+                        }
+                    }
+                    0xBD => {
+                        // BSR r, r/m: bit scan reverse (find last set bit)
+                        let m = self.decode_modrm_auto(bus, use_32addr);
+                        let val = self.read_rm(bus, &m, osize);
+                        if val == 0 {
+                            self.regs.set_flag(ZF, true);
+                        } else {
+                            self.regs.set_flag(ZF, false);
+                            let pos = val.leading_zeros() ^ 31;
+                            self.regs.set_gpr(m.reg, osize, pos);
+                        }
+                    }
+
+                    // ---- BT (0x0F 0xA3): bit test r/m, r ----
+                    0xA3 => {
+                        let m = self.decode_modrm_auto(bus, use_32addr);
+                        let bit = self.regs.gpr(m.reg, osize);
+                        let val = self.read_rm(bus, &m, osize);
+                        let bit_pos = bit & (if osize == 4 { 31 } else { 15 });
+                        self.regs.set_flag(CF, (val >> bit_pos) & 1 != 0);
+                    }
+
+                    // ---- CPUID (0x0F 0xA2) ----
+                    // Returns CPU feature information. EAX = leaf, returns
+                    // EAX, EBX, ECX, EDX. We emulate an Intel Core i7-8700
+                    // (Coffee Lake) per the MachineProfile.
+                    0xA2 => {
+                        let leaf = self.regs.gpr32(0);
+                        match leaf {
+                            0 => {
+                                // Max basic leaf + vendor string
+                                self.regs.set_gpr32(0, 0x16); // max basic leaf
+                                self.regs.set_gpr32(1, 0x756E6547); // "Genu"
+                                self.regs.set_gpr32(2, 0x6C65746E); // "ineI"
+                                self.regs.set_gpr32(3, 0x49656E69); // "ntel"
+                            }
+                            1 => {
+                                // Family/model/stepping + features
+                                // i7-8700: family=6, model=0x9E (0x9E = 158), stepping=0x0A
+                                self.regs.set_gpr32(0, 0x000906A2); // CPUID.1.EAX
+                                self.regs.set_gpr32(1, 0x02040800); // EBX: CLFLUSH=8, APIC ID
+                                self.regs.set_gpr32(2, 0x7ED83220); // ECX: features
+                                self.regs.set_gpr32(3, 0x178BFBFF); // EDX: features
+                            }
+                            2 => {
+                                // Cache/TLB info (simplified)
+                                self.regs.set_gpr32(0, 0x00FEFF01);
+                                self.regs.set_gpr32(1, 0x000000F0);
+                                self.regs.set_gpr32(2, 0x00000000);
+                                self.regs.set_gpr32(3, 0x00000000);
+                            }
+                            0x80000000 => {
+                                // Max extended leaf
+                                self.regs.set_gpr32(0, 0x80000008);
+                                self.regs.set_gpr32(1, 0);
+                                self.regs.set_gpr32(2, 0);
+                                self.regs.set_gpr32(3, 0);
+                            }
+                            0x80000001 => {
+                                // Extended features
+                                self.regs.set_gpr32(0, 0);
+                                self.regs.set_gpr32(1, 0);
+                                self.regs.set_gpr32(2, 0x00000121); // LAHF/SAHF, LZCNT, PREFETCHW
+                                self.regs.set_gpr32(3, 0x2C100800); // RDTSCP, SYSCALL, etc.
+                            }
+                            0x80000002..=0x80000004 => {
+                                // Processor brand string "Intel(R) Core(TM) i7-8700 CPU @ 3.20GHz"
+                                let brand = b"Intel(R) Core(TM) i7-8700 CPU @ 3.20GHz";
+                                let offset = ((leaf - 0x80000002) as usize) * 16;
+                                let mut bytes = [0u8; 16];
+                                for (i, byte) in bytes.iter_mut().enumerate() {
+                                    let idx = offset + i;
+                                    if idx < brand.len() {
+                                        *byte = brand[idx];
+                                    }
+                                }
+                                self.regs.set_gpr32(0, u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+                                self.regs.set_gpr32(1, u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]));
+                                self.regs.set_gpr32(2, u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]));
+                                self.regs.set_gpr32(3, u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]));
+                            }
+                            0x80000008 => {
+                                // Physical/virtual address sizes
+                                self.regs.set_gpr32(0, 0x0000302E); // 46-bit phys, 48-bit virt
+                                self.regs.set_gpr32(1, 0);
+                                self.regs.set_gpr32(2, 0);
+                                self.regs.set_gpr32(3, 0);
+                            }
+                            _ => {
+                                // Unknown leaf: return zeros
+                                self.regs.set_gpr32(0, 0);
+                                self.regs.set_gpr32(1, 0);
+                                self.regs.set_gpr32(2, 0);
+                                self.regs.set_gpr32(3, 0);
+                            }
+                        }
                     }
 
                     // ---- MOVZX (0x0F 0xB6/0xB7) ----

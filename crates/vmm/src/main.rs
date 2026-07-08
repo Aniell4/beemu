@@ -195,15 +195,32 @@ fn main() {
         let load_len = boot_code.len().min(0x8000); // cap at 32KB
         bus.load_ram(MBR_LOAD, &boot_code[..load_len]);
 
-        // Populate the real-mode IVT with dummy BIOS handler addresses.
-        // ISOLINUX reads the IVT to build its BIOS dispatch table. Our
-        // BiosHandler intercepts INTs before the CPU reaches the handler,
-        // so the IVT entries just need to be non-zero. We point them all
-        // to 0xF000:0x0000 (a typical BIOS ROM address).
-        let ivt_entry = [0x00u8, 0x00, 0x00, 0xF0]; // IP=0x0000, CS=0xF000
+        // Populate the real-mode IVT with BIOS handler stubs.
+        // ISOLINUX's bounce code reads the IVT to find BIOS handler addresses,
+        // then jumps to them directly (not via INT). We need real handler
+        // code at those addresses that executes the corresponding INT and IRETs.
+        // Our BiosHandler intercepts the INT and handles it in Rust.
+        //
+        // We place the stubs at 0xF000:0x0000 + (vector * 4). Each stub is:
+        //   INT n    ; 2 bytes (CD xx)
+        //   IRET     ; 1 byte (CF)
+        //   Total: 3 bytes per stub.
+        // The IVT entry for vector N points to 0xF000:(N * 4).
         for vec in 0..256u32 {
-            let addr = vec * 4;
-            bus.load_ram(addr as u64, &ivt_entry);
+            let stub_ip = (vec * 4) as u16;
+            let ivt_addr = vec * 4;
+            // Write IVT entry: IP=stub_ip, CS=0xF000
+            let ivt_entry = [
+                (stub_ip & 0xFF) as u8,
+                (stub_ip >> 8) as u8,
+                0x00, // CS low = 0x00
+                0xF0, // CS high = 0xF0
+            ];
+            bus.load_ram(ivt_addr as u64, &ivt_entry);
+            // Write the stub at 0xF000:stub_ip = physical 0xF0000 + stub_ip
+            let stub_phys = 0xF0000u64 + stub_ip as u64;
+            let stub_code = [0xCD, vec as u8, 0xCF]; // INT n; IRET
+            bus.load_ram(stub_phys, &stub_code);
         }
 
         // Set real-mode entry state (BIOS standard).
