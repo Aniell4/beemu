@@ -357,15 +357,19 @@ impl Regs {
     /// or real mode (seg << 4 + offset). The offset is 32-bit for protected
     /// mode and 16-bit for real mode.
     pub fn lin16(&self, seg: u8, off: u16) -> u64 {
-        // Use the segment cache base if it's valid (loaded from a descriptor).
-        // In real mode without a valid cache, use seg << 4.
-        // A20 gate: when disabled, addresses wrap at 1MB (20-bit bus).
+        // In protected mode, always use the segment cache base (even if the
+        // cache was invalidated during a real-mode excursion — the selector
+        // still refers to the GDT entry, and the cached base is the correct
+        // one until the guest explicitly reloads the segment).
+        // In real mode, use seg << 4 if the cache is invalid (was set in real
+        // mode), or the cached base if valid (was loaded from a GDT descriptor
+        // and not yet reloaded). A20 gate wraps at 1MB when disabled.
         let cache = self.seg_cache(seg);
-        if cache.valid {
+        if self.protected_mode() || cache.valid {
             (cache.base.wrapping_add(off as u32)) as u64
         } else {
             let addr = ((self.sreg(seg) as u64) << 4) + off as u64;
-            if !self.protected_mode() && !self.a20_enabled {
+            if !self.a20_enabled {
                 addr & 0xFFFFF
             } else {
                 addr
@@ -374,7 +378,7 @@ impl Regs {
     }
     pub fn lin32(&self, seg: u8, off: u32) -> u64 {
         let cache = self.seg_cache(seg);
-        if cache.valid || self.protected_mode() {
+        if self.protected_mode() || cache.valid {
             cache.base.wrapping_add(off) as u64
         } else {
             ((self.sreg(seg) as u64) << 4) + off as u64

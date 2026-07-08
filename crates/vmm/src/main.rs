@@ -306,12 +306,16 @@ fn main() {
                 // Debug trace: log every instruction when BEEMU_TRACE is set.
                 if std::env::var("BEEMU_TRACE").is_ok() {
                     let rip = cpu.regs().rip;
-                    
+                    use beemu_mem::Bus;
                     let b0 = beemu_mem::Bus::read8(&bus, rip);
                     let b1 = beemu_mem::Bus::read8(&bus, rip + 1);
-                    eprintln!("TRACE {instructions}: rip={rip:#018x} op={b0:02x}{b1:02x} cs={:#06x} ax={:#06x} bx={:#06x} cx={:#06x} sp={:#010x} flags={:#06x}",
+                    let b2 = beemu_mem::Bus::read8(&bus, rip + 2);
+                    let b3 = beemu_mem::Bus::read8(&bus, rip + 3);
+                    eprintln!("TRACE {instructions}: rip={rip:#018x} op={b0:02x}{b1:02x} {b2:02x}{b3:02x} cs={:#06x} ax={:#06x} bx={:#06x} cx={:#06x} dx={:#06x} sp={:#010x} bp={:#010x} si={:#06x} di={:#06x} flags={:#06x}",
                         cpu.regs().seg.cs, cpu.regs().gpr16(0), cpu.regs().gpr16(3),
-                        cpu.regs().gpr16(1), cpu.regs().rsp, cpu.regs().rflags & 0xFFFF);
+                        cpu.regs().gpr16(1), cpu.regs().gpr16(2), cpu.regs().rsp,
+                        cpu.regs().gpr16(5), cpu.regs().gpr16(6), cpu.regs().gpr16(7),
+                        cpu.regs().rflags & 0xFFFF);
                 }
 
                 match cpu.step(&mut bus, &mut pio, &mut clock) {
