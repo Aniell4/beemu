@@ -6,6 +6,9 @@ license.workspace = true
 authors.workspace = true
 description = "beemu: a from-scratch x86-64 VM"
 
+[lib]
+name = "beemu"
+
 [dependencies]
 beemu-cpu.workspace = true
 beemu-devices.workspace = true

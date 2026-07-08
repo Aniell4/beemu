@@ -570,8 +570,6 @@ fn handle_int13(svc: &BiosServices, bus: &mut dyn Bus, regs: &mut Regs) -> bool 
             let disk_off = lba as usize * sector_size;
             let read_len = sector_count as usize * sector_size;
 
-            eprintln!("INT13/42: lba={} count={} off={} len={}", lba, sector_count, disk_off, read_len);
-
             if let Some(disk) = &svc.disk {
                 let buf_base = (buf_seg as u64) << 4;
                 let buf_addr = buf_base + buf_off as u64;

@@ -25,4 +25,9 @@ fn main() {
     assemble("phase1.S", "phase1.bin");
     assemble("phase2.S", "phase2.bin");
     assemble("phase3.S", "phase3.bin");
+
+    // Expose the firmware output directory so integration tests can locate
+    // the assembled .bin files at compile time.
+    let out_dir = std::env::var("OUT_DIR").unwrap();
+    println!("cargo:rustc-env=BEEMU_FIRMWARE_OUT={out_dir}");
 }

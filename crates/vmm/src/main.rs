@@ -6,7 +6,7 @@
 //!   beemu <disk-image>        — boot from a disk image file (raw or ISO)
 //!   BEEMU_HEADLESS=1 beemu    — headless mode (terminal output, no SDL window)
 
-mod bios;
+use beemu::bios;
 
 use std::cell::{Cell, RefCell};
 use std::env;
@@ -274,19 +274,37 @@ fn main() {
     // Interactive run loop.
     let mut instructions: u64 = 0;
     let mut halted = false;
+    let mut errored = false;
     let mut last_frame = Instant::now();
     let mut last_tick = Instant::now();
     let mut last_terminal_print = Instant::now();
 
+    // Ring buffer for last N instructions before crash.
+    let trace_buf: Rc<RefCell<std::collections::VecDeque<String>>> =
+        Rc::new(RefCell::new(std::collections::VecDeque::with_capacity(2000)));
+    let mut prev_cs: u16 = 0;
+
     loop {
-        // 1. Deliver pending interrupts.
-        if cpu.regs.get_flag(beemu_cpu::regs::IF) {
+        // 0. If errored, stop everything.
+        if errored {
+            break;
+        }
+
+        // 1. Deliver pending interrupts (only if not errored).
+        if !errored && cpu.regs.get_flag(beemu_cpu::regs::IF) {
             let vec = lapic.borrow_mut().ack_interrupt()
                 .or_else(|| pic.borrow_mut().ack_interrupt());
             if let Some(vec) = vec {
+                let cs_before_int = cpu.regs().seg.cs;
+                let rip_before_int = cpu.regs().rip;
                 if let Err(e) = cpu.interrupt(&mut bus, &mut pio, vec) {
                     eprintln!("beemu: interrupt delivery error: {e}");
                     break;
+                }
+                let cs_after_int = cpu.regs().seg.cs;
+                if cs_after_int != cs_before_int {
+                    eprintln!("### INT CS CHANGED: {cs_before_int:#06x}->{cs_after_int:#06x} ### vec={:#04x} instr={instructions} rip_before={rip_before_int:#018x} rip_after={:#018x} cr0={:#010x}",
+                        vec, cpu.regs().rip, cpu.regs().cr0);
                 }
                 halted = false;
             }
@@ -303,35 +321,130 @@ fn main() {
                     break;
                 }
 
-                // Debug trace: log every instruction when BEEMU_TRACE is set.
+                // Ring-buffer trace: always capture last 2000 instructions.
+                // Also force-log when CS changes (to catch mode transitions).
+                {
+                    let rip = cpu.regs().rip;
+                    let cs = cpu.regs().seg.cs;
+                    let cs_changed = cs != prev_cs;
+                    if cs_changed {
+                        // Log a separator for the transition
+                        let entry = format!(
+                            "=== CS CHANGE: {}->{:#06x} === {instructions}: rip={rip:#018x} cr0={:#010x} flags={:#06x} ax={:#06x} bx={:#06x} sp={:#06x}",
+                            prev_cs, cs, cpu.regs().cr0, cpu.regs().rflags & 0xFFFF,
+                            cpu.regs().gpr16(0), cpu.regs().gpr16(3), cpu.regs().gpr16(4),
+                        );
+                        let mut buf = trace_buf.borrow_mut();
+                        if buf.len() >= 2000 { buf.pop_front(); }
+                        buf.push_back(entry);
+                    }
+                    prev_cs = cs;
+
+                    let cs_base: u64 = if cpu.regs().protected_mode() {
+                        cpu.regs().seg_cache.cs.base as u64
+                    } else {
+                        (cpu.regs().seg.cs as u64) << 4
+                    };
+                    let phys = cs_base + rip;
+                    let b0 = beemu_mem::Bus::read8(&bus, phys);
+                    let b1 = beemu_mem::Bus::read8(&bus, phys + 1);
+                    let entry = format!(
+                        "{instructions}: rip={rip:#018x} phys={phys:#010x} op={b0:02x}{b1:02x} cs={:#06x} ds={:#06x} es={:#06x} ss={:#06x} ax={:#06x} bx={:#06x} cx={:#06x} dx={:#06x} si={:#06x} di={:#06x} bp={:#06x} sp={:#06x} flags={:#06x} cr0={:#010x}",
+                        cpu.regs().seg.cs, cpu.regs().seg.ds, cpu.regs().seg.es, cpu.regs().seg.ss,
+                        cpu.regs().gpr16(0), cpu.regs().gpr16(3), cpu.regs().gpr16(1), cpu.regs().gpr16(2),
+                        cpu.regs().gpr16(6), cpu.regs().gpr16(7), cpu.regs().gpr16(5), cpu.regs().gpr16(4),
+                        cpu.regs().rflags & 0xFFFF, cpu.regs().cr0,
+                    );
+                    let mut buf = trace_buf.borrow_mut();
+                    if buf.len() >= 2000 { buf.pop_front(); }
+                    buf.push_back(entry);
+                }
+
+                // Verbose trace when BEEMU_TRACE is set.
                 if std::env::var("BEEMU_TRACE").is_ok() {
                     let rip = cpu.regs().rip;
-                    use beemu_mem::Bus;
                     let b0 = beemu_mem::Bus::read8(&bus, rip);
                     let b1 = beemu_mem::Bus::read8(&bus, rip + 1);
-                    let b2 = beemu_mem::Bus::read8(&bus, rip + 2);
-                    let b3 = beemu_mem::Bus::read8(&bus, rip + 3);
-                    eprintln!("TRACE {instructions}: rip={rip:#018x} op={b0:02x}{b1:02x} {b2:02x}{b3:02x} cs={:#06x} ax={:#06x} bx={:#06x} cx={:#06x} dx={:#06x} sp={:#010x} bp={:#010x} si={:#06x} di={:#06x} flags={:#06x}",
+                    eprintln!("TRACE {instructions}: rip={rip:#018x} op={b0:02x}{b1:02x} cs={:#06x} ax={:#06x} bx={:#06x} cx={:#06x} dx={:#06x} sp={:#010x} flags={:#06x}",
                         cpu.regs().seg.cs, cpu.regs().gpr16(0), cpu.regs().gpr16(3),
                         cpu.regs().gpr16(1), cpu.regs().gpr16(2), cpu.regs().rsp,
-                        cpu.regs().gpr16(5), cpu.regs().gpr16(6), cpu.regs().gpr16(7),
                         cpu.regs().rflags & 0xFFFF);
                 }
 
+                let cs_before = cpu.regs().seg.cs;
+                let rip_before = cpu.regs().rip;
+                // Targeted trace: log instructions 499780-499790
+                if (499778..=499792).contains(&instructions) {
+                    let cs_base: u64 = if cpu.regs().protected_mode() {
+                        cpu.regs().seg_cache.cs.base as u64
+                    } else {
+                        (cpu.regs().seg.cs as u64) << 4
+                    };
+                    let phys = cs_base + rip_before;
+                    let b0 = beemu_mem::Bus::read8(&bus, phys);
+                    let b1 = beemu_mem::Bus::read8(&bus, phys + 1);
+                    let b2 = beemu_mem::Bus::read8(&bus, phys + 2);
+                    let b3 = beemu_mem::Bus::read8(&bus, phys + 3);
+                    let b4 = beemu_mem::Bus::read8(&bus, phys + 4);
+                    let b5 = beemu_mem::Bus::read8(&bus, phys + 5);
+                    eprintln!("TARGET {instructions}: rip={rip_before:#018x} phys={phys:#010x} bytes={b0:02x} {b1:02x} {b2:02x} {b3:02x} {b4:02x} {b5:02x} cs={:#06x} sp={:#06x} bp={:#06x} si={:#06x} di={:#06x} ax={:#06x} bx={:#06x} flags={:#06x}",
+                        cpu.regs().seg.cs, cpu.regs().gpr16(4), cpu.regs().gpr16(5),
+                        cpu.regs().gpr16(6), cpu.regs().gpr16(7), cpu.regs().gpr16(0), cpu.regs().gpr16(3),
+                        cpu.regs().rflags & 0xFFFF);
+                }
+                // Also trace instructions 492950-493000 (PM bounce setup)
+                if (492940..=492970).contains(&instructions) {
+                    let cs_base: u64 = if cpu.regs().protected_mode() {
+                        cpu.regs().seg_cache.cs.base as u64
+                    } else {
+                        (cpu.regs().seg.cs as u64) << 4
+                    };
+                    let phys = cs_base + rip_before;
+                    let b0 = beemu_mem::Bus::read8(&bus, phys);
+                    let b1 = beemu_mem::Bus::read8(&bus, phys + 1);
+                    let b2 = beemu_mem::Bus::read8(&bus, phys + 2);
+                    let b3 = beemu_mem::Bus::read8(&bus, phys + 3);
+                    let es_base: u64 = if cpu.regs().protected_mode() { cpu.regs().seg_cache.es.base as u64 } else { (cpu.regs().seg.es as u64) << 4 };
+                    let ds_base: u64 = if cpu.regs().protected_mode() { cpu.regs().seg_cache.ds.base as u64 } else { (cpu.regs().seg.ds as u64) << 4 };
+                    eprintln!("PMSETUP {instructions}: rip={rip_before:#018x} phys={phys:#010x} bytes={b0:02x} {b1:02x} {b2:02x} {b3:02x} cs={:#06x} esp={:#010x} ebx={:#010x} eax={:#010x} ecx={:#010x} esi={:#010x} edi={:#010x} es_base={:#010x} ds_base={:#010x} cr0={:#010x} ss={:#06x}",
+                        cpu.regs().seg.cs, cpu.regs().rsp, cpu.regs().gpr32(3),
+                        cpu.regs().gpr32(0), cpu.regs().gpr32(1), cpu.regs().gpr32(6), cpu.regs().gpr32(7),
+                        es_base, ds_base, cpu.regs().cr0, cpu.regs().seg.ss);
+                }
+
                 match cpu.step(&mut bus, &mut pio, &mut clock) {
-                    Ok(StopReason::Done) => instructions += 1,
+                    Ok(StopReason::Done) => {
+                        // Check if CS changed during this step
+                        let cs_after = cpu.regs().seg.cs;
+                        if cs_after != cs_before {
+                        let entry = format!(
+                            "### CS CHANGED: {cs_before:#06x}->{cs_after:#06x} ### instr={instructions} rip_before={rip_before:#018x} rip_after={:#018x} cr0={:#010x} sp={:#06x} ds={:#06x} es={:#06x} ss={:#06x} flags={:#06x}",
+                            cpu.regs().rip, cpu.regs().cr0, cpu.regs().gpr16(4),
+                            cpu.regs().seg.ds, cpu.regs().seg.es, cpu.regs().seg.ss,
+                            cpu.regs().rflags & 0xFFFF,
+                        );
+                        let mut buf = trace_buf.borrow_mut();
+                        if buf.len() >= 2000 { buf.pop_front(); }
+                        buf.push_back(entry.clone());
+                        // Also print to stderr immediately so we get ALL CS changes
+                        eprintln!("{entry}");
+                    }
+                        instructions += 1;
+                    }
                     Ok(StopReason::Hlt) => {
                         halted = true;
                         break;
                     }
                     Err(CpuError::Unimplemented { ip, opcode, note }) => {
-                        // In disk-boot mode, unimplemented instructions are
-                        // expected (real OSes use many instructions we don't
-                        // support yet). Log and halt.
                         eprintln!(
                             "beemu: unimplemented @{ip:#018x}: opcode {opcode:#06x} ({note})"
                         );
-                        halted = true;
+                        eprintln!("=== LAST 200 INSTRUCTIONS BEFORE CRASH ===");
+                        for line in trace_buf.borrow().iter() {
+                            eprintln!("  {line}");
+                        }
+                        eprintln!("=== END TRACE ===");
+                        errored = true;
                         break;
                     }
                     Err(e) => {

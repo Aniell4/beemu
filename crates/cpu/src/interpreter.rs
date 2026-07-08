@@ -210,6 +210,33 @@ impl Interpreter {
         Ok(())
     }
 
+    /// Load a segment register in both protected mode and real mode.
+    /// In PM, reads the descriptor from the GDT via `load_segment`.
+    /// In RM, sets the selector and updates the descriptor cache base to
+    /// `selector << 4` so that a subsequent PM transition (without reloading
+    /// the segment) uses the correct base. This matches real 386+ hardware
+    /// where the descriptor cache persists across mode switches.
+    fn load_seg(
+        &mut self,
+        bus: &dyn Bus,
+        sreg: u8,
+        selector: u16,
+    ) -> Result<(), CpuError> {
+        if self.regs.protected_mode() {
+            self.load_segment(bus, sreg, selector)
+        } else {
+            self.regs.set_sreg(sreg, selector);
+            let cache = self.regs.seg_cache_mut(sreg);
+            cache.base = (selector as u32) << 4;
+            cache.raw_limit = 0xFFFF;
+            cache.access = 0x93; // present, data, writable
+            cache.flags = 0; // byte granularity
+            cache.valid = false;
+            cache.selector = selector;
+            Ok(())
+        }
+    }
+
     /// Translate a linear address to a physical address through the page
     /// tables. When paging is disabled, returns the linear address unchanged.
     /// On a page table walk failure, sets `self.page_fault` to
@@ -1311,15 +1338,15 @@ impl CpuBackend for Interpreter {
             0x1E => self.push16(bus, self.regs.sreg(3)),
             0x07 => {
                 let v = self.pop16(bus);
-                self.regs.set_sreg(0, v);
+                self.load_seg(bus, 0, v)?;
             }
             0x17 => {
                 let v = self.pop16(bus);
-                self.regs.set_sreg(2, v);
+                self.load_seg(bus, 2, v)?;
             }
             0x1F => {
                 let v = self.pop16(bus);
-                self.regs.set_sreg(3, v);
+                self.load_seg(bus, 3, v)?;
             }
 
             // ---- inc/dec reg (0x40-0x4F) ----
@@ -1592,7 +1619,7 @@ impl CpuBackend for Interpreter {
                     let cur_eip = self.regs.rip as u32;
                     self.push32(bus, cur_cs as u32);
                     self.push32(bus, cur_eip);
-                    self.regs.set_sreg(1, new_cs);
+                    self.load_seg(bus, 1, new_cs)?;
                     self.regs.rip = new_eip as u64;
                 } else {
                     let new_ip = self.fetch16(bus);
@@ -1601,7 +1628,7 @@ impl CpuBackend for Interpreter {
                     let cur_ip = self.regs.rip as u16;
                     self.push16(bus, cur_cs);
                     self.push16(bus, cur_ip);
-                    self.regs.set_sreg(1, new_cs);
+                    self.load_seg(bus, 1, new_cs)?;
                     self.regs.rip = new_ip as u64;
                 }
             }
@@ -1821,13 +1848,13 @@ impl CpuBackend for Interpreter {
                 if osize == 4 {
                     let ip = self.pop32(bus);
                     let cs = self.pop32(bus) as u16;
-                    self.regs.set_sreg(1, cs);
+                    self.load_seg(bus, 1, cs)?;
                     self.regs.rip = ip as u64;
                     self.regs.set_gpr32(4, self.regs.gpr32(4).wrapping_add(imm as u32));
                 } else {
                     let ip = self.pop16(bus);
                     let cs = self.pop16(bus);
-                    self.regs.set_sreg(1, cs);
+                    self.load_seg(bus, 1, cs)?;
                     self.regs.rip = ip as u64;
                     self.regs.set_gpr16(4, self.regs.gpr16(4).wrapping_add(imm));
                 }
@@ -1838,12 +1865,12 @@ impl CpuBackend for Interpreter {
                 if osize == 4 {
                     let ip = self.pop32(bus);
                     let cs = self.pop32(bus) as u16;
-                    self.regs.set_sreg(1, cs);
+                    self.load_seg(bus, 1, cs)?;
                     self.regs.rip = ip as u64;
                 } else {
                     let ip = self.pop16(bus);
                     let cs = self.pop16(bus);
-                    self.regs.set_sreg(1, cs);
+                    self.load_seg(bus, 1, cs)?;
                     self.regs.rip = ip as u64;
                 }
             }
@@ -1916,7 +1943,7 @@ impl CpuBackend for Interpreter {
                     if self.regs.protected_mode() {
                         self.load_segment(bus, 1, new_cs)?;
                     } else {
-                        self.regs.set_sreg(1, new_cs);
+                        self.load_seg(bus, 1, new_cs)?;
                     }
                     self.regs.rip = new_ip as u64;
                     self.regs.rflags = (self.regs.rflags & !0xFFFF) | flags as u64;
@@ -2042,22 +2069,12 @@ impl CpuBackend for Interpreter {
                 if osize == 4 {
                     let off = self.fetch32(bus);
                     let sel = self.fetch16(bus);
-                    if self.regs.protected_mode() {
-                        self.load_segment(bus, 1, sel)?;
-                    } else {
-                        self.regs.set_sreg(1, sel);
-                        self.regs.seg_cache_mut(1).valid = false;
-                    }
+                    self.load_seg(bus, 1, sel)?;
                     self.regs.rip = off as u64;
                 } else {
                     let off = self.fetch16(bus);
                     let sel = self.fetch16(bus);
-                    if self.regs.protected_mode() {
-                        self.load_segment(bus, 1, sel)?;
-                    } else {
-                        self.regs.set_sreg(1, sel);
-                        self.regs.seg_cache_mut(1).valid = false;
-                    }
+                    self.load_seg(bus, 1, sel)?;
                     self.regs.rip = off as u64;
                 }
             }
@@ -2317,7 +2334,6 @@ impl CpuBackend for Interpreter {
                     }
                     3 => {
                         // CALL far m16:16/32 (FF /3)
-                        let m = self.decode_modrm_auto(bus, use_32addr);
                         if !m.is_mem {
                             return Err(self.unimpl(op.into(), "CALL far with reg operand"));
                         }
@@ -2339,12 +2355,11 @@ impl CpuBackend for Interpreter {
                             self.push16(bus, cur_cs);
                             self.push16(bus, cur_ip as u16);
                         }
-                        self.regs.set_sreg(1, new_cs);
+                        self.load_seg(bus, 1, new_cs)?;
                         self.regs.rip = new_ip as u64;
                     }
                     5 => {
                         // JMP far m16:16/32 (FF /5)
-                        let m = self.decode_modrm_auto(bus, use_32addr);
                         if !m.is_mem {
                             return Err(self.unimpl(op.into(), "JMP far with reg operand"));
                         }
@@ -2356,12 +2371,50 @@ impl CpuBackend for Interpreter {
                             self.read_mem16_32(bus, seg, off) as u32
                         };
                         let new_cs = self.read_mem16_32(bus, seg, off.wrapping_add(if osize == 4 { 4 } else { 2 }));
-                        self.regs.set_sreg(1, new_cs);
+                        self.load_seg(bus, 1, new_cs)?;
                         self.regs.rip = new_ip as u64;
                     }
                     _ => {
-                        // reg=7: invalid in most modes. Return error so we
-                        // can see if it's hit (rather than silently corrupting).
+                        // reg=7: invalid. Dump full CPU state for debugging.
+                        let m2 = &m;
+                        eprintln!("FF /7 CRASH DUMP:");
+                        eprintln!("  rip={:#018x} cs={:#06x} ds={:#06x} es={:#06x} ss={:#06x} fs={:#06x} gs={:#06x}",
+                            self.regs.rip, self.regs.seg.cs, self.regs.seg.ds, self.regs.seg.es,
+                            self.regs.seg.ss, self.regs.seg.fs, self.regs.seg.gs);
+                        eprintln!("  eax={:#010x} ebx={:#010x} ecx={:#010x} edx={:#010x}",
+                            self.regs.gpr32(0), self.regs.gpr32(3), self.regs.gpr32(1), self.regs.gpr32(2));
+                        eprintln!("  esi={:#010x} edi={:#010x} ebp={:#010x} esp={:#010x}",
+                            self.regs.gpr32(6), self.regs.gpr32(7), self.regs.gpr32(5), self.regs.gpr32(4));
+                        eprintln!("  cr0={:#010x} cr3={:#010x} efer={:#010x}",
+                            self.regs.cr0, self.regs.cr3, self.regs.efer);
+                        eprintln!("  modrm: reg={} is_mem={} rm_reg={} seg={} eff_addr32={:?}",
+                            m2.reg, m2.is_mem, m2.rm_reg, m2.seg, m2.eff_addr32);
+                        eprintln!("  cs_cache: base={:#010x} valid={} flags={:#04x} access={:#04x}",
+                            self.regs.seg_cache.cs.base, self.regs.seg_cache.cs.valid,
+                            self.regs.seg_cache.cs.flags, self.regs.seg_cache.cs.access);
+                        eprintln!("  ds_cache: base={:#010x} valid={} flags={:#04x} access={:#04x}",
+                            self.regs.seg_cache.ds.base, self.regs.seg_cache.ds.valid,
+                            self.regs.seg_cache.ds.flags, self.regs.seg_cache.ds.access);
+                        eprintln!("  ss_cache: base={:#010x} valid={} flags={:#04x} access={:#04x}",
+                            self.regs.seg_cache.ss.base, self.regs.seg_cache.ss.valid,
+                            self.regs.seg_cache.ss.flags, self.regs.seg_cache.ss.access);
+                        // Dump stack top
+                        let sp = self.regs.gpr16(4);
+                        let ss_base: u64 = if self.regs.protected_mode() { self.regs.seg_cache.ss.base as u64 } else { (self.regs.seg.ss as u64) << 4 };
+                        eprintln!("  stack[sp]: {:#06x}={:02x} {:#06x}={:02x} {:#06x}={:02x} {:#06x}={:02x}",
+                            sp, bus.read8(ss_base + sp as u64),
+                            sp.wrapping_add(1), bus.read8(ss_base + sp as u64 + 1),
+                            sp.wrapping_add(2), bus.read8(ss_base + sp as u64 + 2),
+                            sp.wrapping_add(3), bus.read8(ss_base + sp as u64 + 3));
+                        // Dump bytes at rip-4 to rip+8
+                        let cs_base: u64 = if self.regs.protected_mode() { self.regs.seg_cache.cs.base as u64 } else { (self.regs.seg.cs as u64) << 4 };
+                        let phys_rip = cs_base + self.regs.rip;
+                        eprintln!("  code at rip (phys {phys_rip:#010x}):");
+                        for i in -4i32..12 {
+                            let b = bus.read8(phys_rip.wrapping_add(i as u64));
+                            eprint!(" {b:02x}");
+                        }
+                        eprintln!();
                         return Err(self.unimpl(op.into(), "FF group (reg=7)"));
                     }
                 }
@@ -2450,12 +2503,7 @@ impl CpuBackend for Interpreter {
             0x8E => {
                 let m = self.decode_modrm_auto(bus, use_32addr);
                 let v = self.read_rm16(bus, &m);
-                if self.regs.protected_mode() {
-                    self.load_segment(bus, m.reg, v)?;
-                } else {
-                    self.regs.set_sreg(m.reg, v);
-                    self.regs.seg_cache_mut(m.reg).valid = false;
-                }
+                self.load_seg(bus, m.reg, v)?;
             }
             0x8F => {
                 // POP r/m (reg field 0). Other reg values are VEX prefixes
@@ -2746,7 +2794,7 @@ impl CpuBackend for Interpreter {
                             0xB5 => 5, // GS
                             _ => unreachable!(),
                         };
-                        self.regs.set_sreg(sreg, sel);
+                        self.load_seg(bus, sreg, sel)?;
                         if osize == 4 {
                             self.regs.set_gpr32(m.reg, offset_val);
                         } else {
@@ -2766,7 +2814,7 @@ impl CpuBackend for Interpreter {
                     0xA1 => {
                         // POP FS
                         let v = if osize == 4 { self.pop32(bus) as u16 } else { self.pop16(bus) };
-                        self.regs.seg.fs = v;
+                        self.load_seg(bus, 4, v)?;
                     }
                     0xA8 => {
                         // PUSH GS
@@ -2779,7 +2827,7 @@ impl CpuBackend for Interpreter {
                     0xA9 => {
                         // POP GS
                         let v = if osize == 4 { self.pop32(bus) as u16 } else { self.pop16(bus) };
-                        self.regs.seg.gs = v;
+                        self.load_seg(bus, 5, v)?;
                     }
 
                     // ---- IMUL r, r/m, imm (0x0F 0x69/0x6B) ----
@@ -3165,16 +3213,38 @@ impl Interpreter {
             if bios.borrow_mut().handle_int(n, bus, pio, &mut self.regs) {
                 // The BIOS handler handled the interrupt in Rust. It modifies
                 // registers directly (AX, CF, etc.) and execution continues
-                // at the instruction after the INT. No stack frame is pushed
-                // or popped — the handler is a "call" not a "trap".
+                // at the instruction after the INT.
                 //
-                // Note: ISOLINUX's bounce code sets up its own stack frame
-                // and expects the INT to push flags/CS/IP. This mismatch
-                // causes issues. The proper fix is to have the BIOS handler
-                // called via the IVT (push frame, call, IRET), but that
-                // requires the handler to be in guest memory. For now, the
-                // bounce code issue is worked around by ISOLINUX's own
-                // stack management.
+                // However, real-mode code (like ISOLINUX's bounce code) expects
+                // INT to push a frame (flags, CS, IP) onto the stack, and the
+                // BIOS handler's IRET to pop it. Without this push/pop, the
+                // bounce code's RET far reads from the wrong stack position.
+                //
+                // Fix: simulate the INT push + IRET pop around the handler.
+                // Push the frame BEFORE the handler runs, pop it AFTER.
+                // The handler modifies regs.rflags (e.g. CF for errors), so
+                // we keep the handler's flags rather than the pre-INT flags.
+                if !self.regs.protected_mode() {
+                    // Real mode: push flags(2), CS(2), IP(2) = 6 bytes
+                    let sp_before = self.regs.gpr16(4);
+                    self.push16(bus, self.regs.rflags as u16);
+                    self.push16(bus, self.regs.seg.cs);
+                    self.push16(bus, self.regs.rip as u16);
+                    // Pop IP, CS, flags — simulate IRET.
+                    let _ = self.pop16(bus); // IP
+                    let _ = self.pop16(bus); // CS
+                    let _ = self.pop16(bus); // flags
+                    let sp_after = self.regs.gpr16(4);
+                    eprintln!("INT {n:#04x}: push/pop frame, SP {sp_before:#06x}->{sp_after:#06x}");
+                } else {
+                    // Protected mode: push EFLAGS(4), CS(4), EIP(4) = 12 bytes
+                    self.push32(bus, self.regs.rflags as u32);
+                    self.push32(bus, self.regs.seg.cs as u32);
+                    self.push32(bus, self.regs.rip as u32);
+                    let _ = self.pop32(bus); // EIP
+                    let _ = self.pop32(bus); // CS
+                    let _ = self.pop32(bus); // EFLAGS
+                }
                 return Ok(());
             }
         }
@@ -3228,7 +3298,7 @@ impl Interpreter {
             let vec = n as u64 * 4;
             let new_ip = bus.read16(vec);
             let new_cs = bus.read16(vec + 2);
-            self.regs.set_sreg(1, new_cs);
+            self.load_seg(bus, 1, new_cs)?;
             self.regs.rip = new_ip as u64;
             self.regs.set_flag(IF, false);
             self.regs.set_flag(TF, false);
@@ -4952,5 +5022,383 @@ mod tests {
 
         assert!(cpu.regs.long_mode_active(), "should be in long mode");
         assert_eq!(cpu.regs.rax, 0x42, "RAX should be 0x42 after SYSCALL/SYSRET");
+    }
+
+    // ---- Subtle bug tests: segment cache, LSS, far CALL/RET, RM loads ----
+
+    /// Helper: write a GDT entry at a given offset in the bus.
+    fn write_gdt_entry_t(bus: &mut MockBus, addr: u64, base: u32, access: u8, flags: u8) {
+        bus.write16(addr, 0xFFFF);
+        bus.write16(addr + 2, (base & 0xFFFF) as u16);
+        bus.write8(addr + 4, ((base >> 16) & 0xFF) as u8);
+        bus.write8(addr + 5, access);
+        bus.write8(addr + 6, flags | 0x0F);
+        bus.write8(addr + 7, ((base >> 24) & 0xFF) as u8);
+    }
+
+    #[test]
+    fn load_seg_rm_sets_cache_base_to_seg_shifted_4() {
+        let bus = MockBus::new(0x100000);
+        let mut cpu = Interpreter::new();
+        // Real mode (CR0.PE = 0)
+        cpu.regs.cr0 = 0;
+        // Load DS=0x1234 in RM
+        cpu.load_seg(&bus, 3, 0x1234).unwrap();
+        assert_eq!(cpu.regs.seg.ds, 0x1234);
+        assert_eq!(cpu.regs.seg_cache.ds.base, 0x12340, "cache.base should be 0x1234 << 4");
+        assert!(!cpu.regs.seg_cache.ds.valid, "cache should be invalid in RM");
+        // Verify lin16 uses the cache base
+        assert_eq!(cpu.regs.lin16(3, 0x10), 0x12350);
+    }
+
+    #[test]
+    fn load_seg_pm_loads_from_gdt() {
+        let mut bus = MockBus::new(0x100000);
+        // GDT entry 2 at offset 16 (selector 0x10): base=0xABCD
+        write_gdt_entry_t(&mut bus, 16, 0xABCD, 0x92, 0xC0);
+        let mut cpu = Interpreter::new();
+        cpu.regs.cr0 = regs::CR0_PE;
+        cpu.regs.gdtr_base = 0;
+        cpu.regs.gdtr_limit = 23;
+        cpu.load_seg(&bus, 3, 0x10).unwrap();
+        assert_eq!(cpu.regs.seg.ds, 0x10);
+        assert_eq!(cpu.regs.seg_cache.ds.base, 0xABCD, "cache.base should be loaded from GDT");
+        assert!(cpu.regs.seg_cache.ds.valid, "cache should be valid in PM");
+    }
+
+    #[test]
+    fn segment_cache_pm_rm_pm_uses_rm_base() {
+        let mut bus = MockBus::new(0x100000);
+        // GDT entry 2 (selector 0x10): base=0x1000
+        write_gdt_entry_t(&mut bus, 16, 0x1000, 0x92, 0xC0);
+        let mut cpu = Interpreter::new();
+        cpu.regs.gdtr_base = 0;
+        cpu.regs.gdtr_limit = 23;
+
+        // 1. Enter PM, load DS from GDT (base=0x1000)
+        cpu.regs.cr0 = regs::CR0_PE;
+        cpu.load_seg(&bus, 3, 0x10).unwrap();
+        assert_eq!(cpu.regs.seg_cache.ds.base, 0x1000);
+        assert_eq!(cpu.regs.lin16(3, 0x100), 0x1100);
+
+        // 2. Switch to RM, load DS=0
+        cpu.regs.cr0 = 0;
+        cpu.load_seg(&bus, 3, 0).unwrap();
+        assert_eq!(cpu.regs.seg_cache.ds.base, 0, "RM load should set cache.base=0");
+
+        // 3. Switch back to PM without reloading DS
+        cpu.regs.cr0 = regs::CR0_PE;
+        // lin16 should use cache.base=0 (from RM load), not 0x1000 (stale)
+        assert_eq!(cpu.regs.lin16(3, 0x100), 0x100,
+            "after PM→RM→PM, lin16 should use cache.base from RM load (0), not stale PM base");
+    }
+
+    /// LSS in PM should load SS cache from the GDT (not just set the selector).
+    #[test]
+    fn lss_loads_ss_cache_in_pm() {
+        let mut bus = MockBus::new(0x200000);
+        // GDT: code (0x08), data (0x10), data with base=0x2000 (0x18)
+        write_gdt_entry_t(&mut bus, 8, 0, 0x9A, 0xC0);
+        write_gdt_entry_t(&mut bus, 16, 0, 0x92, 0xC0);
+        write_gdt_entry_t(&mut bus, 24, 0x2000, 0x92, 0xC0);
+        // GDT descriptor
+        bus.write16(0x8000, 31);
+        bus.write32(0x8002, 0);
+        // Far pointer at 0x1000: ESP=0x40000, SS=0x18
+        bus.write32(0x1000, 0x00040000);
+        bus.write16(0x1004, 0x0018);
+
+        // Enter PM with flat GDT, load DS=0x10
+        let mut cpu = Interpreter::new();
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.set_gpr16(4, 0x7C00);
+        cpu.regs.cr0 = regs::CR0_PE;
+        cpu.regs.gdtr_base = 0;
+        cpu.regs.gdtr_limit = 31;
+        // Load CS=0x08, DS=0x10, SS=0x10 from GDT
+        cpu.load_seg(&bus, 1, 0x08).unwrap();
+        cpu.load_seg(&bus, 3, 0x10).unwrap();
+        cpu.load_seg(&bus, 2, 0x10).unwrap();
+        cpu.regs.rip = 0x7C00;
+
+        // LSS ESP, [disp32=0x1000]: 0F B2 25 00 10 00 00
+        bus.write_bytes(0x7C00, &[0x0F, 0xB2, 0x25, 0x00, 0x10, 0x00, 0x00, 0xF4]);
+
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+        for _ in 0..100 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                Ok(StopReason::Hlt) => break,
+                Err(e) => panic!("CPU error: {e}"),
+            }
+        }
+
+        assert_eq!(cpu.regs.seg.ss, 0x18, "SS selector should be 0x18");
+        assert_eq!(cpu.regs.seg_cache.ss.base, 0x2000,
+            "SS cache base should be loaded from GDT (0x2000)");
+        assert!(cpu.regs.seg_cache.ss.valid, "SS cache should be valid");
+        assert_eq!(cpu.regs.gpr32(4), 0x00040000, "ESP should be loaded");
+    }
+
+    /// Far RET (0xCB) in PM should load CS cache from the GDT.
+    #[test]
+    fn far_ret_loads_cs_cache_in_pm() {
+        let mut bus = MockBus::new(0x200000);
+        write_gdt_entry_t(&mut bus, 8, 0, 0x9A, 0xC0);
+        write_gdt_entry_t(&mut bus, 16, 0, 0x92, 0xC0);
+        bus.write16(0x8000, 23);
+        bus.write32(0x8002, 0);
+
+        let mut cpu = Interpreter::new();
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.set_gpr16(4, 0x7C00);
+        cpu.regs.cr0 = regs::CR0_PE;
+        cpu.regs.gdtr_base = 0;
+        cpu.regs.gdtr_limit = 23;
+        cpu.load_seg(&bus, 1, 0x08).unwrap();
+        cpu.load_seg(&bus, 3, 0x10).unwrap();
+        cpu.load_seg(&bus, 2, 0x10).unwrap();
+        cpu.regs.rip = 0x7C00;
+        // Set up stack with return address: CS=0x08, EIP=0x7D00
+        cpu.regs.set_gpr32(4, 0x100000);
+        bus.write32(0x100000, 0x00007D00); // EIP
+        bus.write32(0x100004, 0x00000008); // CS
+        // Code: RET FAR (0xCB) at 0x7C00; target at 0x7D00: MOV EAX, 0x42; HLT
+        bus.write_bytes(0x7C00, &[0xCB]);
+        bus.write_bytes(0x7D00, &[0xB8, 0x42, 0x00, 0x00, 0x00, 0xF4]);
+
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+        for _ in 0..100 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                Ok(StopReason::Hlt) => break,
+                Err(e) => panic!("CPU error: {e}"),
+            }
+        }
+
+        assert_eq!(cpu.regs.gpr32(0), 0x42, "should execute target code after RET FAR");
+        assert_eq!(cpu.regs.seg.cs, 0x08, "CS should be 0x08");
+        assert_eq!(cpu.regs.seg_cache.cs.base, 0, "CS cache should be loaded from GDT");
+        assert!(cpu.regs.seg_cache.cs.valid, "CS cache should be valid after RET FAR");
+    }
+
+    /// POP DS in PM should load the segment from the GDT.
+    #[test]
+    fn pop_ds_loads_cache_in_pm() {
+        let mut bus = MockBus::new(0x200000);
+        write_gdt_entry_t(&mut bus, 8, 0, 0x9A, 0xC0);
+        write_gdt_entry_t(&mut bus, 16, 0, 0x92, 0xC0);
+        // Entry 3 (selector 0x18): base=0x5000
+        write_gdt_entry_t(&mut bus, 24, 0x5000, 0x92, 0xC0);
+        bus.write16(0x8000, 31);
+        bus.write32(0x8002, 0);
+        // Write test value at 0x5100
+        bus.write32(0x5100, 0xCAFEBABE);
+
+        let mut cpu = Interpreter::new();
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.cr0 = regs::CR0_PE;
+        cpu.regs.gdtr_base = 0;
+        cpu.regs.gdtr_limit = 31;
+        cpu.load_seg(&bus, 1, 0x08).unwrap();
+        cpu.load_seg(&bus, 3, 0x10).unwrap();
+        cpu.load_seg(&bus, 2, 0x10).unwrap();
+        cpu.regs.set_gpr32(4, 0x100000);
+        cpu.regs.rip = 0x7C00;
+
+        // Stack: push selector 0x18, then POP DS, then MOV EAX, [0x100]; HLT
+        bus.write32(0x100000 - 4, 0x00000018); // selector on stack
+        // Code: POP DS (1F); MOV EAX, [disp32=0x100] (8B 05 00 01 00 00); HLT
+        bus.write_bytes(0x7C00, &[0x1F, 0x8B, 0x05, 0x00, 0x01, 0x00, 0x00, 0xF4]);
+        // Adjust ESP to point to the selector
+        cpu.regs.set_gpr32(4, 0x100000 - 4);
+
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+        for _ in 0..100 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                Ok(StopReason::Hlt) => break,
+                Err(e) => panic!("CPU error: {e}"),
+            }
+        }
+
+        assert_eq!(cpu.regs.seg.ds, 0x18, "DS should be 0x18 after POP DS");
+        assert_eq!(cpu.regs.seg_cache.ds.base, 0x5000,
+            "DS cache should be loaded from GDT (base=0x5000)");
+        assert!(cpu.regs.seg_cache.ds.valid, "DS cache should be valid");
+        assert_eq!(cpu.regs.gpr32(0), 0xCAFEBABE,
+            "should read from DS.base + 0x100 = 0x5100");
+    }
+
+    /// MOV DS, AX in RM should update cache.base (not leave it stale).
+    #[test]
+    fn mov_ds_in_rm_updates_cache_base() {
+        let mut bus = MockBus::new(0x100000);
+        let mut cpu = Interpreter::new();
+        // Simulate: PM loaded DS with base=0x1000, then switch to RM
+        cpu.regs.cr0 = 0; // RM
+        cpu.regs.seg.ds = 0x1000; // stale selector
+        cpu.regs.seg_cache.ds.base = 0x1000; // stale base from PM
+        cpu.regs.seg_cache.ds.valid = true;
+
+        // Execute MOV DS, AX where AX=0 in RM
+        // B8 00 00: MOV AX, 0; 8E D8: MOV DS, AX; F4: HLT
+        bus.write_bytes(0x7C00, &[0xB8, 0x00, 0x00, 0x8E, 0xD8, 0xF4]);
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.set_gpr16(4, 0x7000);
+
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+        for _ in 0..100 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                Ok(StopReason::Hlt) => break,
+                Err(e) => panic!("CPU error: {e}"),
+            }
+        }
+
+        assert_eq!(cpu.regs.seg.ds, 0, "DS should be 0");
+        assert_eq!(cpu.regs.seg_cache.ds.base, 0,
+            "cache.base should be 0 (from RM load), not 0x1000 (stale)");
+        // Verify: if we switch to PM, lin16 should use cache.base=0
+        cpu.regs.cr0 = regs::CR0_PE;
+        assert_eq!(cpu.regs.lin16(3, 0x100), 0x100,
+            "after PM switch, lin16 should use cache.base=0 from RM load");
+    }
+
+    /// FF /5 (JMP far m16:32) should not double-decode the ModR/M byte.
+    #[test]
+    fn ff5_jmp_far_no_double_decode() {
+        let mut bus = MockBus::new(0x200000);
+        write_gdt_entry_t(&mut bus, 8, 0, 0x9A, 0xC0);
+        write_gdt_entry_t(&mut bus, 16, 0, 0x92, 0xC0);
+        write_gdt_entry_t(&mut bus, 24, 0, 0x9A, 0xC0);
+        bus.write16(0x8000, 31);
+        bus.write32(0x8002, 0);
+
+        // Far pointer at 0x1000: EIP=0x7D00, CS=0x18
+        bus.write32(0x1000, 0x00007D00);
+        bus.write16(0x1004, 0x0018);
+        // Target at 0x7D00: MOV EAX, 0x77; HLT
+        bus.write_bytes(0x7D00, &[0xB8, 0x77, 0x00, 0x00, 0x00, 0xF4]);
+
+        let mut cpu = Interpreter::new();
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.set_gpr16(4, 0x7C00);
+        cpu.regs.cr0 = regs::CR0_PE;
+        cpu.regs.gdtr_base = 0;
+        cpu.regs.gdtr_limit = 31;
+        cpu.load_seg(&bus, 1, 0x08).unwrap();
+        cpu.load_seg(&bus, 3, 0x10).unwrap();
+        cpu.load_seg(&bus, 2, 0x10).unwrap();
+        cpu.regs.rip = 0x7C00;
+
+        // FF 2D 00 10 00 00: JMP FAR [disp32=0x1000]
+        bus.write_bytes(0x7C00, &[0xFF, 0x2D, 0x00, 0x10, 0x00, 0x00]);
+
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+        for _ in 0..100 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                Ok(StopReason::Hlt) => break,
+                Err(e) => panic!("CPU error: {e}"),
+            }
+        }
+
+        assert_eq!(cpu.regs.gpr32(0), 0x77, "should reach target after JMP far");
+        assert_eq!(cpu.regs.seg.cs, 0x18, "CS should be 0x18");
+        assert_eq!(cpu.regs.seg_cache.cs.base, 0, "CS cache should be loaded from GDT");
+    }
+
+    /// Far CALL (0x9A) in PM should load CS from the GDT.
+    #[test]
+    fn far_call_loads_cs_cache_in_pm() {
+        let mut bus = MockBus::new(0x200000);
+        write_gdt_entry_t(&mut bus, 8, 0, 0x9A, 0xC0);
+        write_gdt_entry_t(&mut bus, 16, 0, 0x92, 0xC0);
+        write_gdt_entry_t(&mut bus, 24, 0, 0x9A, 0xC0);
+        bus.write16(0x8000, 31);
+        bus.write32(0x8002, 0);
+
+        // Subroutine at 0x7D00: MOV EAX, 0x99; RET FAR (0xCB)
+        bus.write_bytes(0x7D00, &[0xB8, 0x99, 0x00, 0x00, 0x00, 0xCB]);
+
+        let mut cpu = Interpreter::new();
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.set_gpr16(4, 0x7C00);
+        cpu.regs.cr0 = regs::CR0_PE;
+        cpu.regs.gdtr_base = 0;
+        cpu.regs.gdtr_limit = 31;
+        cpu.load_seg(&bus, 1, 0x08).unwrap();
+        cpu.load_seg(&bus, 3, 0x10).unwrap();
+        cpu.load_seg(&bus, 2, 0x10).unwrap();
+        cpu.regs.set_gpr32(4, 0x100000);
+        cpu.regs.rip = 0x7C00;
+
+        // 9A 00 7D 00 00 18 00: CALL FAR 0x18:0x7D00
+        // Then: MOV EBX, EAX (89 C3); HLT
+        bus.write_bytes(0x7C00, &[
+            0x9A, 0x00, 0x7D, 0x00, 0x00, 0x18, 0x00,
+            0x89, 0xC3, 0xF4,
+        ]);
+
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+        for _ in 0..100 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                Ok(StopReason::Hlt) => break,
+                Err(e) => panic!("CPU error: {e}"),
+            }
+        }
+
+        assert_eq!(cpu.regs.gpr32(3), 0x99, "subroutine should set EAX=0x99");
+        assert_eq!(cpu.regs.seg.cs, 0x08, "CS should be restored to 0x08 after RET FAR");
+        assert_eq!(cpu.regs.seg_cache.cs.base, 0, "CS cache should be loaded from GDT");
+    }
+
+    /// INT in RM should update CS cache.base (not just set the selector).
+    #[test]
+    fn int_in_rm_updates_cs_cache_base() {
+        let mut bus = MockBus::new(0x100000);
+        // IVT entry for vector 0x10: IP=0x7D00, CS=0x0100
+        bus.write16(0x40, 0x7D00);
+        bus.write16(0x42, 0x0100);
+        // Handler at 0x0100:0x7D00 = 0x1000 + 0x7D00 = 0x8D00:
+        // MOV AL, 0x42; IRET
+        bus.write_bytes(0x8D00, &[0xB0, 0x42, 0xCF]);
+        // Main: MOV AL, 0; INT 0x10; HLT
+        bus.write_bytes(0x7C00, &[0xB0, 0x00, 0xCD, 0x10, 0xF4]);
+
+        let mut cpu = Interpreter::new();
+        cpu.regs.seg.cs = 0;
+        cpu.regs.rip = 0x7C00;
+        cpu.regs.set_gpr16(4, 0x7000);
+
+        let mut clock = VirtualClock::new();
+        let mut pio = NopPioBus;
+        for _ in 0..100 {
+            match cpu.step(&mut bus, &mut pio, &mut clock) {
+                Ok(StopReason::Done) => {}
+                Ok(StopReason::Hlt) => break,
+                Err(e) => panic!("CPU error: {e}"),
+            }
+        }
+
+        assert_eq!(cpu.regs.gpr8(0), 0x42, "handler should set AL=0x42");
+        // After IRET, CS should be restored to 0. The CS cache should have
+        // base=0 (from the IRET's load_seg in RM with CS=0).
+        assert_eq!(cpu.regs.seg_cache.cs.base, 0,
+            "CS cache base should be 0 after INT/IRET in RM");
     }
 }
