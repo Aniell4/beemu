@@ -410,6 +410,14 @@ fn main() {
                     errored = true;
                     break;
                 }
+                // Trace the checksum comparison at 0x85DF (ES: CMP EAX, [0x3ADC])
+                if rip_before == 0x85DF && cs_before == 0x0000 {
+                    let es_base: u64 = if cpu.regs().protected_mode() { cpu.regs().seg_cache.es.base as u64 } else { (cpu.regs().seg.es as u64) << 4 };
+                    let cmp_addr = es_base + 0x3ADC;
+                    let expected = beemu_mem::Bus::read32(&bus, cmp_addr);
+                    let actual = cpu.regs().gpr32(0);
+                    eprintln!("CHECKSUM CMP: EAX={actual:#010x} vs [ES:0x3ADC]={expected:#010x} (phys={cmp_addr:#010x}) CX={}", cpu.regs().gpr16(1));
+                }
 
                 match cpu.step(&mut bus, &mut pio, &mut clock) {
                     Ok(StopReason::Done) => {

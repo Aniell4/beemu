@@ -501,6 +501,9 @@ impl Interpreter {
     }
     fn write_mem32_32(&mut self, bus: &mut dyn Bus, seg: u8, off: u64, v: u32) {
         let lin = self.regs.lin64(seg, off);
+        if lin == 0x3ACC || lin == 0x3ADC || lin == 0x103ADC {
+            eprintln!("W32 [{lin:#010x}]={v:#010x} seg={seg} off={off:#010x} rip={:#018x}", self.regs.rip);
+        }
         let phys = self.translate(bus, lin, true);
         if self.page_fault.is_some() { return; }
         bus.write32(phys, v);
@@ -2001,7 +2004,14 @@ impl CpuBackend for Interpreter {
             }
             0xE6 => {
                 let port = self.fetch8(bus) as u16;
-                pio.pio_write8(port, self.regs.gpr8(0));
+                let val = self.regs.gpr8(0);
+                if port == 0x92 && val & 2 != 0 {
+                    eprintln!("OUT 0x92, {val:#04x} — FAST RESET requested at rip={:#018x}", self.regs.rip);
+                }
+                if port == 0x80 {
+                    // POST code — log only when tracing
+                }
+                pio.pio_write8(port, val);
             }
             0xE7 => {
                 let port = self.fetch8(bus) as u16;
