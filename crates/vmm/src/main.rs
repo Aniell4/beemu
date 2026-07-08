@@ -195,6 +195,17 @@ fn main() {
         let load_len = boot_code.len().min(0x8000); // cap at 32KB
         bus.load_ram(MBR_LOAD, &boot_code[..load_len]);
 
+        // Populate the real-mode IVT with dummy BIOS handler addresses.
+        // ISOLINUX reads the IVT to build its BIOS dispatch table. Our
+        // BiosHandler intercepts INTs before the CPU reaches the handler,
+        // so the IVT entries just need to be non-zero. We point them all
+        // to 0xF000:0x0000 (a typical BIOS ROM address).
+        let ivt_entry = [0x00u8, 0x00, 0x00, 0xF0]; // IP=0x0000, CS=0xF000
+        for vec in 0..256u32 {
+            let addr = vec * 4;
+            bus.load_ram(addr as u64, &ivt_entry);
+        }
+
         // Set real-mode entry state (BIOS standard).
         cpu.regs.seg.cs = 0;
         cpu.regs.rip = MBR_LOAD;
@@ -373,43 +384,27 @@ fn main() {
 
                 let cs_before = cpu.regs().seg.cs;
                 let rip_before = cpu.regs().rip;
-                // Targeted trace: log instructions 499780-499790
-                if (499778..=499792).contains(&instructions) {
+                // Trace first 500 instructions after ISOLINUX core loads
+                if (492945..=492955).contains(&instructions) {
                     let cs_base: u64 = if cpu.regs().protected_mode() {
                         cpu.regs().seg_cache.cs.base as u64
                     } else {
                         (cpu.regs().seg.cs as u64) << 4
                     };
                     let phys = cs_base + rip_before;
-                    let b0 = beemu_mem::Bus::read8(&bus, phys);
-                    let b1 = beemu_mem::Bus::read8(&bus, phys + 1);
-                    let b2 = beemu_mem::Bus::read8(&bus, phys + 2);
-                    let b3 = beemu_mem::Bus::read8(&bus, phys + 3);
-                    let b4 = beemu_mem::Bus::read8(&bus, phys + 4);
-                    let b5 = beemu_mem::Bus::read8(&bus, phys + 5);
-                    eprintln!("TARGET {instructions}: rip={rip_before:#018x} phys={phys:#010x} bytes={b0:02x} {b1:02x} {b2:02x} {b3:02x} {b4:02x} {b5:02x} cs={:#06x} sp={:#06x} bp={:#06x} si={:#06x} di={:#06x} ax={:#06x} bx={:#06x} flags={:#06x}",
-                        cpu.regs().seg.cs, cpu.regs().gpr16(4), cpu.regs().gpr16(5),
-                        cpu.regs().gpr16(6), cpu.regs().gpr16(7), cpu.regs().gpr16(0), cpu.regs().gpr16(3),
-                        cpu.regs().rflags & 0xFFFF);
-                }
-                // Also trace instructions 492950-493000 (PM bounce setup)
-                if (492940..=492970).contains(&instructions) {
-                    let cs_base: u64 = if cpu.regs().protected_mode() {
-                        cpu.regs().seg_cache.cs.base as u64
-                    } else {
-                        (cpu.regs().seg.cs as u64) << 4
-                    };
-                    let phys = cs_base + rip_before;
-                    let b0 = beemu_mem::Bus::read8(&bus, phys);
-                    let b1 = beemu_mem::Bus::read8(&bus, phys + 1);
-                    let b2 = beemu_mem::Bus::read8(&bus, phys + 2);
-                    let b3 = beemu_mem::Bus::read8(&bus, phys + 3);
-                    let es_base: u64 = if cpu.regs().protected_mode() { cpu.regs().seg_cache.es.base as u64 } else { (cpu.regs().seg.es as u64) << 4 };
-                    let ds_base: u64 = if cpu.regs().protected_mode() { cpu.regs().seg_cache.ds.base as u64 } else { (cpu.regs().seg.ds as u64) << 4 };
-                    eprintln!("PMSETUP {instructions}: rip={rip_before:#018x} phys={phys:#010x} bytes={b0:02x} {b1:02x} {b2:02x} {b3:02x} cs={:#06x} esp={:#010x} ebx={:#010x} eax={:#010x} ecx={:#010x} esi={:#010x} edi={:#010x} es_base={:#010x} ds_base={:#010x} cr0={:#010x} ss={:#06x}",
-                        cpu.regs().seg.cs, cpu.regs().rsp, cpu.regs().gpr32(3),
-                        cpu.regs().gpr32(0), cpu.regs().gpr32(1), cpu.regs().gpr32(6), cpu.regs().gpr32(7),
-                        es_base, ds_base, cpu.regs().cr0, cpu.regs().seg.ss);
+                    let b = [
+                        beemu_mem::Bus::read8(&bus, phys),
+                        beemu_mem::Bus::read8(&bus, phys+1),
+                        beemu_mem::Bus::read8(&bus, phys+2),
+                        beemu_mem::Bus::read8(&bus, phys+3),
+                        beemu_mem::Bus::read8(&bus, phys+4),
+                        beemu_mem::Bus::read8(&bus, phys+5),
+                        beemu_mem::Bus::read8(&bus, phys+6),
+                        beemu_mem::Bus::read8(&bus, phys+7),
+                    ];
+                    eprintln!("FPTABLE {instructions}: rip={rip_before:#018x} phys={phys:#010x} bytes={:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} eax={:#010x} ebx={:#010x} esp={:#010x}",
+                        b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],
+                        cpu.regs().gpr32(0), cpu.regs().gpr32(3), cpu.regs().rsp);
                 }
 
                 match cpu.step(&mut bus, &mut pio, &mut clock) {

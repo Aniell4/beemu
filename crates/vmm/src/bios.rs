@@ -570,13 +570,19 @@ fn handle_int13(svc: &BiosServices, bus: &mut dyn Bus, regs: &mut Regs) -> bool 
             let disk_off = lba as usize * sector_size;
             let read_len = sector_count as usize * sector_size;
 
+            eprintln!("INT13/42: drv={:#04x} lba={} count={} sec_size={} off={} len={} buf={:#06x}:{:#06x}",
+                dl, lba, sector_count, sector_size, disk_off, read_len, buf_seg, buf_off);
+
             if let Some(disk) = &svc.disk {
                 let buf_base = (buf_seg as u64) << 4;
                 let buf_addr = buf_base + buf_off as u64;
 
+                eprintln!("  buf_phys={:#010x} disk_len={} disk_off+read_len={}",
+                    buf_addr, disk.len(), disk_off + read_len);
+
                 if disk_off + read_len > disk.len() {
-                    // Read past end of disk — fill with zeros for partial reads.
                     let available = disk.len().saturating_sub(disk_off);
+                    eprintln!("  WARNING: read past end! available={} of {}", available, read_len);
                     for i in 0..available {
                         bus.write8(buf_addr + i as u64, disk[disk_off + i]);
                     }
@@ -586,6 +592,19 @@ fn handle_int13(svc: &BiosServices, bus: &mut dyn Bus, regs: &mut Regs) -> bool 
                 } else {
                     for i in 0..read_len {
                         bus.write8(buf_addr + i as u64, disk[disk_off + i]);
+                    }
+                    // Verify: read back first 16 bytes and compare with ISO
+                    let mut ok = true;
+                    for i in 0..16.min(read_len) {
+                        let ram_byte = bus.read8(buf_addr + i as u64);
+                        let iso_byte = disk[disk_off + i];
+                        if ram_byte != iso_byte {
+                            ok = false;
+                            eprintln!("  MISMATCH at offset {}: RAM={:#04x} ISO={:#04x}", i, ram_byte, iso_byte);
+                        }
+                    }
+                    if ok {
+                        eprintln!("  VERIFY OK: first 16 bytes match ISO");
                     }
                 }
 
