@@ -35,7 +35,7 @@ pub struct Interpreter {
     /// Only valid in 64-bit mode. Bits: W(3) R(2) X(1) B(0).
     rex: u8,
     bios: Option<Rc<RefCell<dyn BiosHandler>>>,
-    tlb: Tlb,
+    pub tlb: Tlb,
     page_fault: Option<(u64, u32)>,
 }
 

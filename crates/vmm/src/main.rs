@@ -116,9 +116,10 @@ fn main() {
     pio.register(0x3F6, 1, ide.clone());
 
     // A20 gate / System Control port A (port 0x92).
-    // Uses a shared Cell<bool> for the A20 enabled state.
+    // Uses shared Cell<bool> for A20 state and reset request.
     let a20_state: Rc<Cell<bool>> = Rc::new(Cell::new(true)); // A20 enabled by BIOS
     let a20_port: Rc<RefCell<A20Port>> = Rc::new(RefCell::new(A20Port::new(a20_state.clone())));
+    let reset_requested = a20_port.borrow().reset_requested.clone();
     pio.register(0x92, 1, a20_port.clone());
 
     // LAPIC (MMIO at 0xFEE00000).
@@ -135,11 +136,12 @@ fn main() {
 
     // Set up the CPU and load the boot sector.
     let mut cpu = Interpreter::new();
+    let is_iso;
 
     if booting_disk {
         // Detect ISO 9660 images (El Torito boot) vs raw disk images.
         let disk_file = std::fs::read(disk_path.unwrap()).unwrap();
-        let is_iso = disk_file.len() >= 0x8801
+        is_iso = disk_file.len() >= 0x8801
             && &disk_file[0x8001..0x8006] == b"CD001";
 
         let boot_code: Vec<u8> = if is_iso {
@@ -233,6 +235,7 @@ fn main() {
         // DL = boot drive number (0x80 for first disk, 0xE0 for CD).
         cpu.regs.set_gpr8(2, if is_iso { 0xE0 } else { 0x80 });
     } else {
+        is_iso = false;
         // Boot the built-in Phase 3 kernel.
         assert!(PHASE3_MBR.len() == 512, "built-in MBR must be 512 bytes");
         bus.load_ram(MBR_LOAD, PHASE3_MBR);
@@ -403,25 +406,7 @@ fn main() {
                 let rip_before = cpu.regs().rip;
                 // Detect reboot: RIP=0x7C00 and CS=0x0000 means ISOLINUX restarted
                 if rip_before == 0x7C00 && cs_before == 0x0000 && instructions > 100000 {
-                    eprintln!("=== REBOOT DETECTED at instruction {instructions} ===");
-                    eprintln!("=== LAST 200 INSTRUCTIONS BEFORE REBOOT ===");
-                    for line in trace_buf.borrow().iter().rev().take(200) {
-                        eprintln!("  {line}");
-                    }
-                    eprintln!("=== END REBOOT TRACE ===");
-                    errored = true;
-                    break;
-                }
-                // Also detect ISOLINUX banner loop: if we see the same RIP
-                // pattern 5 times, we're stuck. Detect by checking if RIP
-                // returns to a known ISOLINUX entry point.
-                if instructions > 500000 && rip_before == 0x89A8 && cs_before == 0x0020 {
-                    eprintln!("=== ISOLINUX RESTART LOOP at instruction {instructions} ===");
-                    eprintln!("=== LAST 200 INSTRUCTIONS ===");
-                    for line in trace_buf.borrow().iter().rev().take(200) {
-                        eprintln!("  {line}");
-                    }
-                    eprintln!("=== END TRACE ===");
+                    eprintln!("=== REBOOT at instruction {instructions} (natural reset) ===");
                     errored = true;
                     break;
                 }
@@ -467,6 +452,46 @@ fn main() {
                         break;
                     }
                 }
+            }
+        }
+
+        // 2b. Handle fast reset via port 0x92.
+        if reset_requested.get() {
+            reset_requested.set(false);
+            eprintln!("beemu: fast reset — reinitializing CPU to real mode");
+            // Reset CPU to real mode entry state (BIOS reset vector).
+            // RAM contents are preserved (ISOLINUX relies on this —
+            // ldlinux.c32 stays loaded in high memory after reset).
+            cpu.regs.cr0 = 0;
+            cpu.regs.efer = 0;
+            cpu.regs.seg.cs = 0;
+            cpu.regs.rip = MBR_LOAD;
+            cpu.regs.seg.ds = 0;
+            cpu.regs.seg.es = 0;
+            cpu.regs.seg.ss = 0;
+            cpu.regs.set_gpr16(4, 0x7C00); // SP
+            cpu.regs.set_gpr8(2, if is_iso { 0xE0 } else { 0x80 }); // DL
+            cpu.regs.rflags = 0x0002;
+            cpu.regs.set_flag(beemu_cpu::regs::IF, true);
+            cpu.regs.a20_enabled = true;
+            cpu.tlb.flush();
+            // Invalidate all segment caches.
+            for i in 0..6u8 {
+                cpu.regs.seg_cache_mut(i).valid = false;
+            }
+            halted = false;
+            // Re-populate IVT stubs (they might have been overwritten).
+            for vec in 0..256u32 {
+                let stub_ip = (vec * 4) as u16;
+                let ivt_entry = [
+                    (stub_ip & 0xFF) as u8,
+                    (stub_ip >> 8) as u8,
+                    0x00, 0xF0,
+                ];
+                bus.load_ram((vec * 4) as u64, &ivt_entry);
+                let stub_phys = 0xF0000u64 + stub_ip as u64;
+                let stub_code = [0xCD, vec as u8, 0xCF];
+                bus.load_ram(stub_phys, &stub_code);
             }
         }
 
@@ -529,16 +554,21 @@ fn main() {
     );
 }
 
-/// System Control port A (port 0x92): A20 gate control.
-/// Bit 0 = A20 enable. Bit 1 = fast reset (ignored).
+/// System Control port A (port 0x92): A20 gate control + fast reset.
+/// Bit 0 = A20 enable. Bit 1 = fast reset (resets the CPU).
 struct A20Port {
     val: u8,
     a20_state: Rc<Cell<bool>>,
+    reset_requested: Rc<Cell<bool>>,
 }
 
 impl A20Port {
     fn new(a20_state: Rc<Cell<bool>>) -> Self {
-        Self { val: 0, a20_state }
+        Self {
+            val: 0,
+            a20_state,
+            reset_requested: Rc::new(Cell::new(false)),
+        }
     }
 }
 
@@ -549,8 +579,12 @@ impl beemu_mem::Pio for A20Port {
     fn pio_write(&mut self, _port: u16, _len: u8, val: u64) {
         let v = val as u8;
         let a20 = v & 1 != 0;
+        let reset = v & 2 != 0;
         self.val = v;
         self.a20_state.set(a20);
-        eprintln!("A20: {} (port 0x92 = {:#04x})", if a20 { "enabled" } else { "disabled" }, v);
+        if reset {
+            self.reset_requested.set(true);
+            eprintln!("A20: RESET requested (port 0x92 = {:#04x})", v);
+        }
     }
 }
