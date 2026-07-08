@@ -401,27 +401,29 @@ fn main() {
 
                 let cs_before = cpu.regs().seg.cs;
                 let rip_before = cpu.regs().rip;
-                // Trace first 500 instructions after ISOLINUX core loads
-                if (492945..=492955).contains(&instructions) {
-                    let cs_base: u64 = if cpu.regs().protected_mode() {
-                        cpu.regs().seg_cache.cs.base as u64
-                    } else {
-                        (cpu.regs().seg.cs as u64) << 4
-                    };
-                    let phys = cs_base + rip_before;
-                    let b = [
-                        beemu_mem::Bus::read8(&bus, phys),
-                        beemu_mem::Bus::read8(&bus, phys+1),
-                        beemu_mem::Bus::read8(&bus, phys+2),
-                        beemu_mem::Bus::read8(&bus, phys+3),
-                        beemu_mem::Bus::read8(&bus, phys+4),
-                        beemu_mem::Bus::read8(&bus, phys+5),
-                        beemu_mem::Bus::read8(&bus, phys+6),
-                        beemu_mem::Bus::read8(&bus, phys+7),
-                    ];
-                    eprintln!("FPTABLE {instructions}: rip={rip_before:#018x} phys={phys:#010x} bytes={:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} eax={:#010x} ebx={:#010x} esp={:#010x}",
-                        b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],
-                        cpu.regs().gpr32(0), cpu.regs().gpr32(3), cpu.regs().rsp);
+                // Detect reboot: RIP=0x7C00 and CS=0x0000 means ISOLINUX restarted
+                if rip_before == 0x7C00 && cs_before == 0x0000 && instructions > 100000 {
+                    eprintln!("=== REBOOT DETECTED at instruction {instructions} ===");
+                    eprintln!("=== LAST 200 INSTRUCTIONS BEFORE REBOOT ===");
+                    for line in trace_buf.borrow().iter().rev().take(200) {
+                        eprintln!("  {line}");
+                    }
+                    eprintln!("=== END REBOOT TRACE ===");
+                    errored = true;
+                    break;
+                }
+                // Also detect ISOLINUX banner loop: if we see the same RIP
+                // pattern 5 times, we're stuck. Detect by checking if RIP
+                // returns to a known ISOLINUX entry point.
+                if instructions > 500000 && rip_before == 0x89A8 && cs_before == 0x0020 {
+                    eprintln!("=== ISOLINUX RESTART LOOP at instruction {instructions} ===");
+                    eprintln!("=== LAST 200 INSTRUCTIONS ===");
+                    for line in trace_buf.borrow().iter().rev().take(200) {
+                        eprintln!("  {line}");
+                    }
+                    eprintln!("=== END TRACE ===");
+                    errored = true;
+                    break;
                 }
 
                 match cpu.step(&mut bus, &mut pio, &mut clock) {
