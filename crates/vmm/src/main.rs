@@ -8,7 +8,7 @@
 
 mod bios;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::env;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -30,9 +30,9 @@ const PHASE3_MBR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/phase3.bin")
 const MBR_LOAD: u64 = 0x7C00;
 
 /// Safety cap per batch of instructions before yielding to the event loop.
-const BATCH_SIZE: u64 = 50_000;
+const BATCH_SIZE: u64 = 500_000;
 /// Safety cap so a runaway guest can't loop forever.
-const MAX_INSTRUCTIONS: u64 = 1_000_000_000;
+const MAX_INSTRUCTIONS: u64 = 10_000_000_000;
 /// Target frame rate for display updates.
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
@@ -114,6 +114,12 @@ fn main() {
     };
     pio.register(0x1F0, 8, ide.clone());
     pio.register(0x3F6, 1, ide.clone());
+
+    // A20 gate / System Control port A (port 0x92).
+    // Uses a shared Cell<bool> for the A20 enabled state.
+    let a20_state: Rc<Cell<bool>> = Rc::new(Cell::new(true)); // A20 enabled by BIOS
+    let a20_port: Rc<RefCell<A20Port>> = Rc::new(RefCell::new(A20Port::new(a20_state.clone())));
+    pio.register(0x92, 1, a20_port.clone());
 
     // LAPIC (MMIO at 0xFEE00000).
     let lapic: Rc<RefCell<Lapic>> = Rc::new(RefCell::new(Lapic::new()));
@@ -287,6 +293,8 @@ fn main() {
         }
 
         // 2. Execute a batch of instructions.
+        // Sync A20 state from the shared Cell to the CPU.
+        cpu.regs.a20_enabled = a20_state.get();
         if !halted {
             for _ in 0..BATCH_SIZE {
                 if instructions >= MAX_INSTRUCTIONS {
@@ -388,4 +396,30 @@ fn main() {
         clock.tsc(),
         cpu.regs().rip
     );
+}
+
+/// System Control port A (port 0x92): A20 gate control.
+/// Bit 0 = A20 enable. Bit 1 = fast reset (ignored).
+struct A20Port {
+    val: u8,
+    a20_state: Rc<Cell<bool>>,
+}
+
+impl A20Port {
+    fn new(a20_state: Rc<Cell<bool>>) -> Self {
+        Self { val: 0, a20_state }
+    }
+}
+
+impl beemu_mem::Pio for A20Port {
+    fn pio_read(&mut self, _port: u16, _len: u8) -> u64 {
+        self.val as u64
+    }
+    fn pio_write(&mut self, _port: u16, _len: u8, val: u64) {
+        let v = val as u8;
+        let a20 = v & 1 != 0;
+        self.val = v;
+        self.a20_state.set(a20);
+        eprintln!("A20: {} (port 0x92 = {:#04x})", if a20 { "enabled" } else { "disabled" }, v);
+    }
 }

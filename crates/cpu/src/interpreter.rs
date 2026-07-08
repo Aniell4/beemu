@@ -392,7 +392,16 @@ impl Interpreter {
 
     // ---- control flow (real mode: IP is 16-bit, wrap at 16 bits) ----
     fn rel_jump(&mut self, rel: i16) {
-        self.regs.rip = (self.regs.rip as u16).wrapping_add(rel as u16) as u64;
+        // In 16-bit mode, RIP wraps at 16 bits. In 32-bit mode, at 32 bits.
+        // In 64-bit mode, at 64 bits (no wrap).
+        if self.regs.long_mode_active() {
+            self.regs.rip = self.regs.rip.wrapping_add(rel as u64);
+        } else if self.regs.protected_mode() && self.regs.seg_cache(1).flags & 0x04 != 0 {
+            // 32-bit mode (D/B bit set)
+            self.regs.rip = (self.regs.rip as u32).wrapping_add(rel as u32) as u64;
+        } else {
+            self.regs.rip = (self.regs.rip as u16).wrapping_add(rel as u16) as u64;
+        }
     }
 
     // ---- memory access via the bus (all go through translate for paging) ----
@@ -1571,6 +1580,9 @@ impl CpuBackend for Interpreter {
                 }
             }
 
+            // ---- FWAIT (0x9B): wait for FPU — no-op in our emulator ----
+            0x9B => { /* FWAIT */ }
+
             // ---- CALL far ptr16:16/32 (0x9A) ----
             0x9A => {
                 if osize == 4 {
@@ -1802,6 +1814,24 @@ impl CpuBackend for Interpreter {
                 }
             }
 
+            // ---- RET far imm16 / RET far (0xCA / 0xCB) ----
+            0xCA => {
+                // RET far imm16: pop IP, CS, then add imm16 to SP.
+                let imm = self.fetch16(bus);
+                if osize == 4 {
+                    let ip = self.pop32(bus);
+                    let cs = self.pop32(bus) as u16;
+                    self.regs.set_sreg(1, cs);
+                    self.regs.rip = ip as u64;
+                    self.regs.set_gpr32(4, self.regs.gpr32(4).wrapping_add(imm as u32));
+                } else {
+                    let ip = self.pop16(bus);
+                    let cs = self.pop16(bus);
+                    self.regs.set_sreg(1, cs);
+                    self.regs.rip = ip as u64;
+                    self.regs.set_gpr16(4, self.regs.gpr16(4).wrapping_add(imm));
+                }
+            }
             // ---- RET far (0xCB) ----
             0xCB => {
                 // Intersegment return: pop IP, CS.
@@ -2138,6 +2168,13 @@ impl CpuBackend for Interpreter {
                 } else {
                     self.regs.set_flag(ZF, false);
                 }
+            }
+
+            // ---- SALC (0xD6): set AL = 0xFF if CF, else 0x00 ----
+            // Undocumented but widely supported x86 instruction.
+            0xD6 => {
+                let al = if self.regs.get_flag(CF) { 0xFF } else { 0x00 };
+                self.regs.set_gpr8(0, al);
             }
 
             // ---- AAM/AAD (0xD4/0xD5) ----

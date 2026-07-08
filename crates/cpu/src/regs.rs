@@ -192,6 +192,9 @@ pub struct Regs {
     pub fs_base: u64,
     /// GS base (for 64-bit GS segment base addressing).
     pub gs_base: u64,
+    /// A20 gate enabled flag. When false, real-mode addresses wrap at 1MB.
+    /// Enabled by the guest via port 0x92 or 8042 commands.
+    pub a20_enabled: bool,
 }
 
 impl Default for Regs {
@@ -214,6 +217,7 @@ impl Default for Regs {
             apic_base: 0xFEE00000,
             sysenter_cs: 0, sysenter_esp: 0, sysenter_eip: 0,
             fs_base: 0, gs_base: 0,
+            a20_enabled: true, // BIOS enables A20 during POST
         };
         r.set_flag(IF, true);
         r
@@ -354,15 +358,14 @@ impl Regs {
     /// mode and 16-bit for real mode.
     pub fn lin16(&self, seg: u8, off: u16) -> u64 {
         // Use the segment cache base if it's valid (loaded from a descriptor).
-        // In real mode without a valid cache, use seg << 4 with 20-bit wrap
-        // (A20 gate emulation — real mode wraps at 1MB).
+        // In real mode without a valid cache, use seg << 4.
+        // A20 gate: when disabled, addresses wrap at 1MB (20-bit bus).
         let cache = self.seg_cache(seg);
         if cache.valid {
             (cache.base.wrapping_add(off as u32)) as u64
         } else {
             let addr = ((self.sreg(seg) as u64) << 4) + off as u64;
-            // In real mode, addresses wrap at 1MB (20-bit address bus).
-            if !self.protected_mode() {
+            if !self.protected_mode() && !self.a20_enabled {
                 addr & 0xFFFFF
             } else {
                 addr
