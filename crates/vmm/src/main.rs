@@ -558,6 +558,11 @@ fn main() {
     // it is waiting for instead of sleeping through it.
     let realtime_idle = env::var("BEEMU_REALTIME").is_ok();
     let mut idle_skip = Duration::ZERO;
+    // How often the outer loop runs. Each pass takes a timestamp, ticks four
+    // devices and borrows several RefCells, so what matters is not its cost but
+    // how many instructions it is amortised over. Blocks end at control flow,
+    // so a JIT that returns here per block pays it far more often.
+    let mut loop_iters: u64 = 0;
 
     // Initialize the PIC.
     {
@@ -1094,6 +1099,7 @@ fn main() {
             }
         }
 
+        loop_iters += 1;
         // 3. Tick timers. In deterministic mode (BEEMU_DET_TSC) the elapsed time
         // is derived from the retired-instruction count instead of wall-clock, so
         // interrupt timing — and thus the whole boot — replays identically. The
@@ -1101,8 +1107,17 @@ fn main() {
         // keeps timer ticks frequent enough without swamping the guest.
         let now = Instant::now();
         let elapsed_nanos = if det_tsc {
-            let d = instructions.saturating_sub(last_tick_instr);
+            // Guest time advances with the instructions the guest retires, so
+            // a faster emulator finishes the guest's own waits sooner instead
+            // of burning more spin iterations inside the same real second.
+            // A halted guest retires nothing, which would stop time and mean
+            // the timer meant to wake it never fires, so the idle skip is
+            // added here too — it is the only thing that moves while halted.
+            let d = instructions.saturating_sub(last_tick_instr)
+                * beemu_timing::det_rate()
+                + idle_skip.as_nanos() as u64;
             last_tick_instr = instructions;
+            idle_skip = Duration::ZERO;
             d
         } else {
             let elapsed =
@@ -1215,6 +1230,10 @@ fn main() {
                 "beemu: rollback points taken for {} of {total} instructions ({:.1}%)",
                 cpu.snapshots_taken,
                 cpu.snapshots_taken as f64 * 100.0 / total as f64
+            );
+            eprintln!(
+                "beemu: run loop {loop_iters} iterations for {total} instructions ({:.1} per iteration)",
+                total as f64 / loop_iters.max(1) as f64
             );
             if cpu.jit.enabled {
                 eprintln!(

@@ -61,6 +61,21 @@ pub struct VirtualClock {
     idle_skip: Duration,
 }
 
+/// Nanoseconds of guest time granted per retired instruction, from
+/// `BEEMU_DET_NS` (default 1, a ~1 GHz-equivalent).
+///
+/// This is the coupling between how fast the emulator is and how fast the
+/// guest's own waits finish. Under wall-clock timing there is none: a faster
+/// emulator simply spins more times inside the same real second, which is why
+/// making execution faster did not make the boot faster.
+pub fn det_rate() -> u64 {
+    use std::sync::OnceLock;
+    static R: OnceLock<u64> = OnceLock::new();
+    *R.get_or_init(|| {
+        std::env::var("BEEMU_DET_NS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1)
+    })
+}
+
 impl VirtualClock {
     pub fn new() -> Self {
         Self {
@@ -75,7 +90,7 @@ impl VirtualClock {
     /// Current virtual TSC value. Monotonic by construction.
     pub fn tsc(&self) -> u64 {
         if self.deterministic {
-            return self.instructions_retired.wrapping_mul(DET_CPI);
+            return self.instructions_retired.wrapping_mul(DET_CPI).wrapping_mul(det_rate());
         }
         let nanos = self.guest_elapsed().as_nanos();
         // u128 keeps the scaling exact and overflow-free.
