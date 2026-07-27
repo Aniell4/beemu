@@ -553,6 +553,11 @@ fn main() {
     cpu.set_bios_handler(Rc::new(RefCell::new(bios)));
 
     let mut clock = VirtualClock::new();
+    // Waiting out a halted guest in real time is what a boot actually spends
+    // its time on. Unless asked for real-time fidelity, hand the guest the time
+    // it is waiting for instead of sleeping through it.
+    let realtime_idle = env::var("BEEMU_REALTIME").is_ok();
+    let mut idle_skip = Duration::ZERO;
 
     // Initialize the PIC.
     {
@@ -1100,9 +1105,11 @@ fn main() {
             last_tick_instr = instructions;
             d
         } else {
-            let elapsed = now.duration_since(last_tick).saturating_sub(host_overhead);
+            let elapsed =
+                now.duration_since(last_tick).saturating_sub(host_overhead) + idle_skip;
             last_tick = now;
             host_overhead = Duration::ZERO;
+            idle_skip = Duration::ZERO;
             elapsed.as_nanos() as u64
         };
         pit.borrow_mut().tick(elapsed_nanos);
@@ -1186,7 +1193,16 @@ fn main() {
         }
         // Otherwise, if halted with nothing pending, idle until an interrupt.
         if halted && !pic.borrow().pending_irqs() && lapic.borrow().pending_vector.is_none() {
-            std::thread::sleep(Duration::from_millis(1));
+            // Nothing can run until a timer fires. Either wait for it, or grant
+            // the guest that millisecond and let the timers fire now — both
+            // the TSC and the device timers move together, so the guest cannot
+            // tell the difference from having waited.
+            if realtime_idle {
+                std::thread::sleep(Duration::from_millis(1));
+            } else {
+                idle_skip += Duration::from_millis(1);
+                clock.skip_idle(Duration::from_millis(1));
+            }
         }
     }
 
@@ -1208,6 +1224,28 @@ fn main() {
                     cpu.jit.entered,
                     cpu.jit.native_instrs,
                     cpu.jit.invalidations
+                );
+                let refused = beemu_cpu::jit::compile::refused_opcodes();
+                let top: Vec<String> = refused
+                    .iter()
+                    .take(12)
+                    .map(|&(op, n)| format!("{op:#06x}:{n}"))
+                    .collect();
+                eprintln!("beemu: jit refused opcodes (commonest first) {}", top.join(" "));
+                let ex = beemu_cpu::jit::compile::executed_fallbacks();
+                if !ex.is_empty() {
+                    let top: Vec<String> =
+                        ex.iter().take(12).map(|&(op, n)| format!("{op:#06x}:{n}")).collect();
+                    eprintln!("beemu: jit executed fallbacks {}", top.join(" "));
+                }
+                let ran = cpu.jit.ran_native + cpu.jit.ran_fallback;
+                eprintln!(
+                    "beemu: jit ran {} instrs in blocks ({:.1} per entry, {:.1}% native), \
+                     {:.1}% of all instructions",
+                    ran,
+                    ran as f64 / cpu.jit.entered.max(1) as f64,
+                    cpu.jit.ran_native as f64 * 100.0 / ran.max(1) as f64,
+                    ran as f64 * 100.0 / total as f64
                 );
             }
             eprintln!(

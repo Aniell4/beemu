@@ -16,7 +16,7 @@
 //! guest instructions it retired. It keeps the context in RBX and the guest
 //! register file in R12, both callee-saved so they survive the calls it makes.
 
-use super::emit::{AluOp, Cond, Emitter, Reg, RFLAGS_OFF, RIP_OFF};
+use super::emit::{AluOp, Cond, Emitter, Reg, RFLAGS_OFF, RIP_OFF, STATUS_MASK};
 use crate::decode::layout;
 use crate::modrm::Modrm32Full;
 use crate::regs::Regs;
@@ -40,6 +40,86 @@ const CTX_REGS: i32 = 0;
 const CTX_TLB: i32 = 8;
 const CTX_RAM: i32 = 16;
 const CTX_EXITED: i32 = 72;
+/// Native instructions the block completed, stored at every way out.
+const CTX_NATIVE: i32 = 80;
+
+/// A tally of the opcodes the translator refused, so the next forms worth
+/// adding are the ones the guest actually runs rather than the ones that look
+/// common. Written only while compiling, which happens a few hundred times in
+/// a boot, so it costs nothing at run time.
+static REFUSED: [std::sync::atomic::AtomicU64; 512] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 512];
+
+fn note_refused(opcode: u16) {
+    let i = if opcode >= 0x0F00 { 256 + (opcode & 0xFF) as usize } else { (opcode & 0xFF) as usize };
+    REFUSED[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The refused opcodes, commonest first, as `(opcode, count)`.
+pub fn refused_opcodes() -> Vec<(u16, u64)> {
+    let mut v: Vec<(u16, u64)> = REFUSED
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let n = c.load(std::sync::atomic::Ordering::Relaxed);
+            if n == 0 {
+                return None;
+            }
+            Some((if i >= 256 { 0x0F00 | (i - 256) as u16 } else { i as u16 }, n))
+        })
+        .collect();
+    v.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    v
+}
+
+/// The same tally, but for the fallbacks a run actually executes, which is a
+/// different and more useful question than which opcodes were refused.
+static EXECUTED: [std::sync::atomic::AtomicU64; 512] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 512];
+
+/// Whether to count executed fallbacks, set by `BEEMU_JITHIST`. It costs a
+/// guest memory read per fallback, so it is off unless asked for.
+pub fn histogram_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BEEMU_JITHIST").is_ok())
+}
+
+pub fn note_executed_fallback(opcode: u16) {
+    let i = if opcode >= 0x0F00 { 256 + (opcode & 0xFF) as usize } else { (opcode & 0xFF) as usize };
+    EXECUTED[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Executed fallbacks, commonest first.
+pub fn executed_fallbacks() -> Vec<(u16, u64)> {
+    let mut v: Vec<(u16, u64)> = EXECUTED
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let n = c.load(std::sync::atomic::Ordering::Relaxed);
+            if n == 0 {
+                return None;
+            }
+            Some((if i >= 256 { 0x0F00 | (i - 256) as u16 } else { i as u16 }, n))
+        })
+        .collect();
+    v.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    v
+}
+
+/// Translation classes that can be switched off from the environment, for
+/// bisecting a divergence without a rebuild.
+///
+/// `BEEMU_JITOFF` holds one letter per class: `x` extends, `h` shifts,
+/// `i` imul, `f` the F7 group, `s` setcc, `b` conditional branches,
+/// `p` push and pop, `m` memory operands. The interpreter is underneath every
+/// one of them, so switching any off is always safe.
+pub fn class_off(c: u8) -> bool {
+    use std::sync::OnceLock;
+    static OFF: OnceLock<Vec<u8>> = OnceLock::new();
+    OFF.get_or_init(|| std::env::var("BEEMU_JITOFF").unwrap_or_default().into_bytes())
+        .contains(&c)
+}
 
 /// How an instruction was translated.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -76,13 +156,22 @@ fn alu_of(opcode: u16) -> Option<(AluOp, bool, bool)> {
         0x2B => (AluOp::Sub, false, true),
         0x33 => (AluOp::Xor, false, true),
         0x3B => (AluOp::Cmp, false, false),
-        // ADC and SBB are deliberately absent. They *read* the carry flag, and
-        // the host's carry at that point is whatever the last emitted
-        // instruction left there — not the guest's. Translating them would
-        // need the guest's flags loaded into the host's first, which is a
-        // `popfq` per instruction; until that is worth doing they interpret.
+        // ADC and SBB *read* the carry flag, so the guest's flags have to be
+        // in the host's before they run — see `reads_carry` below. That costs
+        // a `push`/`popfq` per instruction, which is worth paying: ADC was the
+        // single most refused opcode in a boot, ahead of every MOV form.
+        0x11 => (AluOp::Adc, true, true),
+        0x13 => (AluOp::Adc, false, true),
+        0x19 => (AluOp::Sbb, true, true),
+        0x1B => (AluOp::Sbb, false, true),
         _ => return None,
     })
+}
+
+/// Whether an operation reads the carry flag, and so needs the guest's flags
+/// loaded into the host's before it runs.
+fn reads_carry(op: AluOp) -> bool {
+    matches!(op, AluOp::Adc | AluOp::Sbb)
 }
 
 /// Whether this opcode can move RIP other than by advancing it, and so has to
@@ -90,14 +179,12 @@ fn alu_of(opcode: u16) -> Option<(AluOp, bool, bool)> {
 /// interrupts are checked.
 fn ends_block(opcode: u16) -> bool {
     matches!(opcode,
-        0x70..=0x7F        // Jcc rel8
-        | 0xE0..=0xE3      // LOOP / JrCXZ
+        0xE0..=0xE3        // LOOP / JrCXZ
         | 0xE8 | 0xE9 | 0xEB | 0xEA   // CALL / JMP
         | 0xC2 | 0xC3 | 0xCA | 0xCB   // RET
         | 0xCC..=0xCF      // INT3 / INT / INTO / IRET
         | 0xF4             // HLT
         | 0xFF             // may be CALL/JMP/PUSH through memory
-        | 0x0F80..=0x0F8F  // Jcc rel32
         | 0x0F05 | 0x0F07  // SYSCALL / SYSRET
         | 0x0F0B           // UD2
         | 0x0F30..=0x0F35  // MSRs, RDTSC
@@ -112,6 +199,26 @@ fn ends_block(opcode: u16) -> bool {
         | 0x0F20..=0x0F23  // MOV to/from CR and DR
         | 0x0F08 | 0x0F09  // INVD / WBINVD
     )
+}
+
+/// Put the guest's condition flags into the host's flags register, for the
+/// instructions that read them.
+///
+/// Masked to the status bits, which is not merely tidiness. `popfq` of the
+/// guest's raw RFLAGS also loads DF, TF and AC into the *host*:
+///
+/// * DF must be clear on entry to and return from any host function — the
+///   System V ABI says so, and host code built around `rep movs` copies
+///   backwards if it is set. A guest between `std` and `cld` would corrupt
+///   the emulator's own memory.
+/// * TF would single-step the host and take a SIGTRAP inside compiled code.
+///
+/// None of them can affect a condition, so none of them are loaded.
+fn load_guest_flags(e: &mut Emitter, state: Reg) {
+    e.mov_r_mem(Reg::Rax, state, RFLAGS_OFF);
+    e.alu_r_imm32(AluOp::And, Reg::Rax, STATUS_MASK as i32);
+    e.push(Reg::Rax);
+    e.popfq();
 }
 
 /// Emit the guest's RIP advance for a natively translated instruction.
@@ -277,6 +384,7 @@ fn translate_one(
     tlb: Reg,
     ram: Reg,
     leaves: &mut Vec<usize>,
+    native_done: u32,
 ) -> Option<(How, u8)> {
     let l = layout(regs, &mut |o: u8| read(at + o as u32));
     if l.len == 0 || ends_block(l.opcode) {
@@ -321,6 +429,13 @@ fn translate_one(
                 let rm = m.rm_reg | ((l.rex & 0x01) << 3);
                 if let Some((op, dst_is_rm, stores)) = alu_of(l.opcode) {
                     let (dst, src) = if dst_is_rm { (rm, reg) } else { (reg, rm) };
+                    // The carry has to be the guest's before an ADC or SBB.
+                    // Loading it first is safe because the operand loads
+                    // between here and the operation are `mov`s, which leave
+                    // the flags alone.
+                    if reads_carry(op) {
+                        load_guest_flags(e, state);
+                    }
                     e.mov_r_mem_w(Reg::Rax, state, gpr_at(dst), wide);
                     e.alu_r_mem_w(op, Reg::Rax, state, gpr_at(src), wide);
                     if stores {
@@ -351,7 +466,10 @@ fn translate_one(
                             5 => AluOp::Sub,
                             6 => AluOp::Xor,
                             7 => AluOp::Cmp,
-                            // ADC and SBB read the carry; see `alu_of`.
+                            2 => AluOp::Adc,
+                            3 => AluOp::Sbb,
+                            // All eight are covered above; the compiler cannot
+                            // see that a three-bit field has no other values.
                             _ => {
                                 e.mov_r_r(Reg::Rdi, ctx);
                                 e.mov_r_imm64(
@@ -362,6 +480,9 @@ fn translate_one(
                                 return Some((How::Fallback, l.len));
                             }
                         };
+                        if reads_carry(op) {
+                            load_guest_flags(e, state);
+                        }
                         e.mov_r_mem_w(Reg::Rax, state, gpr_at(rm), wide);
                         e.alu_r_imm32_w(op, Reg::Rax, imm, wide);
                         if op != AluOp::Cmp {
@@ -374,7 +495,7 @@ fn translate_one(
                 }
 
                 // MOV r/m, imm32.
-                if l.opcode == 0xC7 {
+                if l.opcode == 0xC7 && !class_off(b'c') {
                     if let Some((imm_at, imm_w)) = l.imm_at {
                         let mut v: i64 = 0;
                         for i in 0..imm_w {
@@ -402,7 +523,7 @@ fn translate_one(
                 // Widening moves. x86-64 code is full of these: bytes and
                 // words coming out of structures, and MOVSXD wherever a 32-bit
                 // index becomes a pointer offset.
-                if matches!(l.opcode, 0x0FB6 | 0x0FB7 | 0x0FBE | 0x0FBF | 0x63) {
+                if matches!(l.opcode, 0x0FB6 | 0x0FB7 | 0x0FBE | 0x0FBF | 0x63) && !class_off(b'x') {
                     e.mov_r_mem(Reg::Rax, state, gpr_at(rm));
                     match l.opcode {
                         0x63 => e.movsxd_r_r(Reg::Rax, Reg::Rax),
@@ -421,7 +542,7 @@ fn translate_one(
                 }
 
                 // Shifts by an immediate, and by one.
-                if matches!(l.opcode, 0xC1 | 0xD1) {
+                if matches!(l.opcode, 0xC1 | 0xD1) && !class_off(b'h') {
                     let ext = (modrm >> 3) & 7;
                     // Only the shifts whose flags the host sets identically;
                     // the rotates through carry are not among them.
@@ -434,6 +555,14 @@ fn translate_one(
                                 None => return fallback_one(e, ctx, l.len),
                             }
                         };
+                        // A shift whose count masks to zero does nothing at
+                        // all — including to the flags, which it must leave
+                        // exactly as they were. `merge_flags` below would
+                        // instead hand the guest whatever the host's flags
+                        // happened to hold, so let the interpreter have it.
+                        if by & if wide { 63 } else { 31 } == 0 {
+                            return fallback_one(e, ctx, l.len);
+                        }
                         e.mov_r_mem_w(Reg::Rax, state, gpr_at(rm), wide);
                         e.shift_r_imm8(Reg::Rax, by, ext, wide);
                         e.mov_mem_r(state, gpr_at(rm), Reg::Rax);
@@ -444,7 +573,7 @@ fn translate_one(
                 }
 
                 // IMUL r, r/m — the two-operand form.
-                if l.opcode == 0x0FAF {
+                if l.opcode == 0x0FAF && !class_off(b'i') {
                     e.mov_r_mem_w(Reg::Rax, state, gpr_at(reg), wide);
                     e.mov_r_mem_w(Reg::Rcx, state, gpr_at(rm), wide);
                     e.imul_r_r(Reg::Rax, Reg::Rcx, wide);
@@ -455,7 +584,7 @@ fn translate_one(
                 }
 
                 // The F7 group's unary and immediate forms: TEST, NOT, NEG.
-                if l.opcode == 0xF7 {
+                if l.opcode == 0xF7 && !class_off(b'f') {
                     let ext = (modrm >> 3) & 7;
                     if matches!(ext, 0 | 2 | 3) {
                         e.mov_r_mem_w(Reg::Rax, state, gpr_at(rm), wide);
@@ -494,12 +623,10 @@ fn translate_one(
 
                 // SETcc: a condition turned into a byte, which is how compiled
                 // comparisons reach a variable.
-                if (0x0F90..=0x0F9F).contains(&l.opcode) {
+                if (0x0F90..=0x0F9F).contains(&l.opcode) && !class_off(b's') {
                     let c = cond_of((l.opcode & 0xF) as u8);
                     // The guest's flags have to be the host's for this.
-                    e.mov_r_mem(Reg::Rax, state, RFLAGS_OFF);
-                    e.push(Reg::Rax);
-                    e.popfq();
+                    load_guest_flags(e, state);
                     e.mov_r_mem(Reg::Rax, state, gpr_at(rm));
                     e.setcc_r(c, Reg::Rax);
                     e.mov_mem_r(state, gpr_at(rm), Reg::Rax);
@@ -519,6 +646,50 @@ fn translate_one(
         }
     }
 
+    // A conditional branch, translated rather than ending the block.
+    //
+    // Kernel code branches every handful of instructions, so ending a block at
+    // the first one caps them at that length however much else translates.
+    // Emitting the test lets the block keep going down the not-taken path and
+    // leave only when the branch is actually taken — which is what makes
+    // blocks long enough to be worth entering.
+    //
+    // The condition is the *guest's*, so its flags have to be in the host's
+    // flags register first. That is the same requirement that keeps ADC and
+    // SBB out, paid here because a branch is worth it.
+    if ((0x70..=0x7F).contains(&l.opcode) || (0x0F80..=0x0F8F).contains(&l.opcode))
+        && !class_off(b'b')
+    {
+        if let Some((imm_at, imm_w)) = l.imm_at {
+            let mut d: i64 = 0;
+            for i in 0..imm_w {
+                d |= (read(at + imm_at as u32 + i as u32) as i64) << (8 * i);
+            }
+            let bits = 64 - 8 * imm_w as u32;
+            let disp = (d << bits) >> bits;
+            let target = regs.rip
+                .wrapping_add(at as u64)
+                .wrapping_add(l.len as u64)
+                .wrapping_add(disp as u64);
+            let c = cond_of((l.opcode & 0xF) as u8);
+
+            load_guest_flags(e, state);
+            let taken = e.jcc_rel32(c);
+            // Not taken: RIP moves past the branch and the block continues.
+            advance_rip(e, state, l.len);
+            let carry_on = e.jmp_rel32();
+            // Taken: land RIP on the target and leave the block.
+            e.patch_to_here(taken);
+            e.mov_r_imm64(Reg::Rax, target);
+            e.mov_mem_r(state, RIP_OFF, Reg::Rax);
+            e.mov_r_imm64(Reg::Rax, native_done as u64 + 1);
+            e.mov_mem_r(ctx, CTX_NATIVE, Reg::Rax);
+            leaves.push(e.jmp_rel32());
+            e.patch_to_here(carry_on);
+            return Some((How::Native, l.len));
+        }
+    }
+
     // PUSH and POP: everywhere in compiled code, and nothing but a stack
     // adjustment and one access. RSP is updated only after the access has
     // succeeded, so a fault leaves the guest exactly as it was and the
@@ -527,7 +698,7 @@ fn translate_one(
     // eight through RSP, and translating them as 64-bit corrupts the stack.
     // The kernel's decompressor runs in 32-bit protected mode and died of
     // exactly that.
-    if regs.long_mode_active() && (0x50..=0x5F).contains(&l.opcode) {
+    if regs.long_mode_active() && (0x50..=0x5F).contains(&l.opcode) && !class_off(b'p') {
         // The register is the low three bits of the opcode, for both halves of
         // the range. Subtracting 0x50 instead gives 0-7 for PUSH but 8-15 for
         // POP, so every `pop rax` wrote to r8 — the guest's registers quietly
@@ -580,7 +751,7 @@ fn translate_one(
 
     // LEA: the address arithmetic without the access. Pure register work, and
     // the translator already knows how to emit it.
-    if l.opcode == 0x8D {
+    if l.opcode == 0x8D && !class_off(b'l') {
         if let Some(modrm_at) = l.modrm_at {
             let modrm = read(at + modrm_at as u32);
             if modrm >> 6 != 3 {
@@ -620,7 +791,7 @@ fn translate_one(
     // zeroed, which is what the same host instruction without REX.W does, and
     // a 32-bit store writes four bytes. Restricting this to REX.W left most of
     // what runs going through the interpreter.
-    if translatable && regs.long_mode_active() {
+    if translatable && regs.long_mode_active() && !class_off(b'm') {
         if let Some(modrm_at) = l.modrm_at {
             let modrm = read(at + modrm_at as u32);
             if modrm >> 6 != 3 && l.seg_override.is_none() {
@@ -746,7 +917,8 @@ pub fn compile_min(
             break;
         }
         let Some((how, len)) =
-            translate_one(&mut e, regs, read, at, ctx, state, tlb, ram, &mut leaves)        else {
+            translate_one(&mut e, regs, read, at, ctx, state, tlb, ram, &mut leaves, native)
+        else {
             break;
         };
         if start_page_off + at + len as u32 > 0x1000 {
@@ -755,6 +927,7 @@ pub fn compile_min(
         if how == How::Native {
             native += 1;
         } else {
+            note_refused(layout(regs, &mut |o: u8| read(at + o as u32)).opcode);
             // A fallback returns non-zero when the guest faulted, halted or
             // errored; the block has to stop there and let the run loop see it.
             e.alu_r_imm32(AluOp::Cmp, Reg::Rax, 0);
@@ -786,6 +959,8 @@ pub fn compile_min(
         return None;
     }
 
+    e.mov_r_imm64(Reg::Rax, native as u64);
+    e.mov_mem_r(ctx, CTX_NATIVE, Reg::Rax);
     for l in leaves {
         e.patch_to_here(l);
     }
@@ -817,6 +992,7 @@ mod tests {
         // A wrong offset here would read some other field as the exit flag and
         // either never leave a faulting block or always leave every block.
         assert_eq!(offset_of!(JitCtx, exited), CTX_EXITED as usize);
+        assert_eq!(offset_of!(JitCtx, native), CTX_NATIVE as usize);
         // And the probe indexes these arrays by offset.
         use crate::mmu::JitTlb;
         assert_eq!(offset_of!(JitTlb, rtag), TLB_RTAG as usize);
@@ -843,11 +1019,18 @@ mod tests {
     /// block holds exactly the instruction under test and never emits a
     /// fallback call.
     fn run_one(regs: &mut Regs, code: &[u8]) -> Compiled {
+        let (c, _) = run_block(regs, code);
+        assert_eq!(c.instrs, 1, "exactly the instruction under test");
+        assert_eq!(c.native, 1, "and it was translated natively");
+        c
+    }
+
+    /// Run a whole block and report what it said it executed, so a block that
+    /// leaves early can be checked against the count it hands back.
+    fn run_block(regs: &mut Regs, code: &[u8]) -> (Compiled, u64) {
         let mut bytes = code.to_vec();
         bytes.resize(32, 0xC3); // ret: ends the block
         let c = compile_min(regs, &mut |o| bytes[o as usize], 1).expect("compiles");
-        assert_eq!(c.instrs, 1, "exactly the instruction under test");
-        assert_eq!(c.native, 1, "and it was translated natively");
 
         let mut buf = CodeBuf::new(8192).unwrap();
         let at = buf.push(&c.code).unwrap();
@@ -863,6 +1046,7 @@ mod tests {
             pio: std::ptr::null_mut::<beemu_mem::NopPioBus>(),
             clock: std::ptr::null_mut(),
             exited: 0,
+            native: 0,
             result: None,
             retired: 0,
         };
@@ -871,7 +1055,8 @@ mod tests {
         // — the null pointers are never dereferenced.
         let f: extern "C" fn(*mut JitCtx) -> u64 = unsafe { std::mem::transmute(buf.entry(at)) };
         f(&mut ctx);
-        c
+        let ran = ctx.native;
+        (c, ran)
     }
 
     /// Only needed to give the context's unused bus pointer a concrete type.
@@ -902,6 +1087,66 @@ mod tests {
         fn write_bytes(&mut self, _: u64, _: &[u8]) {
             unreachable!()
         }
+    }
+
+    /// ADC adds the guest's carry, not whatever the host's flags happened to
+    /// hold. The bug this guards against is silent: the emitted code runs, the
+    /// answer is merely wrong by one.
+    #[test]
+    fn adc_adds_the_guests_carry() {
+        for (cf, want) in [(0u64, 5u64), (1, 6)] {
+            let mut regs = long_mode_regs();
+            regs.set_gpr64(0, 2); // rax
+            regs.set_gpr64(3, 3); // rbx
+            regs.rflags = (regs.rflags & !1) | cf;
+            // adc rax, rbx
+            run_one(&mut regs, &[0x48, 0x11, 0xD8]);
+            assert_eq!(regs.gpr64(0), want, "carry in was {cf}");
+        }
+    }
+
+    /// And the flags it leaves are the guest's own: a carry out has to reach
+    /// the next ADC in the chain, which is the whole point of the instruction.
+    #[test]
+    fn adc_produces_a_carry_out() {
+        let mut regs = long_mode_regs();
+        regs.set_gpr64(0, u64::MAX);
+        regs.set_gpr64(3, 1);
+        regs.rflags &= !1;
+        run_one(&mut regs, &[0x48, 0x11, 0xD8]);
+        assert_eq!(regs.gpr64(0), 0, "wrapped");
+        assert_eq!(regs.rflags & 1, 1, "and said so");
+    }
+
+    /// A conditional branch is translated, not stopped at. When it falls
+    /// through, the block keeps running past it — which is the whole point of
+    /// translating it, since kernel code branches every few instructions.
+    #[test]
+    fn a_branch_not_taken_runs_on_through_the_block() {
+        let mut regs = long_mode_regs();
+        regs.set_gpr64(0, 1); // rax
+        regs.set_gpr64(3, 0); // rbx
+        let start = regs.rip;
+        // cmp rax, rbx ; je +6 ; add rax, 5
+        let (_, ran) = run_block(&mut regs, &[0x48, 0x39, 0xD8, 0x74, 0x06, 0x48, 0x83, 0xC0, 0x05]);
+        assert_eq!(regs.gpr64(0), 6, "the branch fell through and the add ran");
+        assert_eq!(regs.rip, start + 9, "RIP is past all three");
+        assert_eq!(ran, 3, "three instructions, and the block says so");
+    }
+
+    /// Taken, the block leaves — with RIP on the target and a count of what it
+    /// really ran, not how long it was. Charging the guest for the whole block
+    /// would move the sampling points the differential check compares.
+    #[test]
+    fn a_branch_taken_leaves_the_block_with_an_honest_count() {
+        let mut regs = long_mode_regs();
+        regs.set_gpr64(0, 0); // rax
+        regs.set_gpr64(3, 0); // rbx — equal, so the branch is taken
+        let start = regs.rip;
+        let (_, ran) = run_block(&mut regs, &[0x48, 0x39, 0xD8, 0x74, 0x06, 0x48, 0x83, 0xC0, 0x05]);
+        assert_eq!(regs.gpr64(0), 0, "the add was jumped over");
+        assert_eq!(regs.rip, start + 11, "RIP landed on the branch target");
+        assert_eq!(ran, 2, "only the compare and the branch ran");
     }
 
     /// `add rbx, rcx` with REX.W, register to register: the guest's arithmetic
@@ -1034,10 +1279,12 @@ mod tests {
     /// Control flow ends a block so the run loop can deliver interrupts.
     #[test]
     fn control_flow_ends_a_block() {
-        for op in [0xE9u16, 0xC3, 0xF4, 0x74, 0x0F80, 0x0F05, 0xFF] {
+        for op in [0xE9u16, 0xC3, 0xF4, 0x0F05, 0xFF] {
             assert!(ends_block(op), "opcode {op:#x} must end a block");
         }
-        for op in [0x01u16, 0x89, 0x8B, 0x39] {
+        // Conditional branches are translated, not stopped at: the block runs
+        // on down the not-taken path and leaves only when one is taken.
+        for op in [0x01u16, 0x89, 0x8B, 0x39, 0x74, 0x0F80] {
             assert!(!ends_block(op), "opcode {op:#x} must not end a block");
         }
     }

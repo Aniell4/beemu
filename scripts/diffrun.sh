@@ -25,6 +25,10 @@ mkdir -p "$OUT"
 
 run() {
   local label="$1" extra="$2"
+  # Drop them before "$@" is handed to the emulator: leaving them in passed
+  # "ref" as the disk image, so both runs failed to start and the comparison
+  # of two empty traces reported IDENTICAL.
+  shift 2
   # shellcheck disable=SC2086
   env BEEMU_HEADLESS=1 BEEMU_STATEHASH="$interval" $extra "$BIN" "$@" \
     > "$OUT/$label.out" 2> "$OUT/$label.err" &
@@ -40,6 +44,14 @@ run cand "$cand_env" "${shift_args[@]}"
 ref_n=$(wc -l < "$OUT/ref.hash")
 cand_n=$(wc -l < "$OUT/cand.hash")
 echo "reference: $ref_n samples   candidate: $cand_n samples"
+
+# A run that never sampled proves nothing. Two empty traces are equal, and
+# reporting that as agreement is how a broken harness passes silently.
+if [ "$ref_n" -eq 0 ] || [ "$cand_n" -eq 0 ]; then
+  echo "NO SAMPLES: a run produced no fingerprints — the check did not happen"
+  tail -3 "$OUT/ref.err" "$OUT/cand.err" 2>/dev/null
+  exit 1
+fi
 
 if diff -q "$OUT/ref.hash" "$OUT/cand.hash" >/dev/null 2>&1; then
   echo "IDENTICAL: the two runs agree at every sample"

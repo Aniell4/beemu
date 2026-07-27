@@ -47,6 +47,11 @@ pub struct JitCtx<'a> {
     /// Set by a callback that could not complete: a fault was raised, or the
     /// instruction stopped the machine. Compiled code checks it and leaves.
     pub exited: u64,
+    /// Native guest instructions a block actually completed. A block can leave
+    /// before its last instruction — a taken conditional branch does exactly
+    /// that — so the count cannot be inferred from how long the block is.
+    /// Compiled code stores the real figure here on the way out.
+    pub native: u64,
     /// The stop reason or error, when `exited` is set.
     pub result: Option<Result<StopReason, CpuError>>,
     /// Guest instructions retired inside this call.
@@ -68,7 +73,7 @@ impl<'a> JitCtx<'a> {
         pio: *mut (dyn PioBus + 'a),
         clock: *mut VirtualClock,
     ) -> Self {
-        Self { regs, tlb, ram, cpu, bus, pio, clock, exited: 0, result: None, retired: 0 }
+        Self { regs, tlb, ram, cpu, bus, pio, clock, exited: 0, native: 0, result: None, retired: 0 }
     }
 }
 
@@ -88,6 +93,33 @@ pub unsafe extern "C" fn interpret_one(ctx: *mut JitCtx<'_>) -> u64 {
     let (cpu, bus, pio, clock) = unsafe {
         (&mut *c.cpu, &mut *c.bus, &mut *c.pio, &mut *c.clock)
     };
+    // Which instructions the blocks actually spend their fallbacks on. The
+    // compile-time tally of refused opcodes answers a different question and
+    // misleads: ADC led it by a factor of three, yet translating ADC moved the
+    // executed native fraction not at all, because it is refused often in code
+    // that seldom runs. Only what runs is worth translating.
+    if super::compile::histogram_on() {
+        // SAFETY: same live borrow as below; only read here.
+        let rip = unsafe { (*c.regs).rip };
+        let mut op: u16 = 0;
+        for i in 0..5u64 {
+            let b = cpu.debug_read_linear(bus, rip.wrapping_add(i));
+            match b {
+                // Prefixes carry no identity of their own.
+                0x40..=0x4F | 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3 | 0x2E | 0x36 | 0x3E | 0x26
+                | 0x64 | 0x65 => continue,
+                0x0F => {
+                    op = 0x0F00 | cpu.debug_read_linear(bus, rip.wrapping_add(i + 1)) as u16;
+                    break;
+                }
+                _ => {
+                    op = b as u16;
+                    break;
+                }
+            }
+        }
+        super::compile::note_executed_fallback(op);
+    }
     match cpu.step(bus, pio, clock) {
         Ok(StopReason::Done) => {
             c.retired += 1;

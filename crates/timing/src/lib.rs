@@ -50,6 +50,15 @@ pub struct VirtualClock {
     /// soft-lockup watchdog is watching for. The guest is entitled to a clock
     /// that only advances when the guest is what is running.
     host_overhead: Duration,
+    /// Guest time granted while the guest was halted with nothing to run.
+    ///
+    /// A halted guest is waiting for a timer, and waiting for it in real time
+    /// makes a boot cost what the guest *asked* to wait rather than what it
+    /// takes to emulate — most of an Alpine boot is spent this way, which is
+    /// why making execution faster barely moved the boot at all. Nothing is
+    /// executing while this advances, so nothing is skipped over: the guest
+    /// sees one clock, moved forward to the moment it was waiting for.
+    idle_skip: Duration,
 }
 
 impl VirtualClock {
@@ -59,6 +68,7 @@ impl VirtualClock {
             instructions_retired: 0,
             deterministic: std::env::var("BEEMU_DET_TSC").is_ok(),
             host_overhead: Duration::ZERO,
+            idle_skip: Duration::ZERO,
         }
     }
 
@@ -90,7 +100,13 @@ impl VirtualClock {
     /// Wall-clock time since the clock was created, less the time the host
     /// spent on the emulator's own work.
     fn guest_elapsed(&self) -> Duration {
-        self.base.elapsed().saturating_sub(self.host_overhead)
+        self.base.elapsed().saturating_sub(self.host_overhead) + self.idle_skip
+    }
+
+    /// Move guest time forward by `d` without waiting for it, because the
+    /// guest is halted and nothing can happen until a timer fires.
+    pub fn skip_idle(&mut self, d: Duration) {
+        self.idle_skip += d;
     }
 
     /// Record `d` of host time that was not the guest running.

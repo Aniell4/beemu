@@ -54,6 +54,12 @@ pub struct JitCache {
     pub compiled: u64,
     pub native_instrs: u64,
     pub invalidations: u64,
+    /// Guest instructions blocks actually ran natively, and how many they ran
+    /// through the interpreter. Entries alone say nothing: a block that leaves
+    /// on its first instruction costs an entry and saves nothing, and only the
+    /// ratio of these to `entered` shows whether that is happening.
+    pub ran_native: u64,
+    pub ran_fallback: u64,
 }
 
 /// Entries in the block table.
@@ -94,6 +100,8 @@ impl JitCache {
             compiled: 0,
             native_instrs: 0,
             invalidations: 0,
+            ran_native: 0,
+            ran_fallback: 0,
         }
     }
 

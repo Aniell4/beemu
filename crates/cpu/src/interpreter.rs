@@ -521,7 +521,7 @@ impl Interpreter {
             // `extern "C" fn(*mut JitCtx) -> u64`. The context is built here
             // from live borrows and is dead when the call returns; compiled
             // code is handed that pointer and nothing else.
-            let (retired, result) = unsafe {
+            let (retired, native, result) = unsafe {
                 let f: extern "C" fn(*mut crate::jit::rt::JitCtx) -> u64 =
                     std::mem::transmute(entry);
                 let mut ctx = crate::jit::rt::JitCtx::new(
@@ -539,7 +539,7 @@ impl Interpreter {
                 // confined to this call.
                 ctx.cpu = self as *mut Interpreter;
                 f(&mut ctx);
-                (ctx.retired, ctx.result)
+                (ctx.retired, ctx.native, ctx.result)
             };
             if let Some(r) = result {
                 // A callback stopped the block: a halt, an error. Everything it
@@ -554,10 +554,14 @@ impl Interpreter {
             // different number of retired instructions depending on whether it
             // translated — which is not just bad bookkeeping, it moves the
             // sampling points the differential check compares.
-            let native_ran = instrs as u64 - retired;
-            self.instr_count = self.instr_count.wrapping_add(native_ran);
-            clock.advance_instructions(native_ran);
-            return (instrs.max(1), None);
+            // Not `instrs - retired`: a block can leave before its last
+            // instruction, so its length is not what it ran. Compiled code
+            // reports the real figure on the way out.
+            self.jit.ran_native += native;
+            self.jit.ran_fallback += retired;
+            self.instr_count = self.instr_count.wrapping_add(native);
+            clock.advance_instructions(native);
+            return ((native + retired).max(1) as u32, None);
         }
 
         if self.jit.note_visit(phys, mode) {
