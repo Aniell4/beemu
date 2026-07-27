@@ -57,3 +57,39 @@ Correctness at this scale is hopeless without it. The harness:
 - Runs instruction snippets on the real host CPU and in beemu, diffs architectural state.
 - Full-system diffs vs QEMU once we boot real kernels.
 - Every new decoder/instruction form lands with a unit test; the differential harness catches semantic regressions across all `CpuBackend` implementations.
+
+## 10. Fast path: cache blocks, not instructions (measured, 2026-07-27)
+
+A per-instruction decode cache was built and reverted. It was correct — keyed
+by guest physical address, entries captured from what the interpreter actually
+did, per-page invalidation, and a differential check comparing every replayed
+instruction's cached prefixes against the independent length decoder, clean
+over 400M instructions — and it reached a **98.3% hit rate**. It still lost:
+
+| workload | with cache | without |
+|---|---|---|
+| fpu.cpio direct-kernel boot | 61s | 62s |
+| Alpine ISO to a root shell (same binary, `BEEMU_NO_DCACHE`) | **455s** | **380s** |
+
+Twenty per cent slower on the workload that matters. The reason is that
+decoding was never where the time went. Profiling puts only ~6% of runtime in
+the actual parse; the larger share attributed to ModR/M handling is
+effective-address computation, which depends on live register values and has to
+run on every execution no matter what is cached. So the ceiling was ~6%, while
+the cost is a lookup *and* an insert per instruction — a scattered ~56-byte
+write into a megabyte-scale table on every first execution. Where the hot code
+fits the table this roughly breaks even; on a real boot, which streams through
+far more code, the insert traffic dominates.
+
+**The rule this establishes:** a cache whose lookup is paid per instruction
+cannot pay for itself, because the work it can save is a fraction of one
+instruction. The unit must be the basic block, so one lookup is amortised over
+several instructions — which is also the unit a JIT compiles, where the saving
+per hit is the interpretation of many instructions rather than one parse.
+
+**Corrected expectations for the interpreter.** `BEEMU_FAST=1`, which strips
+most of the per-instruction work in the outer loop, is worth 3%, so profile
+attribution to that loop is largely misleading. With the parse at ~6% and the
+loop at ~3%, the interpreter has roughly 5–10% left in it in total; `step` is
+dispatch plus the arms' real work and is irreducible without emitting code.
+Further large gains require the JIT, not more interpreter tuning.
