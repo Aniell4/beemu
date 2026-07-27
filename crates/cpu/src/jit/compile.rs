@@ -125,8 +125,32 @@ pub fn class_off(c: u8) -> bool {
 /// be swept without a rebuild. Coverage, not translation quality, is what
 /// decides whether the JIT pays: over a whole boot only 12.1% of instructions
 /// reached a block at all, against 80.3% over the first 200M.
-pub fn knob(name: &str, default: u32) -> u32 {
+///
+/// Each is read once and cached. Reading it per call put `getenv` and the
+/// string compare behind it at 12% of a boot's profile, because `note_visit`
+/// consults one for every instruction that is not already inside a block.
+fn knob_uncached(name: &str, default: u32) -> u32 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+pub fn hot_threshold() -> u32 {
+    use std::sync::OnceLock;
+    static V: OnceLock<u32> = OnceLock::new();
+    *V.get_or_init(|| knob_uncached("BEEMU_JIT_HOT", HOT_THRESHOLD))
+}
+
+pub fn min_block_instrs() -> u32 {
+    use std::sync::OnceLock;
+    static V: OnceLock<u32> = OnceLock::new();
+    *V.get_or_init(|| knob_uncached("BEEMU_JIT_MIN", MIN_BLOCK_INSTRS))
+}
+
+fn native_bar() -> (u32, u32) {
+    use std::sync::OnceLock;
+    static V: OnceLock<(u32, u32)> = OnceLock::new();
+    *V.get_or_init(|| {
+        (knob_uncached("BEEMU_JIT_NATIVE_NUM", 1), knob_uncached("BEEMU_JIT_NATIVE_DEN", 4))
+    })
 }
 
 /// How an instruction was translated.
@@ -927,7 +951,7 @@ pub struct Compiled {
 ///
 /// `read` supplies guest instruction bytes at an offset from the block start.
 pub fn compile(regs: &Regs, read: &mut impl FnMut(u32) -> u8) -> Option<Compiled> {
-    compile_min(regs, read, knob("BEEMU_JIT_MIN", MIN_BLOCK_INSTRS))
+    compile_min(regs, read, min_block_instrs())
 }
 
 /// As [`compile`], with the shortest acceptable block given explicitly so a
@@ -1026,8 +1050,7 @@ pub fn compile_min(
     // `native * denom < count * num` with the default 1/2 is the measured
     // bar: demanding three quarters made each block better and far rarer,
     // and the boot lost five seconds to it.
-    let num = knob("BEEMU_JIT_NATIVE_NUM", 1);
-    let denom = knob("BEEMU_JIT_NATIVE_DEN", 4);
+    let (num, denom) = native_bar();
     if count < min_instrs || native * denom < count * num {
         return None;
     }

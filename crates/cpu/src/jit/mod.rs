@@ -33,7 +33,7 @@ pub mod emit;
 pub mod rt;
 
 use buf::CodeBuf;
-use compile::{Compiled, HOT_THRESHOLD};
+use compile::Compiled;
 
 /// Translated blocks, found by the guest physical address they start at.
 ///
@@ -158,7 +158,7 @@ impl JitCache {
         // Swept from the environment: how soon a block is worth translating is
         // the main lever on coverage, and coverage is what decides whether the
         // JIT pays at all over a whole boot.
-        s.heat == compile::knob("BEEMU_JIT_HOT", HOT_THRESHOLD)
+        s.heat == compile::hot_threshold()
     }
 
     /// Store a translation.
