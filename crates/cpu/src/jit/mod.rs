@@ -150,7 +150,10 @@ impl JitCache {
             return false; // already translated
         }
         s.heat += 1;
-        s.heat == HOT_THRESHOLD
+        // Swept from the environment: how soon a block is worth translating is
+        // the main lever on coverage, and coverage is what decides whether the
+        // JIT pays at all over a whole boot.
+        s.heat == compile::knob("BEEMU_JIT_HOT", HOT_THRESHOLD)
     }
 
     /// Store a translation.

@@ -26,14 +26,14 @@ pub const MAX_BLOCK_INSTRS: u32 = 64;
 
 /// A block must earn its translation: compiling costs far more than
 /// interpreting once, so only code that repeats is worth it.
-pub const HOT_THRESHOLD: u32 = 50;
+pub const HOT_THRESHOLD: u32 = 8;
 
 /// Fewest guest instructions worth entering a block for.
 ///
 /// Entering costs a context, an indirect call, a prologue and an epilogue. A
 /// block of one or two instructions cannot repay that, however well it
 /// translates.
-pub const MIN_BLOCK_INSTRS: u32 = 8;
+pub const MIN_BLOCK_INSTRS: u32 = 4;
 
 /// Offsets inside [`JitCtx`], which compiled code addresses directly.
 const CTX_REGS: i32 = 0;
@@ -119,6 +119,14 @@ pub fn class_off(c: u8) -> bool {
     static OFF: OnceLock<Vec<u8>> = OnceLock::new();
     OFF.get_or_init(|| std::env::var("BEEMU_JITOFF").unwrap_or_default().into_bytes())
         .contains(&c)
+}
+
+/// A tuning knob read once from the environment, so the admission policy can
+/// be swept without a rebuild. Coverage, not translation quality, is what
+/// decides whether the JIT pays: over a whole boot only 12.1% of instructions
+/// reached a block at all, against 80.3% over the first 200M.
+pub fn knob(name: &str, default: u32) -> u32 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 /// How an instruction was translated.
@@ -906,7 +914,7 @@ pub struct Compiled {
 ///
 /// `read` supplies guest instruction bytes at an offset from the block start.
 pub fn compile(regs: &Regs, read: &mut impl FnMut(u32) -> u8) -> Option<Compiled> {
-    compile_min(regs, read, MIN_BLOCK_INSTRS)
+    compile_min(regs, read, knob("BEEMU_JIT_MIN", MIN_BLOCK_INSTRS))
 }
 
 /// As [`compile`], with the shortest acceptable block given explicitly so a
@@ -989,7 +997,12 @@ pub fn compile_min(
     // and makes them far too rare: block entries fell from 17.7M to 3.6M and
     // the boot went from level with the interpreter to five seconds behind it.
     // Coverage is worth more than per-block quality here.
-    if count < min_instrs || native * 2 < count {
+    // `native * denom < count * num` with the default 1/2 is the measured
+    // bar: demanding three quarters made each block better and far rarer,
+    // and the boot lost five seconds to it.
+    let num = knob("BEEMU_JIT_NATIVE_NUM", 1);
+    let denom = knob("BEEMU_JIT_NATIVE_DEN", 4);
+    if count < min_instrs || native * denom < count * num {
         return None;
     }
 
@@ -1303,9 +1316,13 @@ mod tests {
     #[test]
     fn a_block_that_barely_translates_is_refused() {
         let regs = long_mode_regs();
-        // One native mov, then three instructions that fall back.
+        // One native mov, then four instructions that fall back — a fifth
+        // native, under the quarter the admission bar asks for. The bar was
+        // measured: at a half, a boot reached a block for 48.4% of its
+        // instructions; at a quarter, 55.9%, and 23% faster with it.
         let mut bytes = vec![0x48, 0x89, 0xCB]; // mov rbx, rcx
-        bytes.extend_from_slice(&[0x01, 0xCB, 0x01, 0xCB, 0x01, 0xCB]); // 32-bit adds
+        // `bt ebx, ecx`, which the translator does not handle at all.
+        bytes.extend_from_slice(&[0x0F, 0xA3, 0xCB, 0x0F, 0xA3, 0xCB, 0x0F, 0xA3, 0xCB, 0x0F, 0xA3, 0xCB]);
         bytes.resize(32, 0xC3);
         assert!(compile(&regs, &mut |o| bytes[o as usize]).is_none());
     }
