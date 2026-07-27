@@ -25,6 +25,11 @@ const MXCSR_DEFAULT: u32 = 0x1F80;
 /// ever needs to hold.
 const MAX_INSTR_BYTES: usize = 15;
 
+/// How many instructions may retire between checks for a raised interrupt
+/// line. Small enough that a device sending one byte per interrupt keeps
+/// making progress.
+const IRQ_CHECK_INTERVAL: u32 = 256;
+
 /// Depth of the crash-context ring, overridable with `BEEMU_TRACE_RING`.
 fn trace_ring_size() -> usize {
     std::env::var("BEEMU_TRACE_RING")
@@ -574,7 +579,20 @@ impl Interpreter {
         irq_pending: &dyn Fn() -> bool,
     ) -> (u32, Result<StopReason, CpuError>) {
         let mut n = 0;
+        let mut next_irq_check = IRQ_CHECK_INTERVAL;
         while n < max {
+            // At the top, so that both paths through the loop reach it. A
+            // translated block leaves by `continue`, which used to jump over a
+            // check sitting at the bottom — so a loop made entirely of
+            // translated blocks never noticed a raised line, and the guest
+            // spun in interrupt entry and exit exactly as it did when the
+            // check was written to fire on exact multiples.
+            if n >= next_irq_check {
+                next_irq_check = n + IRQ_CHECK_INTERVAL;
+                if self.regs.get_flag(crate::regs::IF) && irq_pending() {
+                    return (n, Ok(StopReason::Done));
+                }
+            }
             if self.jit.enabled {
                 match self.run_translated(bus, pio, clock) {
                     Ok(0) => {}
@@ -602,9 +620,6 @@ impl Interpreter {
                 && self.instr_count > 100_000
             {
                 self.iso_reset = true;
-                return (n, Ok(StopReason::Done));
-            }
-            if n & 0xFF == 0 && self.regs.get_flag(crate::regs::IF) && irq_pending() {
                 return (n, Ok(StopReason::Done));
             }
         }
