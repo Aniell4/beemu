@@ -25,6 +25,15 @@ const MXCSR_DEFAULT: u32 = 0x1F80;
 /// ever needs to hold.
 const MAX_INSTR_BYTES: usize = 15;
 
+/// Depth of the crash-context ring, overridable with `BEEMU_TRACE_RING`.
+fn trace_ring_size() -> usize {
+    std::env::var("BEEMU_TRACE_RING")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(8192)
+}
+
 /// Size of the instruction prefetch window.
 ///
 /// Every byte past the longest instruction is one the next instruction can be
@@ -98,6 +107,23 @@ pub struct Interpreter {
     /// Prefetch-window refills. Against `instr_count` this says how many
     /// instructions each translation of the instruction stream served.
     pub ifetch_refills: u64,
+    /// The last instructions retired, for a post-mortem dump. Written here
+    /// rather than by the run loop because the run loop no longer sees every
+    /// instruction, and because CS and RIP are already to hand at this point.
+    pub trace: crate::trace::TraceRing,
+    /// Same opcode byte seen twice running with paging off: the guest is
+    /// ploughing through uniform data after a bad branch.
+    zero_run: u32,
+    /// The guest branched into uniform data and is ploughing through it one
+    /// byte at a time. Checked by the run loop after a batch.
+    pub runaway: bool,
+    /// Whether to record retired instructions. Off makes `BEEMU_FAST` fast.
+    pub tracing: bool,
+    /// Watch for a third-party bootloader jumping back to 0000:7C00, which
+    /// means it gave up and reset itself. Only meaningful when booting a disc.
+    pub watch_iso_reset: bool,
+    /// Set when that jump was seen.
+    pub iso_reset: bool,
     /// x87 floating-point state. See [`crate::x87`].
     fpu: crate::x87::Fpu,
     /// Bytes of the instruction stream already fetched, and the linear
@@ -229,6 +255,12 @@ impl Interpreter {
             body_started: false,
             snapshots_taken: 0,
             ifetch_refills: 0,
+            trace: crate::trace::TraceRing::new(trace_ring_size()),
+            zero_run: 0,
+            runaway: false,
+            tracing: !beemu_mem::debug_flag!("BEEMU_FAST"),
+            watch_iso_reset: false,
+            iso_reset: false,
             fpu: crate::x87::Fpu::new(),
             ifetch: [0; IFETCH_WINDOW],
             bytes_fetched: 0,
@@ -299,6 +331,81 @@ impl Interpreter {
         n: u8,
     ) -> Result<(), CpuError> {
         self.exception(bus, pio, n, None)
+    }
+
+    /// Record an instruction about to run, and notice a guest that has
+    /// branched into uniform data.
+    ///
+    /// The opcode bytes are only read with paging off: once the guest's own
+    /// tables are live the linear address is not where the code physically is,
+    /// and reading it cost two page walks per instruction. The addresses alone
+    /// are enough, and the code they name is still mapped when a fault stops
+    /// the machine.
+    fn note_retired(&mut self, bus: &dyn Bus, rip: u64) {
+        let cs = self.regs.seg.cs;
+        self.trace.push(cs, rip);
+        if self.regs.cr0 & (1u64 << 31) != 0 {
+            self.zero_run = 0;
+            return;
+        }
+        let cs_base = if self.regs.protected_mode() {
+            self.regs.seg_cache.cs.base as u64
+        } else {
+            (cs as u64) << 4
+        };
+        let phys = cs_base.wrapping_add(rip);
+        let b0 = bus.read8(phys);
+        if b0 == bus.read8(phys.wrapping_add(1)) {
+            self.zero_run += 1;
+            self.runaway |= self.zero_run == 16;
+        } else {
+            self.zero_run = 0;
+        }
+    }
+
+    /// Run up to `max` instructions without returning to the caller between
+    /// them.
+    ///
+    /// The run loop used to do a dozen checks around every single instruction.
+    /// What has to happen per instruction now happens here; what only has to
+    /// happen per batch stays with the caller. Stops early on anything the
+    /// caller must see: a halt, an error, a runaway, or a device raising a
+    /// line — a UART that sends one byte per interrupt makes no progress if
+    /// interrupts are only noticed at the end of a long batch.
+    pub fn run_upto(
+        &mut self,
+        bus: &mut dyn Bus,
+        pio: &mut dyn PioBus,
+        clock: &mut VirtualClock,
+        max: u32,
+        irq_pending: &dyn Fn() -> bool,
+    ) -> (u32, Result<StopReason, CpuError>) {
+        let mut n = 0;
+        while n < max {
+            let r = self.step(bus, pio, clock);
+            n += 1;
+            match r {
+                Ok(StopReason::Done) => {}
+                other => return (n, other),
+            }
+            if self.runaway {
+                return (n, Ok(StopReason::Done));
+            }
+            // A disc's own bootloader landing back on 0000:7C00 long after POST
+            // has reset itself and is about to do the whole thing again.
+            if self.watch_iso_reset
+                && self.regs.rip == 0x7C00
+                && self.regs.seg.cs == 0
+                && self.instr_count > 100_000
+            {
+                self.iso_reset = true;
+                return (n, Ok(StopReason::Done));
+            }
+            if n & 0xFF == 0 && self.regs.get_flag(crate::regs::IF) && irq_pending() {
+                return (n, Ok(StopReason::Done));
+            }
+        }
+        (n, Ok(StopReason::Done))
     }
 
     // ---- instruction fetch (CS:IP/EIP/RIP, little-endian) ----
@@ -2298,6 +2405,9 @@ impl CpuBackend for Interpreter {
         // Save the instruction start address for page-fault restart.
         let instr_start = self.regs.rip;
         self.instr_count = self.instr_count.wrapping_add(1);
+        if self.tracing {
+            self.note_retired(bus, instr_start);
+        }
         // Apply A/D-bit updates queued by the previous instruction's walks.
         if !self.pending_ad.is_empty() {
             self.apply_ad_updates(bus);

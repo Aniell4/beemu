@@ -31,16 +31,6 @@ const PHASE3_MBR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/phase3.bin")
 /// Real-mode MBR load address.
 const MBR_LOAD: u64 = 0x7C00;
 
-/// Depth of the always-on crash-context ring buffer (instructions retained).
-///
-/// This is written once per retired instruction, so the whole ring is walked
-/// through every `TRACE_RING` instructions. Sized to stay in cache: at a few
-/// hundred thousand entries the ring was several megabytes, and streaming it
-/// evicted the emulator's own working set on every pass — paying memory
-/// bandwidth on every guest instruction for history that only gets read after
-/// a fault, and then only the tail of it.
-const TRACE_RING: usize = 8192;
-
 /// Safety cap per batch of instructions before yielding to the event loop.
 const BATCH_SIZE: u64 = 500_000;
 /// Safety cap so a runaway guest can't loop forever.
@@ -613,6 +603,10 @@ fn main() {
     let mut irqs_delivered: u64 = 0;
     let mut halted = false;
     let mut errored = false;
+    // Host time spent rendering and polling since the timers were last
+    // advanced. It is taken off the guest's clock rather than handed to it —
+    // see `VirtualClock::charge_host_overhead`.
+    let mut host_overhead = Duration::ZERO;
     let mut last_frame = Instant::now();
     let mut last_tick = Instant::now();
     let mut last_tick_instr: u64 = snap_start_instr;
@@ -625,19 +619,6 @@ fn main() {
     // A fixed ring with a wrapping index: this is written for every retired
     // instruction, and a VecDeque's push/pop pair showed up in the profile as
     // a measurable share of the outer loop.
-    // BEEMU_TRACE_RING=<n>: keep more (or less) crash context than the default.
-    // Chasing a fault whose cause is a long way back is worth the cache it
-    // costs; the default is sized for the common case, where it is not.
-    let trace_ring = env::var("BEEMU_TRACE_RING")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(TRACE_RING);
-    // Host time spent rendering and polling since the timers were last
-    // advanced. It is taken off the guest's clock rather than handed to it —
-    // see `VirtualClock::charge_host_overhead`.
-    let mut host_overhead = Duration::ZERO;
-    let mut trace_buf: TraceRing = TraceRing::new(trace_ring);
     let trace_on = env::var("BEEMU_TRACE").is_ok();
     let progress_on = trace_on || env::var("BEEMU_PROGRESS").is_ok();
     let rsp_trap = env::var("BEEMU_RSPTRAP").is_ok();
@@ -683,16 +664,26 @@ fn main() {
     // whether that PGD was seen before — so a fork's parent<->child switching is
     // visible even when the child reuses a recycled PGD.
     let mut prev_pgd: u64 = u64::MAX;
-    // BEEMU_FAST: skip the always-on crash-context ring buffer + runaway detector
-    // (2 paged mem reads + a VecDeque op per instruction) for long boot runs.
-    // Debug traps (trace/valtrap/rsptrap) still work but lose the ring-buffer
-    // history dump. Auto-disabled if any of those traps are requested.
-    let fast = env::var("BEEMU_FAST").is_ok()
-        && !trace_on && valtrap.is_none() && !rsp_trap && trunc_at.is_none() && !stack_trap;
+    // BEEMU_FAST turns off the crash-context ring and the runaway detector, both
+    // of which now live in the CPU — `Interpreter::tracing` reads the switch
+    // directly, so there is nothing for the run loop to decide.
     let mut next_progress: u64 = 20_000_000;
-    // Runaway detector: a run of `add [rax],al` (0x0000) means we jumped into a
-    // zero page. Trip early so the ring buffer still holds the offending branch.
-    let mut zero_run: u32 = 0;
+    // Whether the CPU may run a whole batch on its own. Each of these debug
+    // facilities has to look at every instruction as it retires, so any of them
+    // puts the run loop back in charge of stepping one at a time. The crash
+    // ring and the runaway detector are not in this list: they moved into the
+    // CPU, so they cost nothing here and stay on either way.
+    let batched = !cr3log
+        && !trace_on
+        && !rsp_trap
+        && !stack_trap
+        && rip_trap.is_none()
+        && valtrap.is_none()
+        && snap_save.is_none();
+    // The bootloader self-reset heuristic is checked inside the batch instead
+    // of keeping every disc boot — the case that matters most — stepping one
+    // instruction at a time through the run loop.
+    cpu.watch_iso_reset = is_iso;
 
     loop {
         // 0. If errored, stop everything.
@@ -734,7 +725,54 @@ fn main() {
         // 2. Execute a batch of instructions.
         // Sync A20 state from the shared Cell to the CPU.
         cpu.regs.a20_enabled = a20_state.get();
-        if !halted {
+        if !halted && batched {
+            // Nothing here needs to look at every instruction, so let the CPU
+            // run a whole run of them without coming back. The checks that do
+            // have to happen per instruction — the crash-context ring, the
+            // runaway detector, interrupt latency — moved into `run_upto`.
+            let mut budget = BATCH_SIZE;
+            if let Some(limit) = stop_after {
+                budget = budget.min(limit.saturating_sub(instructions));
+            }
+            budget = budget.min(MAX_INSTRUCTIONS.saturating_sub(instructions));
+            if budget == 0 {
+                eprintln!("beemu: stopping after {instructions} instructions (BEEMU_STOPAFTER)");
+                halted = true;
+            } else {
+                let pending = || {
+                    pic.borrow().pending_irqs() || lapic.borrow().pending_vector.is_some()
+                };
+                let (n, res) =
+                    cpu.run_upto(&mut bus, &mut pio, &mut clock, budget as u32, &pending);
+                instructions += n as u64;
+                match res {
+                    Ok(StopReason::Done) => {}
+                    Ok(StopReason::Hlt) => halted = true,
+                    Err(e) => {
+                        eprintln!("beemu: CPU error: {e}");
+                        dump_trace_paged(&mut cpu, &bus);
+                        errored = true;
+                    }
+                }
+                if cpu.iso_reset {
+                    cpu.iso_reset = false;
+                    eprintln!(
+                        "=== ISO bootloader self-reset at instruction {instructions} ==="
+                    );
+                    errored = true;
+                }
+                if cpu.runaway {
+                    cpu.runaway = false;
+                    eprintln!(
+                        "beemu: RUNAWAY — executing uniform data @ rip={:#018x} (bad branch). \
+                         Trace below shows the offending branch:",
+                        cpu.regs().rip
+                    );
+                    dump_trace_paged(&mut cpu, &bus);
+                    errored = true;
+                }
+            }
+        } else if !halted {
             for batch_pos in 0..BATCH_SIZE {
                 // Interrupts are delivered by the outer loop, so a full batch
                 // between checks would leave a raised line waiting hundreds of
@@ -804,54 +842,6 @@ fn main() {
                     }
                 }
 
-                // Cheap always-on ring buffer for crash context (skipped in FAST).
-                let mut cur_b0 = 0u8;
-                if !fast {
-                    // The ring buffer reads code bytes at the *linear* address. Once
-                    // the guest turns on paging (long mode / the kernel's own tables)
-                    // that is not the physical location of the code, so the bytes are
-                    // meaningless and the runaway check would misfire — gate it off
-                    // when paging is enabled (still record RIP history).
-                    let paging_on = cpu.regs().cr0 & (1u64 << 31) != 0;
-                    let (b0, b1) = if paging_on {
-                        // With paging on the opcode bytes are read back at dump
-                        // time instead. Reading them here cost two page walks
-                        // per instruction — on a whole distribution boot, most
-                        // of the time spent — for context that is only ever
-                        // looked at once, after a fault.
-                        (0, 0)
-                    } else {
-                        let cs_base: u64 = if cpu.regs().protected_mode() {
-                            cpu.regs().seg_cache.cs.base as u64
-                        } else {
-                            (cs_before as u64) << 4
-                        };
-                        let phys = cs_base.wrapping_add(rip_before);
-                        (beemu_mem::Bus::read8(&bus, phys), beemu_mem::Bus::read8(&bus, phys.wrapping_add(1)))
-                    };
-                    cur_b0 = b0;
-                    trace_buf.push(cs_before, rip_before);
-                    // Runaway = plowing through uniform data (0x0000, 0xa7a7, …)
-                    // one byte at a time: same opcode byte in both positions. Only
-                    // meaningful without paging (see above).
-                    if !paging_on && b0 == b1 { zero_run += 1; } else { zero_run = 0; }
-                    if zero_run == 16 {
-                        eprintln!("beemu: RUNAWAY — executing uniform data @ rip={rip_before:#018x} op={b0:02x} (bad branch). Trace below shows the offending branch:");
-                        if let Ok(spec) = env::var("BEEMU_DUMP") {
-                            let parts: Vec<&str> = spec.split(':').collect();
-                            let addr = u64::from_str_radix(parts[0].trim_start_matches("0x"), 16).unwrap_or(0);
-                            let len = parts.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(64);
-                            let mut out = Vec::with_capacity(len as usize);
-                            for i in 0..len { out.push(beemu_mem::Bus::read8(&bus, addr + i)); }
-                            let _ = std::fs::write("/tmp/beemu_dump.bin", &out);
-                            eprintln!("beemu: dumped {len} bytes @ {addr:#x}");
-                        }
-                        dump_trace_paged(&trace_buf, &mut cpu, &bus);
-                        errored = true;
-                        break;
-                    }
-                }
-
                 // Verbose trace (opt-in). BEEMU_TRACE_LO/HI restrict tracing to a
                 // RIP window (hex), keeping it fast enough to reach deep code.
                 if trace_on && rip_before >= trace_lo && rip_before < trace_hi {
@@ -879,7 +869,7 @@ fn main() {
                                 "beemu: RSP went wild ({:#x}) at instr @ cs={cs_before:#06x} rip={rip_before:#018x}",
                                 cpu.regs.gpr[RSP]
                             );
-                            dump_trace_paged(&trace_buf, &mut cpu, &bus);
+                            dump_trace_paged(&mut cpu, &bus);
                             errored = true;
                             break;
                         }
@@ -915,7 +905,7 @@ fn main() {
                                 dump_watch_state(&mut cpu, &bus);
                                 dump_pointer_windows(&mut cpu, &bus);
                                 dump_guest_memory(&mut cpu, &bus);
-                                dump_trace_paged(&trace_buf, &mut cpu, &bus);
+                                dump_trace_paged(&mut cpu, &bus);
                                 errored = true;
                                 break;
                             }
@@ -930,7 +920,7 @@ fn main() {
                                 "beemu: STACKTRAP user code executing at {:#018x} (instr {instructions}) rsp={:#x} cr3={:#x} — corrupted return address/pointer (slot ~= rsp-8)",
                                 cpu.regs().rip, cpu.regs().gpr[RSP], cpu.regs().cr3
                             );
-                            dump_trace_paged(&trace_buf, &mut cpu, &bus);
+                            dump_trace_paged(&mut cpu, &bus);
                             errored = true;
                             break;
                         }
@@ -945,7 +935,7 @@ fn main() {
                                         eprintln!(
                                             "beemu: TRUNCAT {name}={v:#x} entering {at:#018x} (instr {instructions})"
                                         );
-                                        dump_trace_paged(&trace_buf, &mut cpu, &bus);
+                                        dump_trace_paged(&mut cpu, &bus);
                                         errored = true;
                                         break;
                                     }
@@ -960,12 +950,13 @@ fn main() {
                                     || r.gpr[RSI] == v || r.gpr[RDI] == v || r.gpr[R8] == v || r.gpr[R9] == v
                                     || r.gpr[R10] == v || r.gpr[R11] == v
                             } else {
-                                cur_b0 == 0xC3 && r.gpr[RAX] == v
+                                cpu.debug_read_linear(&bus, rip_before) == 0xC3
+                                    && cpu.regs().gpr[RAX] == v
                             };
                             if hit && !valtrap_hit {
                                 valtrap_hit = true;
                                 eprintln!("beemu: VALTRAP {v:#x} @ rip={rip_before:#018x} (instr {instructions})");
-                                dump_trace_paged(&trace_buf, &mut cpu, &bus);
+                                dump_trace_paged(&mut cpu, &bus);
                                 errored = true;
                                 break;
                             }
@@ -995,7 +986,7 @@ fn main() {
                                 eprintln!("beemu: dumped {len} bytes @ {addr:#x} to /tmp/beemu_dump.bin");
                             }
                             if env::var("BEEMU_HLTTRACE").is_ok() {
-                                dump_trace_paged(&trace_buf, &mut cpu, &bus);
+                                dump_trace_paged(&mut cpu, &bus);
                             }
                         }
                         halted = true;
@@ -1006,7 +997,7 @@ fn main() {
                             "beemu: unimplemented @{ip:#018x}: opcode {opcode:#06x} ({note})"
                         );
                         dump_guest_memory(&mut cpu, &bus);
-                        dump_trace_paged(&trace_buf, &mut cpu, &bus);
+                        dump_trace_paged(&mut cpu, &bus);
                         errored = true;
                         break;
                     }
@@ -1025,13 +1016,13 @@ fn main() {
                             cpu.regs().cr3
                         );
                         dump_guest_memory(&mut cpu, &bus);
-                        dump_trace_paged(&trace_buf, &mut cpu, &bus);
+                        dump_trace_paged(&mut cpu, &bus);
                         errored = true;
                         break;
                     }
                     Err(e) => {
                         eprintln!("beemu: CPU error: {e}");
-                        dump_trace_paged(&trace_buf, &mut cpu, &bus);
+                        dump_trace_paged(&mut cpu, &bus);
                         halted = true;
                         break;
                     }
@@ -1190,7 +1181,7 @@ fn main() {
                 r.gpr[RAX], r.gpr[RBX], r.gpr[RCX], r.gpr[RDX], r.gpr[RSI], r.gpr[RDI], r.gpr[RBP], r.gpr[RSP]);
             eprintln!("  r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
                 r.gpr[R8], r.gpr[R9], r.gpr[R10], r.gpr[R11], r.gpr[R12], r.gpr[R13], r.gpr[R14], r.gpr[R15]);
-            dump_trace_paged(&trace_buf, &mut cpu, &bus);
+            dump_trace_paged(&mut cpu, &bus);
             break;
         }
         // Otherwise, if halted with nothing pending, idle until an interrupt.
@@ -1420,80 +1411,15 @@ fn load_snapshot(path: &str) -> (beemu_cpu::regs::Regs, Vec<u8>, u64) {
     (regs, ram, instrs)
 }
 
-/// Print the last instructions leading up to a fault (ring-buffer contents).
-/// The last few hundred thousand instructions, kept so a crash can say what
-/// led to it.
-///
-/// A fixed buffer with a wrapping write index rather than a queue: this is
-/// touched once per retired instruction, and the queue's bookkeeping was a
-/// visible share of the outer loop in a profile.
-struct TraceRing {
-    entries: Box<[TraceEntry]>,
-    /// Where the next entry goes.
-    next: usize,
-    /// Entries written so far, saturating at the buffer size.
-    filled: usize,
-    /// Instructions pushed since reset. Entries are numbered from this at
-    /// dump time rather than each carrying its own count.
-    total: u64,
-}
-
-/// One retired instruction. The instruction number is left out — it is the
-/// running total minus the entry's distance from the newest — which keeps the
-/// record to one 16-byte slot instead of 24.
-#[derive(Clone, Copy)]
-struct TraceEntry {
-    rip: u64,
-    cs: u16,
-}
-
-impl TraceRing {
-    fn new(capacity: usize) -> Self {
-        Self {
-            entries: vec![TraceEntry { rip: 0, cs: 0 }; capacity].into_boxed_slice(),
-            next: 0,
-            filled: 0,
-            total: 0,
-        }
-    }
-
-    #[inline]
-    fn push(&mut self, cs: u16, rip: u64) {
-        self.entries[self.next] = TraceEntry { rip, cs };
-        self.next += 1;
-        if self.next == self.entries.len() {
-            self.next = 0;
-        }
-        if self.filled < self.entries.len() {
-            self.filled += 1;
-        }
-        self.total += 1;
-    }
-
-    fn len(&self) -> usize {
-        self.filled
-    }
-
-    /// Oldest entry first, each paired with the instruction number it had.
-    fn iter(&self) -> impl Iterator<Item = (u64, u16, u64)> + '_ {
-        let start = if self.filled < self.entries.len() {
-            0
-        } else {
-            self.next
-        };
-        let first = self.total - self.filled as u64;
-        (0..self.filled).map(move |i| {
-            let e = self.entries[(start + i) % self.entries.len()];
-            (first + i as u64, e.cs, e.rip)
-        })
-    }
-}
-
 /// Dump the instruction ring buffer, reading each recorded RIP's opcode bytes
 /// through the guest's current page tables. Recording the bytes as the guest
 /// ran would cost two page walks per instruction; the addresses are enough,
 /// and the code they point at is still there when a fault stops the machine.
-fn dump_trace_paged(buf: &TraceRing, cpu: &mut Interpreter, bus: &dyn beemu_mem::Bus) {
+fn dump_trace_paged(cpu: &mut Interpreter, bus: &dyn beemu_mem::Bus) {
+    // Cloned so the ring can be read while the CPU is borrowed to translate
+    // each recorded address. It is a crash path; the copy costs nothing that
+    // matters.
+    let buf = cpu.trace.clone();
     eprintln!("=== last {} instructions before fault ===", buf.len());
     for (n, cs, rip) in buf.iter() {
         let b0 = cpu.debug_read_linear(bus, rip);
