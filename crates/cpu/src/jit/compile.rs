@@ -16,7 +16,7 @@
 //! guest instructions it retired. It keeps the context in RBX and the guest
 //! register file in R12, both callee-saved so they survive the calls it makes.
 
-use super::emit::{AluOp, Cond, Emitter, Reg, RIP_OFF};
+use super::emit::{AluOp, Cond, Emitter, Reg, RFLAGS_OFF, RIP_OFF};
 use crate::decode::layout;
 use crate::modrm::Modrm32Full;
 use crate::regs::Regs;
@@ -235,6 +235,36 @@ fn call_mem_write(e: &mut Emitter, ctx: Reg, seg: u8, size: u8, val: Reg, leaves
     check_exit(e, ctx, leaves);
 }
 
+/// The condition code a `Jcc`/`SETcc` low nibble names.
+fn cond_of(n: u8) -> Cond {
+    match n {
+        0x0 => Cond::O,
+        0x1 => Cond::No,
+        0x2 => Cond::B,
+        0x3 => Cond::Ae,
+        0x4 => Cond::E,
+        0x5 => Cond::Ne,
+        0x6 => Cond::Be,
+        0x7 => Cond::A,
+        0x8 => Cond::S,
+        0x9 => Cond::Ns,
+        0xA => Cond::P,
+        0xB => Cond::Np,
+        0xC => Cond::L,
+        0xD => Cond::Ge,
+        0xE => Cond::Le,
+        _ => Cond::G,
+    }
+}
+
+/// Emit a call back into the interpreter for one instruction.
+fn fallback_one(e: &mut Emitter, ctx: Reg, len: u8) -> Option<(How, u8)> {
+    e.mov_r_r(Reg::Rdi, ctx);
+    e.mov_r_imm64(Reg::Rax, super::rt::interpret_one as *const () as u64);
+    e.call_r(Reg::Rax);
+    Some((How::Fallback, len))
+}
+
 /// Translate one instruction. `None` means it ends the block.
 #[allow(clippy::too_many_arguments)]
 fn translate_one(
@@ -365,6 +395,114 @@ fn translate_one(
                     e.mov_r_mem_w(Reg::Rcx, state, gpr_at(reg), wide);
                     e.test_r_r(Reg::Rax, Reg::Rcx, wide);
                     e.merge_flags(state, Reg::Rcx, Reg::Rdx);
+                    advance_rip(e, state, l.len);
+                    return Some((How::Native, l.len));
+                }
+
+                // Widening moves. x86-64 code is full of these: bytes and
+                // words coming out of structures, and MOVSXD wherever a 32-bit
+                // index becomes a pointer offset.
+                if matches!(l.opcode, 0x0FB6 | 0x0FB7 | 0x0FBE | 0x0FBF | 0x63) {
+                    e.mov_r_mem(Reg::Rax, state, gpr_at(rm));
+                    match l.opcode {
+                        0x63 => e.movsxd_r_r(Reg::Rax, Reg::Rax),
+                        0x0FB6 => e.movx_r_r(Reg::Rax, Reg::Rax, 1, false),
+                        0x0FB7 => e.movx_r_r(Reg::Rax, Reg::Rax, 2, false),
+                        0x0FBE => e.movx_r_r(Reg::Rax, Reg::Rax, 1, true),
+                        _ => e.movx_r_r(Reg::Rax, Reg::Rax, 2, true),
+                    }
+                    if !wide && l.opcode != 0x63 {
+                        // A 32-bit destination keeps only the low half.
+                        e.alu_r_imm32_w(AluOp::And, Reg::Rax, -1, false);
+                    }
+                    e.mov_mem_r(state, gpr_at(reg), Reg::Rax);
+                    advance_rip(e, state, l.len);
+                    return Some((How::Native, l.len));
+                }
+
+                // Shifts by an immediate, and by one.
+                if matches!(l.opcode, 0xC1 | 0xD1) {
+                    let ext = (modrm >> 3) & 7;
+                    // Only the shifts whose flags the host sets identically;
+                    // the rotates through carry are not among them.
+                    if matches!(ext, 4 | 5 | 7) {
+                        let by = if l.opcode == 0xD1 {
+                            1
+                        } else {
+                            match l.imm_at {
+                                Some((a, _)) => read(at + a as u32),
+                                None => return fallback_one(e, ctx, l.len),
+                            }
+                        };
+                        e.mov_r_mem_w(Reg::Rax, state, gpr_at(rm), wide);
+                        e.shift_r_imm8(Reg::Rax, by, ext, wide);
+                        e.mov_mem_r(state, gpr_at(rm), Reg::Rax);
+                        e.merge_flags(state, Reg::Rcx, Reg::Rdx);
+                        advance_rip(e, state, l.len);
+                        return Some((How::Native, l.len));
+                    }
+                }
+
+                // IMUL r, r/m — the two-operand form.
+                if l.opcode == 0x0FAF {
+                    e.mov_r_mem_w(Reg::Rax, state, gpr_at(reg), wide);
+                    e.mov_r_mem_w(Reg::Rcx, state, gpr_at(rm), wide);
+                    e.imul_r_r(Reg::Rax, Reg::Rcx, wide);
+                    e.mov_mem_r(state, gpr_at(reg), Reg::Rax);
+                    e.merge_flags(state, Reg::Rcx, Reg::Rdx);
+                    advance_rip(e, state, l.len);
+                    return Some((How::Native, l.len));
+                }
+
+                // The F7 group's unary and immediate forms: TEST, NOT, NEG.
+                if l.opcode == 0xF7 {
+                    let ext = (modrm >> 3) & 7;
+                    if matches!(ext, 0 | 2 | 3) {
+                        e.mov_r_mem_w(Reg::Rax, state, gpr_at(rm), wide);
+                        match ext {
+                            0 => {
+                                let imm = match l.imm_at {
+                                    Some((a, w2)) => {
+                                        let mut v: i64 = 0;
+                                        for i in 0..w2 {
+                                            v |= (read(at + a as u32 + i as u32) as i64) << (8 * i);
+                                        }
+                                        let bits = 64 - 8 * w2 as u32;
+                                        ((v << bits) >> bits) as i32
+                                    }
+                                    None => return fallback_one(e, ctx, l.len),
+                                };
+                                e.test_r_imm32(Reg::Rax, imm, wide);
+                            }
+                            // NOT sets no flags at all.
+                            2 => {
+                                e.unary_r(Reg::Rax, 2, wide);
+                                e.mov_mem_r(state, gpr_at(rm), Reg::Rax);
+                                advance_rip(e, state, l.len);
+                                return Some((How::Native, l.len));
+                            }
+                            _ => {
+                                e.unary_r(Reg::Rax, 3, wide);
+                                e.mov_mem_r(state, gpr_at(rm), Reg::Rax);
+                            }
+                        }
+                        e.merge_flags(state, Reg::Rcx, Reg::Rdx);
+                        advance_rip(e, state, l.len);
+                        return Some((How::Native, l.len));
+                    }
+                }
+
+                // SETcc: a condition turned into a byte, which is how compiled
+                // comparisons reach a variable.
+                if (0x0F90..=0x0F9F).contains(&l.opcode) {
+                    let c = cond_of((l.opcode & 0xF) as u8);
+                    // The guest's flags have to be the host's for this.
+                    e.mov_r_mem(Reg::Rax, state, RFLAGS_OFF);
+                    e.push(Reg::Rax);
+                    e.popfq();
+                    e.mov_r_mem(Reg::Rax, state, gpr_at(rm));
+                    e.setcc_r(c, Reg::Rax);
+                    e.mov_mem_r(state, gpr_at(rm), Reg::Rax);
                     advance_rip(e, state, l.len);
                     return Some((How::Native, l.len));
                 }
@@ -640,6 +778,10 @@ pub fn compile_min(
     // must be host code: an instruction that falls back costs a call *and* the
     // interpreter's full price. Anything else is left to the interpreter,
     // where it is cheaper.
+    // Half native, measured. Demanding three quarters makes each block better
+    // and makes them far too rare: block entries fell from 17.7M to 3.6M and
+    // the boot went from level with the interpreter to five seconds behind it.
+    // Coverage is worth more than per-block quality here.
     if count < min_instrs || native * 2 < count {
         return None;
     }

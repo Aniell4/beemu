@@ -313,6 +313,75 @@ impl Emitter {
         self.byte(by);
     }
 
+    /// `movzx`/`movsx r64, r8/r16` — widening a byte or word, which x86-64
+    /// code does constantly around chars and flags.
+    pub fn movx_r_r(&mut self, dst: Reg, src: Reg, from_bytes: u8, signed: bool) {
+        self.rex(true, dst.ext(), false, src.ext());
+        self.byte(0x0F);
+        self.byte(match (from_bytes, signed) {
+            (1, false) => 0xB6,
+            (2, false) => 0xB7,
+            (1, true) => 0xBE,
+            _ => 0xBF,
+        });
+        self.modrm(0b11, dst.low3(), src.low3());
+    }
+
+    /// `movsxd r64, r32` — sign-extending a 32-bit value, which is how array
+    /// indices reach pointer width.
+    pub fn movsxd_r_r(&mut self, dst: Reg, src: Reg) {
+        self.rex(true, dst.ext(), false, src.ext());
+        self.byte(0x63);
+        self.modrm(0b11, dst.low3(), src.low3());
+    }
+
+    /// `shl`/`shr`/`sar r32/r64, imm8`.
+    pub fn shift_r_imm8(&mut self, dst: Reg, by: u8, ext: u8, w: bool) {
+        self.rex(w, false, false, dst.ext());
+        self.byte(0xC1);
+        self.modrm(0b11, ext, dst.low3());
+        self.byte(by);
+    }
+
+    /// `imul r32/r64, r32/r64`.
+    pub fn imul_r_r(&mut self, dst: Reg, src: Reg, w: bool) {
+        self.rex(w, dst.ext(), false, src.ext());
+        self.byte(0x0F);
+        self.byte(0xAF);
+        self.modrm(0b11, dst.low3(), src.low3());
+    }
+
+    /// `neg`/`not r32/r64` — the F7 group's unary forms.
+    pub fn unary_r(&mut self, dst: Reg, ext: u8, w: bool) {
+        self.rex(w, false, false, dst.ext());
+        self.byte(0xF7);
+        self.modrm(0b11, ext, dst.low3());
+    }
+
+    /// `test r32/r64, imm32`.
+    pub fn test_r_imm32(&mut self, dst: Reg, v: i32, w: bool) {
+        self.rex(w, false, false, dst.ext());
+        self.byte(0xF7);
+        self.modrm(0b11, 0, dst.low3());
+        self.imm32(v);
+    }
+
+    /// `setcc r8` — the low byte of a register, leaving the rest alone.
+    pub fn setcc_r(&mut self, c: Cond, dst: Reg) {
+        // A REX prefix is needed for SPL/BPL/SIL/DIL and the extended
+        // registers; without one those byte encodings mean AH/CH/DH/BH.
+        if dst.ext() || dst.num() >= 4 {
+            self.rex(false, false, false, dst.ext());
+            if !dst.ext() {
+                // Force a bare REX so the byte register is the low one.
+                self.byte(0x40);
+            }
+        }
+        self.byte(0x0F);
+        self.byte(0x90 + c as u8);
+        self.modrm(0b11, 0, dst.low3());
+    }
+
     /// `push r64` / `pop r64`, for saving host registers across a call.
     pub fn push(&mut self, r: Reg) {
         self.rex(false, false, false, r.ext());
