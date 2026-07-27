@@ -554,6 +554,10 @@ impl Interpreter {
             let mut read = |o: u32| self.debug_read_linear(bus, start.wrapping_add(o as u64));
             if let Some(c) = crate::jit::compile::compile(&regs, &mut read) {
                 self.jit.insert(phys, mode, &c);
+                // This page holds code now, so no compiled store may reach it
+                // through the probe: such a store goes straight to RAM and
+                // would not invalidate what was translated from here.
+                self.jit_tlb.forget_writes_to(phys >> 12);
             }
             self.page_fault = saved_fault;
         }

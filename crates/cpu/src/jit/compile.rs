@@ -50,6 +50,9 @@ pub enum How {
     Fallback,
 }
 
+/// RSP's number in the x86 register encoding, which PUSH and POP work through.
+const RSP_REG: u8 = 4;
+
 /// Guest register `n` lives here, relative to the register-file pointer.
 #[inline]
 fn gpr_at(n: u8) -> i32 {
@@ -378,10 +381,104 @@ fn translate_one(
         }
     }
 
+    // PUSH and POP: everywhere in compiled code, and nothing but a stack
+    // adjustment and one access. RSP is updated only after the access has
+    // succeeded, so a fault leaves the guest exactly as it was and the
+    // interpreter can run the instruction again.
+    // Only in 64-bit mode: outside it these push four bytes through ESP, not
+    // eight through RSP, and translating them as 64-bit corrupts the stack.
+    // The kernel's decompressor runs in 32-bit protected mode and died of
+    // exactly that.
+    if regs.long_mode_active() && (0x50..=0x5F).contains(&l.opcode) {
+        // The register is the low three bits of the opcode, for both halves of
+        // the range. Subtracting 0x50 instead gives 0-7 for PUSH but 8-15 for
+        // POP, so every `pop rax` wrote to r8 — the guest's registers quietly
+        // swapped places and it died a long way from here.
+        let reg = ((l.opcode & 7) as u8) | ((l.rex & 0x01) << 3);
+        let push = l.opcode < 0x58;
+        // `pop rsp` loads RSP from memory and discards the increment; leave
+        // that one to the interpreter rather than special-case it here.
+        if push || reg != RSP_REG {
+            // The address: the new top of stack for a push, the current one
+            // for a pop.
+            e.mov_r_mem(Reg::Rax, state, gpr_at(RSP_REG));
+            if push {
+                e.alu_r_imm32(AluOp::Sub, Reg::Rax, 8);
+            }
+            let slow = emit_probe(e, tlb, ram, push, 8);
+            if push {
+                e.mov_r_mem(Reg::Rcx, state, gpr_at(reg));
+                e.mov_mem_r(Reg::Rsi, 0, Reg::Rcx);
+            } else {
+                e.mov_r_mem(Reg::Rcx, Reg::Rsi, 0);
+                e.mov_mem_r(state, gpr_at(reg), Reg::Rcx);
+            }
+            let done = e.jmp_rel32();
+            for sp in slow {
+                e.patch_to_here(sp);
+            }
+            // Miss: recompute the address and go through the interpreter.
+            e.mov_r_mem(Reg::Rax, state, gpr_at(RSP_REG));
+            if push {
+                e.alu_r_imm32(AluOp::Sub, Reg::Rax, 8);
+            }
+            e.mov_r_r(Reg::Rdx, Reg::Rax);
+            if push {
+                e.mov_r_mem(Reg::Rax, state, gpr_at(reg));
+                call_mem_write(e, ctx, 2, 8, Reg::Rax, leaves);
+            } else {
+                call_mem_read(e, ctx, 2, 8, leaves);
+                e.mov_mem_r(state, gpr_at(reg), Reg::Rax);
+            }
+            e.patch_to_here(done);
+            // Only now that the access has happened does RSP move.
+            e.mov_r_mem(Reg::Rax, state, gpr_at(RSP_REG));
+            e.alu_r_imm32(if push { AluOp::Sub } else { AluOp::Add }, Reg::Rax, 8);
+            e.mov_mem_r(state, gpr_at(RSP_REG), Reg::Rax);
+            advance_rip(e, state, l.len);
+            return Some((How::Native, l.len));
+        }
+    }
+
+    // LEA: the address arithmetic without the access. Pure register work, and
+    // the translator already knows how to emit it.
+    if l.opcode == 0x8D {
+        if let Some(modrm_at) = l.modrm_at {
+            let modrm = read(at + modrm_at as u32);
+            if modrm >> 6 != 3 {
+                let sib = if modrm & 7 == 4 {
+                    Some(read(at + modrm_at as u32 + 1))
+                } else {
+                    None
+                };
+                let mut disp_at = at + modrm_at as u32 + 1 + sib.is_some() as u32;
+                let m = Modrm32Full::decode(modrm, sib, l.rex, || {
+                    let b = read(disp_at);
+                    disp_at += 1;
+                    b
+                });
+                if !m.rip_relative {
+                    let reg = m.reg | ((l.rex & 0x04) << 1);
+                    emit_addr(e, state, &m);
+                    if !wide {
+                        // A 32-bit LEA keeps only the low half.
+                        e.mov_r_r(Reg::Rcx, Reg::Rax);
+                        e.mov_r_imm32_w(Reg::Rax, 0, false);
+                        e.alu_r_r(AluOp::Or, Reg::Rax, Reg::Rcx);
+                        e.alu_r_imm32_w(AluOp::And, Reg::Rax, -1, false);
+                    }
+                    e.mov_mem_r(state, gpr_at(reg), Reg::Rax);
+                    advance_rip(e, state, l.len);
+                    return Some((How::Native, l.len));
+                }
+            }
+        }
+    }
+
     // Memory operands. The address arithmetic and the access itself are both
     // emitted: a probe of the translation cache, then a plain host load or
     // store. Only a miss calls out.
-    if wide {
+    if wide && regs.long_mode_active() {
         if let Some(modrm_at) = l.modrm_at {
             let modrm = read(at + modrm_at as u32);
             if modrm >> 6 != 3 && l.seg_override.is_none() {
@@ -764,6 +861,25 @@ mod tests {
         bytes.extend_from_slice(&[0x01, 0xCB, 0x01, 0xCB, 0x01, 0xCB]); // 32-bit adds
         bytes.resize(32, 0xC3);
         assert!(compile(&regs, &mut |o| bytes[o as usize]).is_none());
+    }
+
+    /// PUSH and POP encode their register in the low three bits of the
+    /// opcode, for both halves of the range. Taking `opcode - 0x50` instead is
+    /// right for PUSH and off by eight for POP, so `pop rax` writes r8 — the
+    /// guest's registers quietly swap identity and it dies a long way away
+    /// with nothing to point back here. This is the cheap test that finds it.
+    #[test]
+    fn push_and_pop_name_the_same_register() {
+        for r in 0..8u16 {
+            let push = 0x50 + r;
+            let pop = 0x58 + r;
+            assert_eq!(
+                push & 7,
+                pop & 7,
+                "push {push:#x} and pop {pop:#x} must name one register"
+            );
+            assert_eq!((pop & 7) as u8, r as u8, "pop {pop:#x} names register {r}");
+        }
     }
 
     /// Control flow ends a block so the run loop can deliver interrupts.

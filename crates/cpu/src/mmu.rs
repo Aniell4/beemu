@@ -117,6 +117,19 @@ impl JitTlb {
         self.wtag = [NO_TAG; TLB_SIZE];
     }
 
+    /// Drop every write entry pointing into the given physical page.
+    ///
+    /// Called when a page becomes code. A compiled store bypasses the
+    /// bookkeeping that invalidates translations, so once anything has been
+    /// translated from a page, stores to it must go the slow way.
+    pub fn forget_writes_to(&mut self, frame_page: u64) {
+        for i in 0..TLB_SIZE {
+            if self.wtag[i] != NO_TAG && self.wframe[i] >> 12 == frame_page {
+                self.wtag[i] = NO_TAG;
+            }
+        }
+    }
+
     /// Drop any entry covering `linear_page`.
     ///
     /// Only 4 KB translations are ever stored, so unlike the interpreter's TLB
