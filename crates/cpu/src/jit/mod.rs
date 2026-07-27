@@ -262,7 +262,7 @@ mod tests {
     fn a_block_is_only_translated_once_it_is_hot() {
         let mut c = JitCache::new();
         c.enabled = true;
-        for i in 1..HOT_THRESHOLD {
+        for i in 1..compile::hot_threshold() {
             assert!(!c.note_visit(0x1000, 1), "cold at visit {i}");
         }
         assert!(c.note_visit(0x1000, 1), "hot at the threshold");
