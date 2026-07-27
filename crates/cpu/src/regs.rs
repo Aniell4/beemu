@@ -189,7 +189,13 @@ pub const R14: usize = 14;
 pub const R15: usize = 15;
 
 /// The architectural register file.
+///
+/// `repr(C)` because compiled blocks reach into this directly: the JIT emits
+/// loads and stores at fixed offsets from a pointer to it, so the layout is
+/// part of the interface and cannot be left to the compiler to choose. The
+/// offsets the emitter assumes are pinned by `jit_state_layout_is_pinned`.
 #[derive(Clone, Copy, Debug)]
+#[repr(C)]
 pub struct Regs {
     /// The sixteen general-purpose registers, in x86 encoding order (see the
     /// `R*` index constants). An array rather than named fields because most
