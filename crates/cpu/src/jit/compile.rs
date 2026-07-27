@@ -572,6 +572,30 @@ fn translate_one(
                     }
                 }
 
+                // Shifts by CL. Second only to MOVZX in the fallbacks a boot
+                // actually executes, at 12.4 million of them.
+                //
+                // The count is masked to five bits, or six with REX.W, and a
+                // count that masks to zero does nothing at all — including to
+                // the flags. That test cannot be done at translation time
+                // because the count is in a register, so it is emitted: the
+                // whole operation, flags included, is jumped over.
+                if l.opcode == 0xD3 && !class_off(b'h') {
+                    let ext = (modrm >> 3) & 7;
+                    if matches!(ext, 4 | 5 | 7) {
+                        e.mov_r_mem(Reg::Rcx, state, gpr_at(1));
+                        e.test_r_imm32(Reg::Rcx, if wide { 63 } else { 31 }, true);
+                        let nothing_to_do = e.jcc_rel32(Cond::E);
+                        e.mov_r_mem_w(Reg::Rax, state, gpr_at(rm), wide);
+                        e.shift_r_cl(Reg::Rax, ext, wide);
+                        e.mov_mem_r(state, gpr_at(rm), Reg::Rax);
+                        e.merge_flags(state, Reg::Rcx, Reg::Rdx);
+                        e.patch_to_here(nothing_to_do);
+                        advance_rip(e, state, l.len);
+                        return Some((How::Native, l.len));
+                    }
+                }
+
                 // IMUL r, r/m — the two-operand form.
                 if l.opcode == 0x0FAF && !class_off(b'i') {
                     e.mov_r_mem_w(Reg::Rax, state, gpr_at(reg), wide);
@@ -688,6 +712,16 @@ fn translate_one(
             e.patch_to_here(carry_on);
             return Some((How::Native, l.len));
         }
+    }
+
+    // The multi-byte NOP. It does nothing, which is exactly what makes it
+    // worth translating: calling into the interpreter to do nothing was two
+    // million of this boot's fallbacks. It is handled here rather than with
+    // the register forms because it is written with a memory operand it never
+    // reads — `nopw 0(%rax,%rax,1)` — so the register path never sees it.
+    if l.opcode == 0x0F1F {
+        advance_rip(e, state, l.len);
+        return Some((How::Native, l.len));
     }
 
     // PUSH and POP: everywhere in compiled code, and nothing but a stack
@@ -1116,6 +1150,25 @@ mod tests {
         run_one(&mut regs, &[0x48, 0x11, 0xD8]);
         assert_eq!(regs.gpr64(0), 0, "wrapped");
         assert_eq!(regs.rflags & 1, 1, "and said so");
+    }
+
+    /// A shift by CL, including the count that masks to zero — which must
+    /// leave both the value and the flags exactly as they were. Getting that
+    /// wrong is invisible until something branches on a stale flag.
+    #[test]
+    fn a_shift_by_cl_honours_a_zero_count() {
+        // shl rbx, cl
+        for (cl, want, flags_kept) in [(1u64, 8u64, false), (0, 4, true), (64, 4, true)] {
+            let mut regs = long_mode_regs();
+            regs.set_gpr64(3, 4); // rbx
+            regs.set_gpr64(1, cl); // rcx
+            regs.rflags |= 1; // a carry the guest is owed back if nothing happens
+            run_one(&mut regs, &[0x48, 0xD3, 0xE3]);
+            assert_eq!(regs.gpr64(3), want, "cl was {cl}");
+            if flags_kept {
+                assert_eq!(regs.rflags & 1, 1, "cl {cl} shifted nothing, so the flags stand");
+            }
+        }
     }
 
     /// A conditional branch is translated, not stopped at. When it falls

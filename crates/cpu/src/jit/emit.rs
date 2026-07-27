@@ -343,6 +343,13 @@ impl Emitter {
         self.byte(by);
     }
 
+    /// Shift by CL, the count register x86 fixes for the variable forms.
+    pub fn shift_r_cl(&mut self, dst: Reg, ext: u8, w: bool) {
+        self.rex(w, false, false, dst.ext());
+        self.byte(0xD3);
+        self.modrm(0b11, ext, dst.low3());
+    }
+
     /// `imul r32/r64, r32/r64`.
     pub fn imul_r_r(&mut self, dst: Reg, src: Reg, w: bool) {
         self.rex(w, dst.ext(), false, src.ext());
