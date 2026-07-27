@@ -15,6 +15,7 @@ use beemu_devices::{IdeController, Kbc8042, Lapic, Pic};
 use beemu_gpu::{VgaText, VGA_TEXT_BASE, VGA_TEXT_LEN};
 use beemu_mem::{Bus, NopPioBus, Pio, PioBus, PioBusImpl, PhysBus};
 use beemu_timing::VirtualClock;
+use beemu_cpu::regs::{RAX, RBX};
 
 const MBR_LOAD: u64 = 0x7C00;
 const RAM_4MB: usize = 4 * 1024 * 1024;
@@ -462,7 +463,7 @@ fn paging_64bit_2mb_and_4kb() {
     // linear 0x400000 maps to phys 0x180000 via the 4KB page.
     assert_eq!(bus.read32(0x180000), 0xCAFEBABE, "physical 0x180000 should have low 32 bits of written value");
     assert_eq!(
-        cpu.regs.rbx, 0xDEADBEEFCAFEBABE,
+        cpu.regs.gpr[RBX], 0xDEADBEEFCAFEBABE,
         "4KB page at 0x400000 should read the value written via 2MB page at 0x180000"
     );
 }
@@ -511,7 +512,7 @@ fn syscall_sysret_roundtrip() {
     assert!(r.is_ok(), "CPU error: {:?}", r.err());
 
     assert!(cpu.regs.long_mode_active(), "should be in long mode");
-    assert_eq!(cpu.regs.rax, 0x42, "RAX should be 0x42 after SYSCALL/SYSRET");
+    assert_eq!(cpu.regs.gpr[RAX], 0x42, "RAX should be 0x42 after SYSCALL/SYSRET");
 }
 
 // ---- Page fault with correct CR2 ----

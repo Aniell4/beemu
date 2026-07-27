@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use beemu_cpu::{CpuBackend, CpuError, Interpreter, StopReason};
-use beemu_devices::{Hpet, IdeController, IntelHostBridge, IoApic, IrqController, Kbc8042, Lapic, PciHostBridge, Pic, Pit, Port61, Uart16550};
+use beemu_devices::{Hpet, IdeController, IntelHostBridge, IoApic, IrqController, Kbc8042, Lapic, PciHostBridge, Pic, Pit, Port61, Rtc, Uart16550};
 use beemu_gpu::{VgaText, VGA_CRTC_BASE, VGA_TEXT_BASE, VGA_TEXT_LEN};
 use beemu_host_ui::{run_terminal, Display, InputEvent};
 use beemu_mem::{PhysBus, Pio, PioBus, PioBusImpl};
@@ -23,6 +23,7 @@ use beemu_platform::MachineProfile;
 use beemu_timing::VirtualClock;
 
 use bios::BiosServices;
+use beemu_cpu::regs::{RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15};
 
 /// Embedded Phase-3 kernel (fallback when no disk image is provided).
 const PHASE3_MBR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/phase3.bin"));
@@ -317,6 +318,21 @@ fn main() {
     let a20_port: Rc<RefCell<A20Port>> = Rc::new(RefCell::new(A20Port::new(a20_state.clone())));
     let reset_requested = a20_port.borrow().reset_requested.clone();
     pio.register(0x92, 1, a20_port.clone());
+
+    // Real-time clock and CMOS RAM. The guest has no other source for the wall
+    // clock: Linux reads these registers before it mounts anything, and what it
+    // finds becomes the system time. It is seeded from the host's clock, and
+    // from then on advances on guest time like every other timer.
+    let host_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let rtc: Rc<RefCell<Rtc>> = Rc::new(RefCell::new(Rtc::new(
+        host_unix,
+        ram_size as u64,
+        pic.clone(),
+    )));
+    pio.register(Rtc::BASE, Rtc::PORTS, rtc.clone());
 
     // LAPIC (MMIO at 0xFEE00000).
     let lapic: Rc<RefCell<Lapic>> = Rc::new(RefCell::new(Lapic::new()));
@@ -617,6 +633,10 @@ fn main() {
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|n| *n > 0)
         .unwrap_or(TRACE_RING);
+    // Host time spent rendering and polling since the timers were last
+    // advanced. It is taken off the guest's clock rather than handed to it —
+    // see `VirtualClock::charge_host_overhead`.
+    let mut host_overhead = Duration::ZERO;
     let mut trace_buf: TraceRing = TraceRing::new(trace_ring);
     let trace_on = env::var("BEEMU_TRACE").is_ok();
     let progress_on = trace_on || env::var("BEEMU_PROGRESS").is_ok();
@@ -838,7 +858,7 @@ fn main() {
                     let r = cpu.regs();
                     eprintln!(
                         "TRACE {instructions}: rip={rip_before:#018x} rax={:#x} rcx={:#x} rdx={:#x} rbx={:#x} rbp={:#x} rsp={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
-                        r.rax, r.rcx, r.rdx, r.rbx, r.rbp, r.rsp, r.rsi, r.rdi, r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15
+                        r.gpr[RAX], r.gpr[RCX], r.gpr[RDX], r.gpr[RBX], r.gpr[RBP], r.gpr[RSP], r.gpr[RSI], r.gpr[RDI], r.gpr[R8], r.gpr[R9], r.gpr[R10], r.gpr[R11], r.gpr[R12], r.gpr[R13], r.gpr[R14], r.gpr[R15]
                     );
                 }
 
@@ -854,10 +874,10 @@ fn main() {
                     Ok(StopReason::Done) => {
                         // RSP-sanity trap: during early boot the stack lives in
                         // low RAM; a wild RSP means an instruction corrupted it.
-                        if rsp_trap && (cpu.regs.rsp < 0x1000 || (cpu.regs.rsp >= ram_size as u64 && cpu.regs.rsp < 0xFFFF_0000_0000_0000)) {
+                        if rsp_trap && (cpu.regs.gpr[RSP] < 0x1000 || (cpu.regs.gpr[RSP] >= ram_size as u64 && cpu.regs.gpr[RSP] < 0xFFFF_0000_0000_0000)) {
                             eprintln!(
                                 "beemu: RSP went wild ({:#x}) at instr @ cs={cs_before:#06x} rip={rip_before:#018x}",
-                                cpu.regs.rsp
+                                cpu.regs.gpr[RSP]
                             );
                             dump_trace_paged(&trace_buf, &mut cpu, &bus);
                             errored = true;
@@ -887,9 +907,9 @@ fn main() {
                                 let r = cpu.regs();
                                 eprintln!("beemu: RIPTRAP reached {at:#018x} (instr {instructions})");
                                 eprintln!("  rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x}",
-                                    r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.rsp);
+                                    r.gpr[RAX], r.gpr[RBX], r.gpr[RCX], r.gpr[RDX], r.gpr[RSI], r.gpr[RDI], r.gpr[RBP], r.gpr[RSP]);
                                 eprintln!("  r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
-                                    r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15);
+                                    r.gpr[R8], r.gpr[R9], r.gpr[R10], r.gpr[R11], r.gpr[R12], r.gpr[R13], r.gpr[R14], r.gpr[R15]);
                                 let (phys, faulted) = cpu.debug_translate(&bus, at);
                                 eprintln!("  cr3={:#x} translate(rip)={phys:#x} faulted={faulted}", cpu.regs().cr3);
                                 dump_watch_state(&mut cpu, &bus);
@@ -908,7 +928,7 @@ fn main() {
                             valtrap_hit = true;
                             eprintln!(
                                 "beemu: STACKTRAP user code executing at {:#018x} (instr {instructions}) rsp={:#x} cr3={:#x} — corrupted return address/pointer (slot ~= rsp-8)",
-                                cpu.regs().rip, cpu.regs().rsp, cpu.regs().cr3
+                                cpu.regs().rip, cpu.regs().gpr[RSP], cpu.regs().cr3
                             );
                             dump_trace_paged(&trace_buf, &mut cpu, &bus);
                             errored = true;
@@ -918,7 +938,7 @@ fn main() {
                             if !valtrap_hit && cpu.regs().rip == at {
                                 let r = cpu.regs();
                                 for (name, v) in
-                                    [("rdi", r.rdi), ("rsi", r.rsi), ("rdx", r.rdx), ("rcx", r.rcx)]
+                                    [("rdi", r.gpr[RDI]), ("rsi", r.gpr[RSI]), ("rdx", r.gpr[RDX]), ("rcx", r.gpr[RCX])]
                                 {
                                     if v >> 32 == 0 && v & 0x8000_0000 != 0 {
                                         valtrap_hit = true;
@@ -936,11 +956,11 @@ fn main() {
                         if let Some(v) = valtrap {
                             let r = cpu.regs();
                             let hit = if valtrap_any {
-                                r.rax == v || r.rcx == v || r.rdx == v || r.rbx == v
-                                    || r.rsi == v || r.rdi == v || r.r8 == v || r.r9 == v
-                                    || r.r10 == v || r.r11 == v
+                                r.gpr[RAX] == v || r.gpr[RCX] == v || r.gpr[RDX] == v || r.gpr[RBX] == v
+                                    || r.gpr[RSI] == v || r.gpr[RDI] == v || r.gpr[R8] == v || r.gpr[R9] == v
+                                    || r.gpr[R10] == v || r.gpr[R11] == v
                             } else {
-                                cur_b0 == 0xC3 && r.rax == v
+                                cur_b0 == 0xC3 && r.gpr[RAX] == v
                             };
                             if hit && !valtrap_hit {
                                 valtrap_hit = true;
@@ -1089,11 +1109,13 @@ fn main() {
             last_tick_instr = instructions;
             d
         } else {
-            let elapsed = now.duration_since(last_tick);
+            let elapsed = now.duration_since(last_tick).saturating_sub(host_overhead);
             last_tick = now;
+            host_overhead = Duration::ZERO;
             elapsed.as_nanos() as u64
         };
         pit.borrow_mut().tick(elapsed_nanos);
+        rtc.borrow_mut().tick(elapsed_nanos);
         lapic.borrow_mut().tick(elapsed_nanos);
         hpet.borrow_mut().tick(elapsed_nanos);
 
@@ -1118,6 +1140,7 @@ fn main() {
         }
 
         // 4. Poll host events.
+        let host_t0 = Instant::now();
         let mut should_quit = false;
         if let Some(d) = &mut display {
             for ev in d.poll_events() {
@@ -1144,6 +1167,14 @@ fn main() {
                 run_terminal(&vga.borrow());
                 last_terminal_print = now;
             }
+        // Charged the moment it is incurred, not at the next tick: the TSC is
+        // read straight off the clock, so deferring the subtraction would let
+        // it run ahead and then step *backwards* when the charge landed. A
+        // backwards TSC is worse than a fast one — Linux disqualifies the
+        // clocksource over it.
+        let host_d = host_t0.elapsed();
+        clock.charge_host_overhead(host_d);
+        host_overhead += host_d;
 
         if should_quit {
             break;
@@ -1156,9 +1187,9 @@ fn main() {
             eprintln!("beemu: dead halt (HLT with IF=0) @ rip={:#018x} — stopping", cpu.regs().rip);
             let r = cpu.regs();
             eprintln!("  rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x}",
-                r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.rsp);
+                r.gpr[RAX], r.gpr[RBX], r.gpr[RCX], r.gpr[RDX], r.gpr[RSI], r.gpr[RDI], r.gpr[RBP], r.gpr[RSP]);
             eprintln!("  r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
-                r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15);
+                r.gpr[R8], r.gpr[R9], r.gpr[R10], r.gpr[R11], r.gpr[R12], r.gpr[R13], r.gpr[R14], r.gpr[R15]);
             dump_trace_paged(&trace_buf, &mut cpu, &bus);
             break;
         }
@@ -1252,10 +1283,10 @@ fn dump_pointer_windows(cpu: &mut Interpreter, bus: &beemu_mem::PhysBus) {
     let r = *cpu.regs();
     let ram = bus.ram_size() as u64;
     let named = [
-        ("rax", r.rax), ("rbx", r.rbx), ("rcx", r.rcx), ("rdx", r.rdx),
-        ("rsi", r.rsi), ("rdi", r.rdi), ("rbp", r.rbp), ("rsp", r.rsp),
-        ("r8", r.r8), ("r9", r.r9), ("r10", r.r10), ("r11", r.r11),
-        ("r12", r.r12), ("r13", r.r13), ("r14", r.r14), ("r15", r.r15),
+        ("rax", r.gpr[RAX]), ("rbx", r.gpr[RBX]), ("rcx", r.gpr[RCX]), ("rdx", r.gpr[RDX]),
+        ("rsi", r.gpr[RSI]), ("rdi", r.gpr[RDI]), ("rbp", r.gpr[RBP]), ("rsp", r.gpr[RSP]),
+        ("r8", r.gpr[R8]), ("r9", r.gpr[R9]), ("r10", r.gpr[R10]), ("r11", r.gpr[R11]),
+        ("r12", r.gpr[R12]), ("r13", r.gpr[R13]), ("r14", r.gpr[R14]), ("r15", r.gpr[R15]),
     ];
     for (name, v) in named {
         if v == 0 || (!paging && v + 64 > ram) {
@@ -1292,7 +1323,7 @@ fn dump_pointer_windows(cpu: &mut Interpreter, bus: &beemu_mem::PhysBus) {
     if paging {
         let mut ret = 0u64;
         for i in 0..8 {
-            ret |= (cpu.debug_read_linear(bus, r.rsp + i) as u64) << (i * 8);
+            ret |= (cpu.debug_read_linear(bus, r.gpr[RSP] + i) as u64) << (i * 8);
         }
         if ret > 0x1000 {
             let start = ret - 32;

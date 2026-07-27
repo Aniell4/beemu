@@ -17,6 +17,7 @@ use crate::modrm::{Modrm16Full, Modrm32Full};
 use crate::mmu::Tlb;
 use crate::regs::{Regs, AF, CF, DF, IF, OF, PF, SF, TF, ZF};
 use crate::regs;
+use crate::regs::{RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11};
 
 /// Power-on value of MXCSR: all exceptions masked, round-to-nearest.
 const MXCSR_DEFAULT: u32 = 0x1F80;
@@ -1153,8 +1154,8 @@ impl Interpreter {
             self.regs.seg.cs,
             self.regs.cr3,
             self.instr_count,
-            self.regs.rax, self.regs.rcx, self.regs.rdx, self.regs.rsi, self.regs.rdi,
-            self.regs.r8, self.regs.r9, self.regs.r10, self.regs.r11,
+            self.regs.gpr[RAX], self.regs.gpr[RCX], self.regs.gpr[RDX], self.regs.gpr[RSI], self.regs.gpr[RDI],
+            self.regs.gpr[R8], self.regs.gpr[R9], self.regs.gpr[R10], self.regs.gpr[R11],
         );
     }
 
@@ -1330,7 +1331,7 @@ impl Interpreter {
     }
     /// Push a 64-bit value (used in 64-bit mode, stack is always 64-bit).
     fn push64(&mut self, bus: &mut dyn Bus, v: u64) {
-        let sp = self.regs.rsp.wrapping_sub(8);
+        let sp = self.regs.gpr[RSP].wrapping_sub(8);
         self.write_mem64_32(bus, 2, sp, v);
         // Commit the decremented RSP only if the store didn't page-fault. A
         // demand-paging #PF on the stack write restarts the whole instruction;
@@ -1338,17 +1339,17 @@ impl Interpreter {
         // time — which silently corrupted a fork's return frame (RSP 8 low) and
         // crashed init on the first fork+exec.
         if self.page_fault.is_none() {
-            self.regs.rsp = sp;
+            self.regs.gpr[RSP] = sp;
         }
     }
     /// Pop a 64-bit value (used in 64-bit mode).
     fn pop64(&mut self, bus: &mut dyn Bus) -> u64 {
-        let sp = self.regs.rsp;
+        let sp = self.regs.gpr[RSP];
         let v = self.read_mem64_32(bus, 2, sp);
         // Advance RSP only if the load didn't fault, so a #PF on the read
         // restarts the instruction cleanly (see push64).
         if self.page_fault.is_none() {
-            self.regs.rsp = sp.wrapping_add(8);
+            self.regs.gpr[RSP] = sp.wrapping_add(8);
         }
         v
     }
@@ -1379,18 +1380,18 @@ impl Interpreter {
                 base_hi: crate::modrm::Reg::None,
                 base_lo: crate::modrm::Reg::None,
                 disp: 0,
-                eff_addr32: None,
-                rip_rel_disp: None,
+                addr_kind: crate::modrm::AddrKind::Addr16,
+                addr: 0,
             };
         }
         // RIP-relative (64-bit mode, mod=00 rm=101) is resolved lazily at access
         // time: it is relative to the END of the whole instruction, which may
         // include an immediate fetched *after* this ModR/M. Everything else has a
         // fixed effective address we can compute now.
-        let (eff_addr32, rip_rel_disp) = if m32.rip_relative && self.regs.long_mode_active() {
-            (None, Some(m32.disp))
+        let (addr_kind, addr) = if m32.rip_relative && self.regs.long_mode_active() {
+            (crate::modrm::AddrKind::RipRel, m32.disp as i64 as u64)
         } else {
-            (Some(self.rm_addr32(&m32)), None)
+            (crate::modrm::AddrKind::Addr32, self.rm_addr32(&m32))
         };
         Modrm16Full {
             reg: m32.reg,
@@ -1400,8 +1401,8 @@ impl Interpreter {
             base_hi: crate::modrm::Reg::None,
             base_lo: crate::modrm::Reg::None,
             disp: 0,
-            eff_addr32,
-            rip_rel_disp,
+            addr_kind,
+            addr,
         }
     }
     fn rm_off(&self, m: &Modrm16Full) -> u16 {
@@ -1416,12 +1417,10 @@ impl Interpreter {
     /// (pre-computed), and 64-bit RIP-relative (resolved against the current RIP,
     /// which by access time points to the end of the instruction) addressing.
     fn rm_off_auto(&self, m: &Modrm16Full) -> u64 {
-        if let Some(disp) = m.rip_rel_disp {
-            self.regs.rip.wrapping_add(disp as i64 as u64)
-        } else if let Some(addr) = self.eff_lin(m) {
-            addr
-        } else {
-            self.rm_off(m) as u64
+        match m.addr_kind {
+            crate::modrm::AddrKind::RipRel => self.regs.rip.wrapping_add(m.addr),
+            crate::modrm::AddrKind::Addr32 => m.addr,
+            crate::modrm::AddrKind::Addr16 => self.rm_off(m) as u64,
         }
     }
     /// The 32/64-bit effective linear offset for a memory operand, or `None` when
@@ -1429,10 +1428,10 @@ impl Interpreter {
     /// is resolved here against the current RIP (end of instruction at access
     /// time). Callers use `Some` to take the 32-bit access path, `None` the 16-bit.
     fn eff_lin(&self, m: &Modrm16Full) -> Option<u64> {
-        if let Some(disp) = m.rip_rel_disp {
-            Some(self.regs.rip.wrapping_add(disp as i64 as u64))
-        } else {
-            m.eff_addr32
+        match m.addr_kind {
+            crate::modrm::AddrKind::RipRel => Some(self.regs.rip.wrapping_add(m.addr)),
+            crate::modrm::AddrKind::Addr32 => Some(m.addr),
+            crate::modrm::AddrKind::Addr16 => None,
         }
     }
 
@@ -2243,7 +2242,7 @@ impl Interpreter {
         if beemu_mem::debug_flag!("BEEMU_FAULTDBG") {
             eprintln!(
                 "#PF @ instr_start={instr_start:#x} cr2={addr:#x} ec={error_code:#x} rsp={:#x} cr3={:#x} idtr={:#x} long={}",
-                self.regs.rsp, self.regs.cr3, self.regs.idtr_base, self.regs.long_mode_active()
+                self.regs.gpr[RSP], self.regs.cr3, self.regs.idtr_base, self.regs.long_mode_active()
             );
         }
         // A user-mode access to the first page is never something a working
@@ -2260,8 +2259,8 @@ impl Interpreter {
                  code={bytes:02x?}\n  \
                  rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x}\n  \
                  rbp={:#x} rsp={:#x} r8={:#x} r12={:#x} r13={:#x} r14={:#x}",
-                self.regs.rax, self.regs.rbx, self.regs.rcx, self.regs.rdx,
-                self.regs.rsi, self.regs.rdi, self.regs.rbp, self.regs.rsp,
+                self.regs.gpr[RAX], self.regs.gpr[RBX], self.regs.gpr[RCX], self.regs.gpr[RDX],
+                self.regs.gpr[RSI], self.regs.gpr[RDI], self.regs.gpr[RBP], self.regs.gpr[RSP],
                 self.regs.gpr64(8), self.regs.gpr64(12), self.regs.gpr64(13), self.regs.gpr64(14),
             );
         }
@@ -2446,10 +2445,10 @@ impl CpuBackend for Interpreter {
                     5 => {
                         // RAX, imm32 (sign-extended to 64-bit)
                         let imm = self.fetch32(bus) as i32 as i64 as u64;
-                        let a = self.regs.rax;
+                        let a = self.regs.gpr[RAX];
                         let res = self.alu_op64(alu, a, imm);
                         if Self::alu_writes_back(alu) {
-                            self.regs.rax = res;
+                            self.regs.gpr[RAX] = res;
                         }
                     }
                     _ => unreachable!(),
@@ -2707,7 +2706,7 @@ impl CpuBackend for Interpreter {
                 // to 64 bits and the test is against the full RAX.
                 if osize == 8 {
                     let imm = self.fetch32(bus) as i32 as i64 as u64;
-                    let a = self.regs.rax;
+                    let a = self.regs.gpr[RAX];
                     self.alu_op64(Alu::And, a, imm);
                 } else {
                     let imm = if osize == 4 {
@@ -2768,7 +2767,7 @@ impl CpuBackend for Interpreter {
                 8 => {
                     // CDQE: EAX -> RAX.
                     let eax = self.regs.gpr32(0) as i32;
-                    self.regs.rax = eax as i64 as u64;
+                    self.regs.gpr[RAX] = eax as i64 as u64;
                 }
                 4 => {
                     // CWDE: AX -> EAX (a 32-bit write zero-extends into RAX).
@@ -2787,7 +2786,7 @@ impl CpuBackend for Interpreter {
             0x99 => match osize {
                 8 => {
                     // CQO: RAX -> RDX:RAX.
-                    self.regs.rdx = if (self.regs.rax as i64) < 0 { u64::MAX } else { 0 };
+                    self.regs.gpr[RDX] = if (self.regs.gpr[RAX] as i64) < 0 { u64::MAX } else { 0 };
                 }
                 4 => {
                     // CDQ: EAX -> EDX:EAX (32-bit write zero-extends).
@@ -3137,11 +3136,11 @@ impl CpuBackend for Interpreter {
                     self.regs.set_gpr16(5, frame_ptr);
                     self.regs.set_gpr16(4, frame_ptr.wrapping_sub(size));
                 } else if self.regs.long_mode_active() {
-                    let old_rbp = self.regs.rbp;
+                    let old_rbp = self.regs.gpr[RBP];
                     self.push64(bus, old_rbp);
-                    let frame_ptr = self.regs.rsp;
-                    self.regs.rbp = frame_ptr;
-                    self.regs.rsp = frame_ptr.wrapping_sub(size as u64);
+                    let frame_ptr = self.regs.gpr[RSP];
+                    self.regs.gpr[RBP] = frame_ptr;
+                    self.regs.gpr[RSP] = frame_ptr.wrapping_sub(size as u64);
                 } else if osize == 4 {
                     let old_ebp = self.regs.gpr32(5);
                     self.push32(bus, old_ebp);
@@ -3169,9 +3168,9 @@ impl CpuBackend for Interpreter {
                     let bp = self.pop16(bus);
                     self.regs.set_gpr16(5, bp);
                 } else if self.regs.long_mode_active() {
-                    self.regs.rsp = self.regs.rbp;
+                    self.regs.gpr[RSP] = self.regs.gpr[RBP];
                     let bp = self.pop64(bus);
-                    self.regs.rbp = bp;
+                    self.regs.gpr[RBP] = bp;
                 } else if osize == 4 {
                     let sp = self.regs.gpr32(5);
                     self.regs.set_gpr32(4, sp);
@@ -3194,7 +3193,7 @@ impl CpuBackend for Interpreter {
                     let cs = self.pop64(bus) as u16;
                     self.load_seg(bus, 1, cs)?;
                     self.regs.rip = ip;
-                    self.regs.rsp = self.regs.rsp.wrapping_add(imm as u64);
+                    self.regs.gpr[RSP] = self.regs.gpr[RSP].wrapping_add(imm as u64);
                 } else if osize == 4 {
                     let ip = self.pop32(bus);
                     let cs = self.pop32(bus) as u16;
@@ -3305,7 +3304,7 @@ impl CpuBackend for Interpreter {
                     self.load_segment(bus, 2, new_ss)?;
                     self.regs.rip = new_rip;
                     self.regs.rflags = rflags;
-                    self.regs.rsp = new_rsp;
+                    self.regs.gpr[RSP] = new_rsp;
                     // BEEMU_RSPTRACK: on IRETQ back to userspace, report if the
                     // interrupt changed the saved user RSP (the fork-crash bug).
                     if self.rsptrack_active && new_cs & 3 == 3 {
@@ -3652,9 +3651,9 @@ impl CpuBackend for Interpreter {
                         // MUL: RDX:RAX = RAX * r/m (unsigned).
                         if osize == 8 {
                             let v = self.read_rm64(bus, &m) as u128;
-                            let result = (self.regs.rax as u128) * v;
-                            self.regs.rax = result as u64;
-                            self.regs.rdx = (result >> 64) as u64;
+                            let result = (self.regs.gpr[RAX] as u128) * v;
+                            self.regs.gpr[RAX] = result as u64;
+                            self.regs.gpr[RDX] = (result >> 64) as u64;
                             let hi = result >> 64 != 0;
                             self.regs.set_flag(CF, hi);
                             self.regs.set_flag(OF, hi);
@@ -3679,9 +3678,9 @@ impl CpuBackend for Interpreter {
                         // full product does not fit in the low half.
                         if osize == 8 {
                             let v = self.read_rm64(bus, &m) as i64 as i128;
-                            let result = (self.regs.rax as i64 as i128) * v;
-                            self.regs.rax = result as u64;
-                            self.regs.rdx = (result >> 64) as u64;
+                            let result = (self.regs.gpr[RAX] as i64 as i128) * v;
+                            self.regs.gpr[RAX] = result as u64;
+                            self.regs.gpr[RDX] = (result >> 64) as u64;
                             let ovf = result != result as i64 as i128;
                             self.regs.set_flag(CF, ovf);
                             self.regs.set_flag(OF, ovf);
@@ -3708,7 +3707,7 @@ impl CpuBackend for Interpreter {
                         if osize == 8 {
                             let v = self.read_rm64(bus, &m);
                             let dividend =
-                                ((self.regs.rdx as u128) << 64) | self.regs.rax as u128;
+                                ((self.regs.gpr[RDX] as u128) << 64) | self.regs.gpr[RAX] as u128;
                             // #DE on divide-by-zero or a quotient that overflows RAX.
                             if v == 0 || dividend / v as u128 > u64::MAX as u128 {
                                 if self.page_fault.is_some() {
@@ -3717,8 +3716,8 @@ impl CpuBackend for Interpreter {
                                 self.exception(bus, pio, 0, None)?;
                                 return Ok(StopReason::Done);
                             }
-                            self.regs.rax = (dividend / v as u128) as u64;
-                            self.regs.rdx = (dividend % v as u128) as u64;
+                            self.regs.gpr[RAX] = (dividend / v as u128) as u64;
+                            self.regs.gpr[RDX] = (dividend % v as u128) as u64;
                         } else {
                         let v = self.read_rm(bus, &m, osize);
                         if v == 0 {
@@ -3762,7 +3761,7 @@ impl CpuBackend for Interpreter {
                         if osize == 8 {
                             let v = self.read_rm64(bus, &m) as i64 as i128;
                             let dividend =
-                                (((self.regs.rdx as u128) << 64) | self.regs.rax as u128) as i128;
+                                (((self.regs.gpr[RDX] as u128) << 64) | self.regs.gpr[RAX] as u128) as i128;
                             // checked_div: i128::MIN / -1 must #DE, not panic
                             // the host.
                             let quotient = match dividend.checked_div(v) {
@@ -3775,8 +3774,8 @@ impl CpuBackend for Interpreter {
                                     return Ok(StopReason::Done);
                                 }
                             };
-                            self.regs.rax = quotient as u64;
-                            self.regs.rdx = (dividend % v) as u64;
+                            self.regs.gpr[RAX] = quotient as u64;
+                            self.regs.gpr[RDX] = (dividend % v) as u64;
                         } else {
                         let v = self.read_rm(bus, &m, osize);
                         if v == 0 {
@@ -4113,8 +4112,8 @@ impl CpuBackend for Interpreter {
                             self.regs.gpr32(6), self.regs.gpr32(7), self.regs.gpr32(5), self.regs.gpr32(4));
                         eprintln!("  cr0={:#010x} cr3={:#010x} efer={:#010x}",
                             self.regs.cr0, self.regs.cr3, self.regs.efer);
-                        eprintln!("  modrm: reg={} is_mem={} rm_reg={} seg={} eff_addr32={:?}",
-                            m2.reg, m2.is_mem, m2.rm_reg, m2.seg, m2.eff_addr32);
+                        eprintln!("  modrm: reg={} is_mem={} rm_reg={} seg={} addr={:?}/{:#x}",
+                            m2.reg, m2.is_mem, m2.rm_reg, m2.seg, m2.addr_kind, m2.addr);
                         eprintln!("  cs_cache: base={:#010x} valid={} flags={:#04x} access={:#04x}",
                             self.regs.seg_cache.cs.base, self.regs.seg_cache.cs.valid,
                             self.regs.seg_cache.cs.flags, self.regs.seg_cache.cs.access);
@@ -4455,7 +4454,7 @@ impl CpuBackend for Interpreter {
                         // instruction) corrupts the parent's saved RSP (fork crash).
                         if self.rsptrack && self.regs.seg.cs & 3 == 3 {
                             self.rsptrack_active = true;
-                            self.rsptrack_v = self.regs.rsp;
+                            self.rsptrack_v = self.regs.gpr[RSP];
                             self.rsptrack_nr = self.regs.gpr32(0);
                             self.rsptrack_ret = self.regs.rip;
                             self.rsptrack_addrs.clear();
@@ -4467,7 +4466,7 @@ impl CpuBackend for Interpreter {
                         // and how it exited.
                         if self.syslog && self.regs.seg.cs & 3 == 3 {
                             let (nr, a0, a1, a2) =
-                                (self.regs.rax, self.regs.rdi, self.regs.rsi, self.regs.rdx);
+                                (self.regs.gpr[RAX], self.regs.gpr[RDI], self.regs.gpr[RSI], self.regs.gpr[RDX]);
                             // write(fd, buf, len) and writev(fd, iov, cnt):
                             // show the text being written.
                             let text = match nr {
@@ -4511,8 +4510,8 @@ impl CpuBackend for Interpreter {
                                 ),
                             }
                         }
-                        self.regs.rcx = self.regs.rip;
-                        self.regs.r11 = self.regs.rflags;
+                        self.regs.gpr[RCX] = self.regs.rip;
+                        self.regs.gpr[R11] = self.regs.rflags;
                         // Clear RFLAGS bits per IF_MASK (FMASK)
                         self.regs.rflags &= !self.regs.fmask;
                         // Load RIP from LSTAR
@@ -4541,8 +4540,8 @@ impl CpuBackend for Interpreter {
                     // the first fault after a syscall pushed onto the still-user
                     // RSP with the user GS base and recursed into a #PF storm.
                     0x07 => {
-                        self.regs.rip = self.regs.rcx;
-                        self.regs.rflags = self.regs.r11;
+                        self.regs.rip = self.regs.gpr[RCX];
+                        self.regs.rflags = self.regs.gpr[R11];
                         let sysret_base = ((self.regs.star >> 48) & 0xFFFF) as u16;
                         let cs = if self.rex & 0x08 != 0 {
                             sysret_base.wrapping_add(16)
@@ -4552,14 +4551,14 @@ impl CpuBackend for Interpreter {
                         self.regs.seg.cs = cs | 3;
                         self.regs.seg.ss = sysret_base.wrapping_add(8) | 3;
                         if self.rsptrack_active {
-                            if self.regs.rsp != self.rsptrack_v {
+                            if self.regs.gpr[RSP] != self.rsptrack_v {
                                 eprintln!(
                                     "[RSPTRACK] syscall nr={} corrupted user RSP: {:#x} -> {:#x} \
                                      (delta {}) ret-to rip={:#x}",
                                     self.rsptrack_nr,
                                     self.rsptrack_v,
-                                    self.regs.rsp,
-                                    self.regs.rsp as i64 - self.rsptrack_v as i64,
+                                    self.regs.gpr[RSP],
+                                    self.regs.gpr[RSP] as i64 - self.rsptrack_v as i64,
                                     self.regs.rip
                                 );
                             }
@@ -5223,13 +5222,13 @@ impl CpuBackend for Interpreter {
                         let w: u8 = if op2 == 0xB0 { 1 } else { osize };
                         if w == 8 {
                             let dest = self.read_rm64(bus, &m);
-                            let acc = self.regs.rax;
+                            let acc = self.regs.gpr[RAX];
                             self.alu_op64(Alu::Sub, acc, dest);
                             if acc == dest {
                                 let src = self.regs.gpr64(self.reg_idx64(m.reg));
                                 self.write_rm64(bus, &m, src);
                             } else {
-                                self.regs.rax = dest;
+                                self.regs.gpr[RAX] = dest;
                             }
                         } else {
                             let dest = self.read_rm(bus, &m, w);
@@ -5299,14 +5298,14 @@ impl CpuBackend for Interpreter {
                                 if osize == 8 {
                                     let lo = self.read_mem64_32(bus, seg, off);
                                     let hi = self.read_mem64_32(bus, seg, off.wrapping_add(8));
-                                    if lo == self.regs.rax && hi == self.regs.rdx {
-                                        let (b, c) = (self.regs.rbx, self.regs.rcx);
+                                    if lo == self.regs.gpr[RAX] && hi == self.regs.gpr[RDX] {
+                                        let (b, c) = (self.regs.gpr[RBX], self.regs.gpr[RCX]);
                                         self.write_mem64_32(bus, seg, off, b);
                                         self.write_mem64_32(bus, seg, off.wrapping_add(8), c);
                                         self.regs.set_flag(ZF, true);
                                     } else {
-                                        self.regs.rax = lo;
-                                        self.regs.rdx = hi;
+                                        self.regs.gpr[RAX] = lo;
+                                        self.regs.gpr[RDX] = hi;
                                         self.regs.set_flag(ZF, false);
                                     }
                                 } else {
@@ -6276,7 +6275,7 @@ impl Interpreter {
                 if cnt > 1_000_000 {
                     eprintln!(
                         "REP op={op:#04x} count={cnt:#x} rdi={:#x} rsi={:#x} osize={osize}",
-                        self.regs.rdi, self.regs.rsi
+                        self.regs.gpr[RDI], self.regs.gpr[RSI]
                     );
                 }
             }
@@ -6432,7 +6431,7 @@ impl Interpreter {
             let is_trap = (g[5] & 0x0F) == 0x0F;
 
             let old_ss = self.regs.seg.ss;
-            let old_rsp = self.regs.rsp;
+            let old_rsp = self.regs.gpr[RSP];
             let old_rflags = self.regs.rflags;
             let old_cs = self.regs.seg.cs;
             let old_rip = self.regs.rip;
@@ -6452,11 +6451,11 @@ impl Interpreter {
             if self.regs.tr_base != 0 {
                 if ist != 0 {
                     let stack = self.read_tss_u64(bus, TSS_IST1 + (ist as u64 - 1) * 8);
-                    self.regs.rsp = stack;
+                    self.regs.gpr[RSP] = stack;
                     self.regs.seg.ss = 0;
                 } else if old_cs & 3 == 3 {
                     let rsp0 = self.read_tss_u64(bus, TSS_RSP0);
-                    self.regs.rsp = rsp0;
+                    self.regs.gpr[RSP] = rsp0;
                     // A privilege switch loads SS with a null selector in long mode.
                     self.regs.seg.ss = 0;
                 }
@@ -6475,7 +6474,7 @@ impl Interpreter {
             }
 
             // The CPU aligns RSP to a 16-byte boundary before pushing the frame.
-            self.regs.rsp &= !0xFu64;
+            self.regs.gpr[RSP] &= !0xFu64;
             self.push64(bus, old_ss as u64);
             self.push64(bus, old_rsp);
             self.push64(bus, old_rflags);
@@ -7611,7 +7610,7 @@ mod tests {
         assert!(cpu.regs.long_mode_active(), "test harness must be in long mode");
         cpu.regs.seg.cs = 0x10;
         cpu.regs.rip = 0x1000;
-        cpu.regs.rsp = 0x8000;
+        cpu.regs.gpr[RSP] = 0x8000;
         let mut clock = VirtualClock::new();
         let mut pio = NopPioBus;
         for _ in 0..1000 {
@@ -8180,7 +8179,7 @@ mod tests {
         cpu.regs.update_lma();
         cpu.regs.seg.cs = 0x10;
         cpu.regs.rip = 0x1000;
-        cpu.regs.rsp = 0x8000;
+        cpu.regs.gpr[RSP] = 0x8000;
         (cpu, bus)
     }
 
@@ -8221,8 +8220,8 @@ mod tests {
             cpu.regs.set_gpr64(7, 2); // RDI = errno 2, below the 0x83 bound
         });
         // Both LEAs resolve against the address of the following instruction.
-        assert_eq!(cpu.regs.rax, 0x1007 + 0x3315d, "first LEA");
-        assert_eq!(cpu.regs.rdx, 0x1019 + 0x3302b, "second LEA");
+        assert_eq!(cpu.regs.gpr[RAX], 0x1007 + 0x3315d, "first LEA");
+        assert_eq!(cpu.regs.gpr[RDX], 0x1019 + 0x3302b, "second LEA");
     }
 
     /// Read eight bytes from a MockBus, which only exposes 32-bit accessors.
@@ -8258,7 +8257,7 @@ mod tests {
             cpu.regs.update_lma();
             cpu.regs.seg.cs = 0x10;
             cpu.regs.rip = 0x1000;
-            cpu.regs.rsp = 0x8000;
+            cpu.regs.gpr[RSP] = 0x8000;
             cpu.regs.set_gpr64(6, 0x2000); // RSI: source double
             cpu.regs.set_gpr64(7, 0x2100); // RDI: 80-bit scratch
             cpu.regs.set_gpr64(3, 0x2200); // RBX: destination double
@@ -8304,7 +8303,7 @@ mod tests {
         cpu.regs.update_lma();
         cpu.regs.seg.cs = 0x10;
         cpu.regs.rip = 0x1000;
-        cpu.regs.rsp = 0x8000;
+        cpu.regs.gpr[RSP] = 0x8000;
         cpu.regs.set_gpr64(6, 0x2000);
         cpu.regs.set_gpr64(7, 0x2008);
         let mut clock = VirtualClock::new();
@@ -8342,7 +8341,7 @@ mod tests {
         cpu.regs.update_lma();
         cpu.regs.seg.cs = 0x10;
         cpu.regs.rip = 0x1000;
-        cpu.regs.rsp = 0x8000;
+        cpu.regs.gpr[RSP] = 0x8000;
         cpu.regs.set_gpr64(6, 0x2000);
         cpu.regs.set_gpr64(7, 0x2004);
         let mut clock = VirtualClock::new();
@@ -8381,7 +8380,7 @@ mod tests {
         cpu.regs.update_lma();
         cpu.regs.seg.cs = 0x10;
         cpu.regs.rip = 0x1000;
-        cpu.regs.rsp = 0x8000;
+        cpu.regs.gpr[RSP] = 0x8000;
         cpu.regs.set_gpr64(6, 0x2000);
         cpu.regs.set_gpr64(7, 0x2008);
         cpu.regs.set_gpr64(3, 0x200C);
@@ -8498,7 +8497,7 @@ mod tests {
         cpu.regs.idtr_base = IDT;
         cpu.regs.tr_base = TSS;
         cpu.regs.rip = 0x1000;
-        cpu.regs.rsp = 0x8000;
+        cpu.regs.gpr[RSP] = 0x8000;
         (cpu, bus)
     }
 
@@ -8511,7 +8510,7 @@ mod tests {
         let mut pio = NopPioBus;
         cpu.exception(&mut bus, &mut pio, 8, Some(0)).unwrap();
         assert_eq!(
-            cpu.regs.rsp,
+            cpu.regs.gpr[RSP],
             0xA000 - 6 * 8,
             "RSP came from IST1, then the frame and error code"
         );
@@ -8526,7 +8525,7 @@ mod tests {
         let (mut cpu, mut bus) = long_mode_with_idt(0);
         let mut pio = NopPioBus;
         cpu.exception(&mut bus, &mut pio, 13, Some(0)).unwrap();
-        assert_eq!(cpu.regs.rsp, 0x8000 - 6 * 8, "pushed on the stack in use");
+        assert_eq!(cpu.regs.gpr[RSP], 0x8000 - 6 * 8, "pushed on the stack in use");
     }
 
     /// A contributory fault raised while delivering another contributory fault
@@ -8537,7 +8536,7 @@ mod tests {
         let (mut cpu, mut bus) = long_mode_with_idt(1);
         // Point the stack into the second GB, which the test's page tables do
         // not map, so pushing the #GP frame faults.
-        cpu.regs.rsp = 0x8000_0000;
+        cpu.regs.gpr[RSP] = 0x8000_0000;
         let mut pio = NopPioBus;
         cpu.exception(&mut bus, &mut pio, 13, Some(0)).unwrap();
         // #GP's delivery page-faulted. A page fault after a contributory fault
@@ -8546,7 +8545,7 @@ mod tests {
         // makes the escalation survivable.
         assert_eq!(cpu.regs.rip, 0x1800, "entered a handler");
         assert_eq!(
-            cpu.regs.rsp,
+            cpu.regs.gpr[RSP],
             0xA000 - 6 * 8,
             "the double fault ran on the IST stack, not the broken one"
         );
@@ -8561,7 +8560,7 @@ mod tests {
         // IST1 points somewhere unmapped, so even the #DF frame cannot be
         // pushed — exactly the case IST exists to avoid.
         bus.write64(0x15000 + 0x24, 0x8000_0000);
-        cpu.regs.rsp = 0x8000_0000;
+        cpu.regs.gpr[RSP] = 0x8000_0000;
         let mut pio = NopPioBus;
         let err = cpu.exception(&mut bus, &mut pio, 13, Some(0)).unwrap_err();
         match err {
@@ -8619,10 +8618,10 @@ mod tests {
         cpu.regs.update_lma();
         cpu.regs.seg.cs = 0x10;
         cpu.regs.rip = 0x1000;
-        cpu.regs.rsp = 0x8000;
+        cpu.regs.gpr[RSP] = 0x8000;
         // Two bytes short of the boundary: the eight-byte access spans it.
-        cpu.regs.rsi = 0x800FFE;
-        cpu.regs.rdi = 0x800FFE;
+        cpu.regs.gpr[RSI] = 0x800FFE;
+        cpu.regs.gpr[RDI] = 0x800FFE;
         let mut clock = VirtualClock::new();
         let mut pio = NopPioBus;
         for _ in 0..4 {
@@ -8631,7 +8630,7 @@ mod tests {
             }
         }
         assert_eq!(
-            cpu.regs.rax, 0x6655_4433_2211_BBAA,
+            cpu.regs.gpr[RAX], 0x6655_4433_2211_BBAA,
             "the bytes past the boundary must come from the frame the second page maps to"
         );
         // The store wrote the same value back, so both frames keep their halves.
@@ -8656,12 +8655,12 @@ mod tests {
         let mut clock = VirtualClock::new();
         let mut pio = NopPioBus;
         cpu.step(&mut bus, &mut pio, &mut clock).unwrap();
-        assert_eq!(cpu.regs.rsi, UNMAPPED, "setup");
+        assert_eq!(cpu.regs.gpr[RSI], UNMAPPED, "setup");
 
         let _ = cpu.step(&mut bus, &mut pio, &mut clock);
         assert_eq!(cpu.regs.cr2, UNMAPPED, "the fault reports the address read");
         assert_eq!(
-            cpu.regs.rsi, UNMAPPED,
+            cpu.regs.gpr[RSI], UNMAPPED,
             "the faulting read must not have written its destination"
         );
     }
@@ -8687,8 +8686,8 @@ mod tests {
                 "dword {i} of the transfer"
             );
         }
-        assert_eq!(cpu.regs.rdi, 0x2000 + 16, "RDI advances by 4 per element");
-        assert_eq!(cpu.regs.rcx, 0, "RCX is fully consumed");
+        assert_eq!(cpu.regs.gpr[RDI], 0x2000 + 16, "RDI advances by 4 per element");
+        assert_eq!(cpu.regs.gpr[RCX], 0, "RCX is fully consumed");
     }
 
     /// The operand-size prefix selects 16-bit elements; the address size stays
@@ -8703,7 +8702,7 @@ mod tests {
             cpu.regs.set_gpr64(1, 2);
         });
         assert_eq!(bus.read32(0x2000), 0xBBBB_AAAA);
-        assert_eq!(cpu.regs.rdi, 0x2004, "RDI advances by 2 per element");
+        assert_eq!(cpu.regs.gpr[RDI], 0x2004, "RDI advances by 2 per element");
     }
 
     /// `rep outsl` is the write half of the same path.
@@ -8716,8 +8715,8 @@ mod tests {
             cpu.regs.set_gpr64(6, 0x1000); // RSI = the program bytes themselves
             cpu.regs.set_gpr64(1, 2);
         });
-        assert_eq!(cpu.regs.rsi, 0x1008, "RSI advances by 4 per element");
-        assert_eq!(cpu.regs.rcx, 0);
+        assert_eq!(cpu.regs.gpr[RSI], 0x1008, "RSI advances by 4 per element");
+        assert_eq!(cpu.regs.gpr[RCX], 0);
         assert_eq!(pio.writes.len(), 2, "one port write per element");
         assert_eq!(pio.writes[0] & 0xFFFF, 0x6FF3, "first dword of the program");
     }
@@ -10230,8 +10229,8 @@ mod tests {
         }
 
         assert!(cpu.regs.long_mode_active(), "should be in 64-bit long mode");
-        assert_eq!(cpu.regs.rax, 0, "RAX should be 0 (XORed)");
-        assert_eq!(cpu.regs.rbx, 0x0123456789ABCDEF, "RBX should have the original RAX value");
+        assert_eq!(cpu.regs.gpr[RAX], 0, "RAX should be 0 (XORed)");
+        assert_eq!(cpu.regs.gpr[RBX], 0x0123456789ABCDEF, "RBX should have the original RAX value");
     }
 
     // ---- Phase 3c: 64-bit paging test ----
@@ -10326,7 +10325,7 @@ mod tests {
         }
 
         assert!(cpu.regs.long_mode_active(), "should be in 64-bit long mode");
-        assert_eq!(cpu.regs.rbx, 0xDEADBEEFCAFEBABE, "RBX should read back the value");
+        assert_eq!(cpu.regs.gpr[RBX], 0xDEADBEEFCAFEBABE, "RBX should read back the value");
         assert_eq!(bus.read32(0x100000), 0xCAFEBABE, "physical 0x100000 should have low 32 bits");
         assert_eq!(bus.read32(0x100004), 0xDEADBEEF, "physical 0x100004 should have high 32 bits");
     }
@@ -10421,7 +10420,7 @@ mod tests {
         }
 
         assert!(cpu.regs.long_mode_active(), "should be in long mode");
-        assert_eq!(cpu.regs.rax, 0x42, "RAX should be 0x42 after SYSCALL/SYSRET");
+        assert_eq!(cpu.regs.gpr[RAX], 0x42, "RAX should be 0x42 after SYSCALL/SYSRET");
         // SYSRET must return to user mode (CPL 3) using STAR[63:48] (=0x1B here),
         // not the kernel STAR[47:32]. Getting this wrong leaves the CPU running
         // user code in kernel mode, which storms into a #PF on the first fault.

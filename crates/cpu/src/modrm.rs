@@ -34,15 +34,30 @@ pub struct Modrm16Full {
     pub base_hi: Reg,
     pub base_lo: Reg,
     pub disp: i16,
-    /// Pre-computed 32-bit effective address (set when decoded from a 32-bit
-    /// ModR/M via `decode_modrm_auto`). When `Some`, this is used instead of
-    /// `base_hi`/`base_lo`/`disp` for memory access.
-    pub eff_addr32: Option<u64>,
-    /// RIP-relative displacement (64-bit mode, mod=00 rm=101). Resolved lazily
-    /// as `RIP + disp` at *access* time, because RIP-relative is relative to the
-    /// end of the whole instruction — including any immediate fetched after the
-    /// ModR/M. Pre-computing at decode time would be short by the immediate size.
-    pub rip_rel_disp: Option<i32>,
+    /// How this operand's address is formed.
+    pub addr_kind: AddrKind,
+    /// For [`AddrKind::Addr32`], the effective address, computed at decode
+    /// time. For [`AddrKind::RipRel`], the displacement from RIP. Unused for
+    /// [`AddrKind::Addr16`], which addresses through `base_hi`/`base_lo`/`disp`.
+    pub addr: u64,
+}
+
+/// How a ModR/M operand's effective address is formed.
+///
+/// This was a pair of `Option`s, which cost the struct twenty-four bytes to
+/// say one of three things — on a value built for most instructions executed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum AddrKind {
+    /// 16-bit addressing: `base_hi + base_lo + disp`, computed at access time.
+    /// Also the inert value for a register operand, which has no address.
+    Addr16,
+    /// `addr` is the effective address.
+    Addr32,
+    /// `addr` is a displacement from RIP, added at *access* time: RIP-relative
+    /// is relative to the end of the whole instruction, including an immediate
+    /// fetched after the ModR/M, so resolving it at decode time would be short
+    /// by the immediate's size.
+    RipRel,
 }
 
 impl Modrm16Full {
@@ -62,8 +77,8 @@ impl Modrm16Full {
                 base_hi: Reg::None,
                 base_lo: Reg::None,
                 disp: 0,
-                eff_addr32: None,
-                rip_rel_disp: None,
+                addr_kind: AddrKind::Addr16,
+                addr: 0,
             };
         }
 
@@ -107,8 +122,8 @@ impl Modrm16Full {
             base_hi: pair.0,
             base_lo: pair.1,
             disp,
-            eff_addr32: None,
-            rip_rel_disp: None,
+            addr_kind: AddrKind::Addr16,
+            addr: 0,
         }
     }
 
@@ -468,3 +483,4 @@ mod tests {
         assert_eq!(m.base, Some(0)); // EAX
     }
 }
+

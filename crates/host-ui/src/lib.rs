@@ -53,10 +53,31 @@ pub enum InputEvent {
 /// `poll_events` returns input events.
 pub struct Display {
     canvas: sdl2::render::Canvas<sdl2::video::Window>,
-    font: sdl2::ttf::Font<'static, 'static>,
     event_pump: sdl2::EventPump,
-    texture_creator: sdl2::render::TextureCreator<sdl2::video::WindowContext>,
+    /// One composed frame at the text mode's native resolution; the canvas
+    /// scales it up to the window in a single blit.
+    frame_tex: sdl2::render::Texture<'static>,
+    /// Pixels for the frame being composed, RGB24.
+    frame: Vec<u8>,
+    /// Coverage for each of the 256 code points, `CELL_W * CELL_H` bytes each,
+    /// rasterised once at start-up. Rasterising a glyph and creating a GPU
+    /// texture for every cell of every frame cost 32 ms a frame — more than
+    /// half of all wall-clock time, which the guest was then charged for.
+    glyphs: Vec<u8>,
+    /// The cells last presented, so an unchanged screen costs nothing. A text
+    /// console changes on the order of once a second, not sixty times.
+    last_cells: Vec<(u8, u8)>,
+    last_cursor: Option<(usize, usize)>,
+    /// Set until the first frame has been drawn.
+    first: bool,
 }
+
+/// Width of the composed frame in pixels.
+const FRAME_W: usize = VGA_TEXT_COLS * CELL_W as usize;
+/// Height of the composed frame in pixels.
+const FRAME_H: usize = VGA_TEXT_ROWS * CELL_H as usize;
+/// Bytes per composed pixel (RGB24).
+const BPP: usize = 3;
 
 impl Display {
     /// Create the SDL window. Returns Err if SDL or the font can't initialize.
@@ -80,76 +101,101 @@ impl Display {
             .map_err(|e| e.to_string())?;
         let canvas = window.into_canvas().build().map_err(|e| e.to_string())?;
 
-        let font = find_font()?
-            .and_then(|p| ttf.load_font(p, CELL_H as u16).ok())
-            .ok_or("no monospace font found")?;
+        let font = load_cell_font(ttf)?;
 
         let event_pump = sdl.event_pump().map_err(|e| e.to_string())?;
-        let texture_creator = canvas.texture_creator();
+        // Leaked for the same reason as the SDL and TTF contexts above: a
+        // texture borrows its creator, and the frame texture has to outlive
+        // every call to `present`.
+        let texture_creator: &'static sdl2::render::TextureCreator<_> =
+            Box::leak(Box::new(canvas.texture_creator()));
+        let frame_tex = texture_creator
+            .create_texture_streaming(
+                sdl2::pixels::PixelFormatEnum::RGB24,
+                FRAME_W as u32,
+                FRAME_H as u32,
+            )
+            .map_err(|e| e.to_string())?;
 
         Ok(Self {
             canvas,
-            font,
             event_pump,
-            texture_creator,
+            frame_tex,
+            frame: vec![0; FRAME_W * FRAME_H * BPP],
+            glyphs: rasterise_glyphs(&font),
+            last_cells: vec![(0, 0); VGA_TEXT_COLS * VGA_TEXT_ROWS],
+            last_cursor: None,
+            first: true,
         })
     }
 
     /// Render the current VGA text buffer to the window. Reads the visible
     /// window through the CRTC display-start address (so scrolling shows the
     /// right lines) and draws the hardware cursor.
+    ///
+    /// The frame is composed in memory from pre-rasterised glyph coverage and
+    /// uploaded as one texture. Nothing is allocated per cell, and a screen
+    /// that has not changed is not redrawn at all.
     pub fn present(&mut self, vga: &VgaText) {
-        self.canvas.set_draw_color(sdl2::pixels::Color::BLACK);
-        self.canvas.clear();
+        let cursor = vga.cursor_pos();
+        let mut changed = self.first || cursor != self.last_cursor;
         for row in 0..VGA_TEXT_ROWS {
             for col in 0..VGA_TEXT_COLS {
-                let (ch, attr) = vga.visible_cell(row, col);
+                let cell = vga.visible_cell(row, col);
+                let slot = &mut self.last_cells[row * VGA_TEXT_COLS + col];
+                if *slot != cell {
+                    *slot = cell;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+        self.first = false;
+        self.last_cursor = cursor;
+
+        for row in 0..VGA_TEXT_ROWS {
+            for col in 0..VGA_TEXT_COLS {
+                let (ch, attr) = self.last_cells[row * VGA_TEXT_COLS + col];
                 let fg = VGA_PALETTE[(attr & 0x0F) as usize];
                 let bg = VGA_PALETTE[(attr >> 4) as usize];
-                let dst = sdl2::rect::Rect::new(
-                    (col as u32 * CELL_W * SCALE) as i32,
-                    (row as u32 * CELL_H * SCALE) as i32,
-                    CELL_W * SCALE,
-                    CELL_H * SCALE,
-                );
-                self.canvas
-                    .set_draw_color(sdl2::pixels::Color::RGB(bg.0, bg.1, bg.2));
-                let _ = self.canvas.fill_rect(dst);
-                if ch.is_ascii_graphic() || ch == b' ' {
-                    if let Ok(surface) = self
-                        .font
-                        .render_char(ch as char)
-                        .blended(sdl2::pixels::Color::RGB(fg.0, fg.1, fg.2))
-                    {
-                        if let Ok(tex) =
-                            self.texture_creator.create_texture_from_surface(&surface)
-                        {
-                            let dest = sdl2::rect::Rect::new(
-                                dst.x(),
-                                dst.y(),
-                                surface.width() * SCALE,
-                                surface.height() * SCALE,
-                            );
-                            let _ = self.canvas.copy(&tex, None, Some(dest));
-                        }
+                let mask = &self.glyphs[glyph_range(ch)];
+                for gy in 0..CELL_H as usize {
+                    let y = row * CELL_H as usize + gy;
+                    let mut o = (y * FRAME_W + col * CELL_W as usize) * BPP;
+                    for gx in 0..CELL_W as usize {
+                        // Coverage blend, which is what the alpha-blended
+                        // glyph gave before: c = bg + (fg - bg) * a.
+                        let a = mask[gy * CELL_W as usize + gx] as u32;
+                        self.frame[o] = blend(bg.0, fg.0, a);
+                        self.frame[o + 1] = blend(bg.1, fg.1, a);
+                        self.frame[o + 2] = blend(bg.2, fg.2, a);
+                        o += BPP;
                     }
                 }
             }
         }
+
         // Hardware cursor: a light-gray underline on the bottom two scanlines.
-        if let Some((row, col)) = vga.cursor_pos() {
-            let (_, attr) = vga.visible_cell(row, col);
+        if let Some((row, col)) = cursor {
+            let (_, attr) = self.last_cells[row * VGA_TEXT_COLS + col];
             let fg = VGA_PALETTE[(attr & 0x0F) as usize];
-            self.canvas
-                .set_draw_color(sdl2::pixels::Color::RGB(fg.0, fg.1, fg.2));
-            let cur = sdl2::rect::Rect::new(
-                (col as u32 * CELL_W * SCALE) as i32,
-                ((row as u32 * CELL_H + CELL_H - 2) * SCALE) as i32,
-                CELL_W * SCALE,
-                2 * SCALE,
-            );
-            let _ = self.canvas.fill_rect(cur);
+            for gy in (CELL_H as usize).saturating_sub(2)..CELL_H as usize {
+                let y = row * CELL_H as usize + gy;
+                let mut o = (y * FRAME_W + col * CELL_W as usize) * BPP;
+                for _ in 0..CELL_W as usize {
+                    self.frame[o] = fg.0;
+                    self.frame[o + 1] = fg.1;
+                    self.frame[o + 2] = fg.2;
+                    o += BPP;
+                }
+            }
         }
+
+        let _ = self.frame_tex.update(None, &self.frame, FRAME_W * BPP);
+        self.canvas.clear();
+        let _ = self.canvas.copy(&self.frame_tex, None, None);
         self.canvas.present();
     }
 
@@ -184,6 +230,80 @@ impl Display {
         }
         events
     }
+}
+
+/// Load the console font at the largest point size whose line box fits a cell.
+///
+/// Asking for `CELL_H` points gives a font whose ascent plus descent is
+/// *taller* than `CELL_H`, and rasterising that into a `CELL_H`-tall mask
+/// silently cuts the bottom row off every glyph — which is where the
+/// underscore sits, so `x86_64` rendered as `x86 64`.
+fn load_cell_font(
+    ttf: &'static sdl2::ttf::Sdl2TtfContext,
+) -> Result<sdl2::ttf::Font<'static, 'static>, String> {
+    let path = find_font()?.ok_or("no monospace font found")?;
+    for pts in (6..=CELL_H as u16).rev() {
+        let Ok(f) = ttf.load_font(path, pts) else {
+            continue;
+        };
+        let (adv, _) = f.size_of_char('M').unwrap_or((CELL_W, CELL_H));
+        if f.height() <= CELL_H as i32 && adv <= CELL_W {
+            return Ok(f);
+        }
+    }
+    Err("no usable size for the monospace font".into())
+}
+
+/// Byte range of one code point's coverage in the glyph table.
+fn glyph_range(ch: u8) -> std::ops::Range<usize> {
+    let n = (CELL_W * CELL_H) as usize;
+    let at = ch as usize * n;
+    at..at + n
+}
+
+/// Coverage blend of a foreground over a background channel.
+#[inline]
+fn blend(bg: u8, fg: u8, a: u32) -> u8 {
+    ((bg as u32 * (255 - a) + fg as u32 * a) / 255) as u8
+}
+
+/// Rasterise every code point once into a `CELL_W * CELL_H` coverage mask.
+///
+/// The glyphs are drawn white on black and only their brightness is kept, so
+/// one mask serves every foreground/background pair the attribute byte can
+/// name.
+fn rasterise_glyphs(font: &sdl2::ttf::Font) -> Vec<u8> {
+    let n = (CELL_W * CELL_H) as usize;
+    let mut out = vec![0u8; 256 * n];
+    for ch in 0u8..=255 {
+        if !(ch.is_ascii_graphic() || ch == b' ') {
+            continue;
+        }
+        let Ok(surface) = font
+            .render_char(ch as char)
+            .blended(sdl2::pixels::Color::RGB(255, 255, 255))
+        else {
+            continue;
+        };
+        let Ok(surface) = surface.convert_format(sdl2::pixels::PixelFormatEnum::ARGB8888)
+        else {
+            continue;
+        };
+        let w = surface.width() as usize;
+        let h = surface.height() as usize;
+        let pitch = surface.pitch() as usize;
+        surface.with_lock(|px: &[u8]| {
+            let dst = &mut out[ch as usize * n..(ch as usize + 1) * n];
+            for y in 0..h.min(CELL_H as usize) {
+                for x in 0..w.min(CELL_W as usize) {
+                    // ARGB8888 is byte order B,G,R,A on a little-endian host;
+                    // the alpha is the coverage the blend produced.
+                    dst[y * CELL_W as usize + x] = px[y * pitch + x * 4 + 3];
+                }
+            }
+        });
+    }
+    out
 }
 
 /// Map SDL2 scancodes to XT Set 1 scancodes for common keys.
@@ -290,5 +410,36 @@ pub fn run_terminal(vga: &VgaText) {
             });
         }
         println!("{}", line.trim_end());
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every printable glyph must land inside its cell. The underscore is the
+    /// canary: it sits on the very bottom row, so a font whose line box is
+    /// taller than the cell loses it entirely and `x86_64` renders as
+    /// `x86 64`. Descenders are the same failure one row up.
+    #[test]
+    fn printable_glyphs_are_not_clipped_out_of_their_cell() {
+        let Ok(ttf) = sdl2::ttf::init() else {
+            eprintln!("SDL_ttf unavailable; skipping");
+            return;
+        };
+        let ttf = Box::leak(Box::new(ttf));
+        let Ok(font) = load_cell_font(ttf) else {
+            eprintln!("no console font on this host; skipping");
+            return;
+        };
+        let glyphs = rasterise_glyphs(&font);
+        for ch in [b'_', b'g', b'y', b'p', b'|', b'M', b'#', b'~'] {
+            let ink: u32 = glyphs[glyph_range(ch)].iter().map(|&a| a as u32).sum();
+            assert!(ink > 0, "glyph {:?} rasterised to nothing", ch as char);
+        }
+        // A space must stay blank, or every cell would be a solid block.
+        let ink: u32 = glyphs[glyph_range(b' ')].iter().map(|&a| a as u32).sum();
+        assert_eq!(ink, 0, "space should have no coverage");
     }
 }

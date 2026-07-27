@@ -14,6 +14,7 @@
 use beemu_cpu::regs::CR0_PE;
 use beemu_cpu::Interpreter;
 use beemu_mem::PhysBus;
+use beemu_cpu::regs::{RBX, RSP, RBP, RSI, RDI};
 
 // ---- guest physical layout we choose for the load ----
 
@@ -246,11 +247,11 @@ fn enter_protected_flat(cpu: &mut Interpreter, entry: u64, boot_params: u64) {
     r.idtr_limit = 0;
 
     r.rip = entry;
-    r.rsi = boot_params;
-    r.rbp = 0;
-    r.rdi = 0;
-    r.rbx = 0;
-    r.rsp = BOOT_STACK;
+    r.gpr[RSI] = boot_params;
+    r.gpr[RBP] = 0;
+    r.gpr[RDI] = 0;
+    r.gpr[RBX] = 0;
+    r.gpr[RSP] = BOOT_STACK;
     r.rflags = 0x0002; // reserved bit set, IF clear
     r.a20_enabled = true;
 

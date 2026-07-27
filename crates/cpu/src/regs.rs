@@ -155,26 +155,49 @@ pub struct RegSnapshot {
     rflags: u64,
 }
 
+/// Index of RAX in [`Regs::gpr`].
+pub const RAX: usize = 0;
+/// Index of RCX in [`Regs::gpr`].
+pub const RCX: usize = 1;
+/// Index of RDX in [`Regs::gpr`].
+pub const RDX: usize = 2;
+/// Index of RBX in [`Regs::gpr`].
+pub const RBX: usize = 3;
+/// Index of RSP in [`Regs::gpr`].
+pub const RSP: usize = 4;
+/// Index of RBP in [`Regs::gpr`].
+pub const RBP: usize = 5;
+/// Index of RSI in [`Regs::gpr`].
+pub const RSI: usize = 6;
+/// Index of RDI in [`Regs::gpr`].
+pub const RDI: usize = 7;
+/// Index of R8 in [`Regs::gpr`].
+pub const R8: usize = 8;
+/// Index of R9 in [`Regs::gpr`].
+pub const R9: usize = 9;
+/// Index of R10 in [`Regs::gpr`].
+pub const R10: usize = 10;
+/// Index of R11 in [`Regs::gpr`].
+pub const R11: usize = 11;
+/// Index of R12 in [`Regs::gpr`].
+pub const R12: usize = 12;
+/// Index of R13 in [`Regs::gpr`].
+pub const R13: usize = 13;
+/// Index of R14 in [`Regs::gpr`].
+pub const R14: usize = 14;
+/// Index of R15 in [`Regs::gpr`].
+pub const R15: usize = 15;
+
 /// The architectural register file.
 #[derive(Clone, Copy, Debug)]
 pub struct Regs {
-    // General-purpose registers (RAX-RDI + R8-R15).
-    pub rax: u64,
-    pub rbx: u64,
-    pub rcx: u64,
-    pub rdx: u64,
-    pub rsi: u64,
-    pub rdi: u64,
-    pub rbp: u64,
-    pub rsp: u64,
-    pub r8: u64,
-    pub r9: u64,
-    pub r10: u64,
-    pub r11: u64,
-    pub r12: u64,
-    pub r13: u64,
-    pub r14: u64,
-    pub r15: u64,
+    /// The sixteen general-purpose registers, in x86 encoding order (see the
+    /// `R*` index constants). An array rather than named fields because most
+    /// accesses come from a ModR/M field and so are indexed at run time: as
+    /// separate fields that compiled to a load of the field's offset from a
+    /// table followed by a load of the field, two dependent loads on the
+    /// critical path of every address computation.
+    pub gpr: [u64; 16],
     pub rip: u64,
     pub rflags: u64,
     pub seg: SegRegs,
@@ -227,10 +250,7 @@ pub struct Regs {
 impl Default for Regs {
     fn default() -> Self {
         let mut r = Self {
-            rax: 0, rbx: 0, rcx: 0, rdx: 0,
-            rsi: 0, rdi: 0, rbp: 0, rsp: 0,
-            r8: 0, r9: 0, r10: 0, r11: 0,
-            r12: 0, r13: 0, r14: 0, r15: 0,
+            gpr: [0; 16],
             rip: 0,
             rflags: 0x0002,
             seg: SegRegs::default(),
@@ -288,14 +308,14 @@ impl Regs {
     // ---- 16-bit GPR access (index 0..8 = AX,CX,DX,BX,SP,BP,SI,DI) ----
     pub fn gpr16(&self, i: u8) -> u16 {
         match i & 7 {
-            0 => self.rax as u16,
-            1 => self.rcx as u16,
-            2 => self.rdx as u16,
-            3 => self.rbx as u16,
-            4 => self.rsp as u16,
-            5 => self.rbp as u16,
-            6 => self.rsi as u16,
-            7 => self.rdi as u16,
+            0 => self.gpr[RAX] as u16,
+            1 => self.gpr[RCX] as u16,
+            2 => self.gpr[RDX] as u16,
+            3 => self.gpr[RBX] as u16,
+            4 => self.gpr[RSP] as u16,
+            5 => self.gpr[RBP] as u16,
+            6 => self.gpr[RSI] as u16,
+            7 => self.gpr[RDI] as u16,
             _ => unreachable!(),
         }
     }
@@ -304,14 +324,14 @@ impl Regs {
         let mask = !(0xFFFFu64);
         let val = v as u64;
         match i & 7 {
-            0 => self.rax = (self.rax & mask) | val,
-            1 => self.rcx = (self.rcx & mask) | val,
-            2 => self.rdx = (self.rdx & mask) | val,
-            3 => self.rbx = (self.rbx & mask) | val,
-            4 => self.rsp = (self.rsp & mask) | val,
-            5 => self.rbp = (self.rbp & mask) | val,
-            6 => self.rsi = (self.rsi & mask) | val,
-            7 => self.rdi = (self.rdi & mask) | val,
+            0 => self.gpr[RAX] = (self.gpr[RAX] & mask) | val,
+            1 => self.gpr[RCX] = (self.gpr[RCX] & mask) | val,
+            2 => self.gpr[RDX] = (self.gpr[RDX] & mask) | val,
+            3 => self.gpr[RBX] = (self.gpr[RBX] & mask) | val,
+            4 => self.gpr[RSP] = (self.gpr[RSP] & mask) | val,
+            5 => self.gpr[RBP] = (self.gpr[RBP] & mask) | val,
+            6 => self.gpr[RSI] = (self.gpr[RSI] & mask) | val,
+            7 => self.gpr[RDI] = (self.gpr[RDI] & mask) | val,
             _ => unreachable!(),
         }
     }
@@ -319,27 +339,27 @@ impl Regs {
     // ---- 8-bit GPR access (index 0..7 = AL,CL,DL,BL,AH,CH,DH,BH) ----
     pub fn gpr8(&self, i: u8) -> u8 {
         match i & 7 {
-            0 => self.rax as u8,
-            1 => self.rcx as u8,
-            2 => self.rdx as u8,
-            3 => self.rbx as u8,
-            4 => (self.rax >> 8) as u8,
-            5 => (self.rcx >> 8) as u8,
-            6 => (self.rdx >> 8) as u8,
-            7 => (self.rbx >> 8) as u8,
+            0 => self.gpr[RAX] as u8,
+            1 => self.gpr[RCX] as u8,
+            2 => self.gpr[RDX] as u8,
+            3 => self.gpr[RBX] as u8,
+            4 => (self.gpr[RAX] >> 8) as u8,
+            5 => (self.gpr[RCX] >> 8) as u8,
+            6 => (self.gpr[RDX] >> 8) as u8,
+            7 => (self.gpr[RBX] >> 8) as u8,
             _ => unreachable!(),
         }
     }
     pub fn set_gpr8(&mut self, i: u8, v: u8) {
         match i & 7 {
-            0 => self.rax = (self.rax & !0x00FF) | v as u64,
-            1 => self.rcx = (self.rcx & !0x00FF) | v as u64,
-            2 => self.rdx = (self.rdx & !0x00FF) | v as u64,
-            3 => self.rbx = (self.rbx & !0x00FF) | v as u64,
-            4 => self.rax = (self.rax & !0xFF00) | (v as u64) << 8,
-            5 => self.rcx = (self.rcx & !0xFF00) | (v as u64) << 8,
-            6 => self.rdx = (self.rdx & !0xFF00) | (v as u64) << 8,
-            7 => self.rbx = (self.rbx & !0xFF00) | (v as u64) << 8,
+            0 => self.gpr[RAX] = (self.gpr[RAX] & !0x00FF) | v as u64,
+            1 => self.gpr[RCX] = (self.gpr[RCX] & !0x00FF) | v as u64,
+            2 => self.gpr[RDX] = (self.gpr[RDX] & !0x00FF) | v as u64,
+            3 => self.gpr[RBX] = (self.gpr[RBX] & !0x00FF) | v as u64,
+            4 => self.gpr[RAX] = (self.gpr[RAX] & !0xFF00) | (v as u64) << 8,
+            5 => self.gpr[RCX] = (self.gpr[RCX] & !0xFF00) | (v as u64) << 8,
+            6 => self.gpr[RDX] = (self.gpr[RDX] & !0xFF00) | (v as u64) << 8,
+            7 => self.gpr[RBX] = (self.gpr[RBX] & !0xFF00) | (v as u64) << 8,
             _ => unreachable!(),
         }
     }
@@ -500,14 +520,14 @@ impl Regs {
     // ---- 32-bit GPR access (index 0..8 = EAX,ECX,EDX,EBX,ESP,EBP,ESI,EDI) ----
     pub fn gpr32(&self, i: u8) -> u32 {
         match i & 7 {
-            0 => self.rax as u32,
-            1 => self.rcx as u32,
-            2 => self.rdx as u32,
-            3 => self.rbx as u32,
-            4 => self.rsp as u32,
-            5 => self.rbp as u32,
-            6 => self.rsi as u32,
-            7 => self.rdi as u32,
+            0 => self.gpr[RAX] as u32,
+            1 => self.gpr[RCX] as u32,
+            2 => self.gpr[RDX] as u32,
+            3 => self.gpr[RBX] as u32,
+            4 => self.gpr[RSP] as u32,
+            5 => self.gpr[RBP] as u32,
+            6 => self.gpr[RSI] as u32,
+            7 => self.gpr[RDI] as u32,
             _ => unreachable!(),
         }
     }
@@ -516,14 +536,14 @@ impl Regs {
     pub fn set_gpr32(&mut self, i: u8, v: u32) {
         let val = v as u64;
         match i & 7 {
-            0 => self.rax = val,
-            1 => self.rcx = val,
-            2 => self.rdx = val,
-            3 => self.rbx = val,
-            4 => self.rsp = val,
-            5 => self.rbp = val,
-            6 => self.rsi = val,
-            7 => self.rdi = val,
+            0 => self.gpr[RAX] = val,
+            1 => self.gpr[RCX] = val,
+            2 => self.gpr[RDX] = val,
+            3 => self.gpr[RBX] = val,
+            4 => self.gpr[RSP] = val,
+            5 => self.gpr[RBP] = val,
+            6 => self.gpr[RSI] = val,
+            7 => self.gpr[RDI] = val,
             _ => unreachable!(),
         }
     }
@@ -564,100 +584,30 @@ impl Regs {
     /// on the stack and copy it in; at one call per memory access that copy is
     /// not free.
     pub fn snapshot_into(&self, dst: &mut RegSnapshot) {
-        dst.gpr[0] = self.rax;
-        dst.gpr[1] = self.rcx;
-        dst.gpr[2] = self.rdx;
-        dst.gpr[3] = self.rbx;
-        dst.gpr[4] = self.rsp;
-        dst.gpr[5] = self.rbp;
-        dst.gpr[6] = self.rsi;
-        dst.gpr[7] = self.rdi;
-        dst.gpr[8] = self.r8;
-        dst.gpr[9] = self.r9;
-        dst.gpr[10] = self.r10;
-        dst.gpr[11] = self.r11;
-        dst.gpr[12] = self.r12;
-        dst.gpr[13] = self.r13;
-        dst.gpr[14] = self.r14;
-        dst.gpr[15] = self.r15;
+        dst.gpr = self.gpr;
         dst.rflags = self.rflags;
     }
 
     pub fn snapshot(&self) -> RegSnapshot {
-        RegSnapshot {
-            gpr: [
-                self.rax, self.rcx, self.rdx, self.rbx,
-                self.rsp, self.rbp, self.rsi, self.rdi,
-                self.r8, self.r9, self.r10, self.r11,
-                self.r12, self.r13, self.r14, self.r15,
-            ],
-            rflags: self.rflags,
-        }
+        RegSnapshot { gpr: self.gpr, rflags: self.rflags }
     }
 
     /// Roll the registers back to a [`Regs::snapshot`].
     pub fn restore(&mut self, s: &RegSnapshot) {
-        let g = &s.gpr;
-        self.rax = g[0];
-        self.rcx = g[1];
-        self.rdx = g[2];
-        self.rbx = g[3];
-        self.rsp = g[4];
-        self.rbp = g[5];
-        self.rsi = g[6];
-        self.rdi = g[7];
-        self.r8 = g[8];
-        self.r9 = g[9];
-        self.r10 = g[10];
-        self.r11 = g[11];
-        self.r12 = g[12];
-        self.r13 = g[13];
-        self.r14 = g[14];
-        self.r15 = g[15];
+        self.gpr = s.gpr;
         self.rflags = s.rflags;
     }
 
+    /// Read a GPR by its x86 register number. The mask makes the index
+    /// unconditionally in range, so this is a single indexed load.
+    #[inline]
     pub fn gpr64(&self, i: u8) -> u64 {
-        match i & 0xF {
-            0 => self.rax,
-            1 => self.rcx,
-            2 => self.rdx,
-            3 => self.rbx,
-            4 => self.rsp,
-            5 => self.rbp,
-            6 => self.rsi,
-            7 => self.rdi,
-            8 => self.r8,
-            9 => self.r9,
-            10 => self.r10,
-            11 => self.r11,
-            12 => self.r12,
-            13 => self.r13,
-            14 => self.r14,
-            15 => self.r15,
-            _ => unreachable!(),
-        }
+        self.gpr[(i & 0xF) as usize]
     }
+    /// Write a GPR by its x86 register number.
+    #[inline]
     pub fn set_gpr64(&mut self, i: u8, v: u64) {
-        match i & 0xF {
-            0 => self.rax = v,
-            1 => self.rcx = v,
-            2 => self.rdx = v,
-            3 => self.rbx = v,
-            4 => self.rsp = v,
-            5 => self.rbp = v,
-            6 => self.rsi = v,
-            7 => self.rdi = v,
-            8 => self.r8 = v,
-            9 => self.r9 = v,
-            10 => self.r10 = v,
-            11 => self.r11 = v,
-            12 => self.r12 = v,
-            13 => self.r13 = v,
-            14 => self.r14 = v,
-            15 => self.r15 = v,
-            _ => unreachable!(),
-        }
+        self.gpr[(i & 0xF) as usize] = v;
     }
 
     /// Generic GPR read for 64-bit index (0-15) by operand width (1, 2, 4, 8).

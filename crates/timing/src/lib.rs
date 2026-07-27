@@ -16,7 +16,7 @@
 //! instruction is also an obvious virtual-machine tell, because it makes
 //! instruction timing perfectly uniform and independent of real time.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Nominal invariant-TSC frequency in Hz for the emulated CPU (Coffee Lake
 /// i7-8700 class, 3.2 GHz base). The guest measures this rate through its own
@@ -41,6 +41,15 @@ pub struct VirtualClock {
     /// it no longer needs the TSC to track real time — this only affects the
     /// absolute rate of `udelay`-style spins, which stay bounded either way.
     deterministic: bool,
+    /// Host time that went on running the emulator rather than the guest:
+    /// composing a frame, polling the window's events.
+    ///
+    /// It is subtracted from everything the guest can observe. Charging the
+    /// guest for it would make a slow frame look, from inside the guest, like
+    /// its own CPU had stopped for that long — which is precisely what a
+    /// soft-lockup watchdog is watching for. The guest is entitled to a clock
+    /// that only advances when the guest is what is running.
+    host_overhead: Duration,
 }
 
 impl VirtualClock {
@@ -49,6 +58,7 @@ impl VirtualClock {
             base: Instant::now(),
             instructions_retired: 0,
             deterministic: std::env::var("BEEMU_DET_TSC").is_ok(),
+            host_overhead: Duration::ZERO,
         }
     }
 
@@ -57,7 +67,7 @@ impl VirtualClock {
         if self.deterministic {
             return self.instructions_retired.wrapping_mul(DET_CPI);
         }
-        let nanos = self.base.elapsed().as_nanos();
+        let nanos = self.guest_elapsed().as_nanos();
         // u128 keeps the scaling exact and overflow-free.
         ((nanos * TSC_HZ as u128) / 1_000_000_000) as u64
     }
@@ -72,9 +82,25 @@ impl VirtualClock {
         self.instructions_retired
     }
 
-    /// Nanoseconds elapsed since the clock was created (wall-clock time).
+    /// Nanoseconds of guest time since the clock was created.
     pub fn elapsed_nanos(&self) -> u64 {
-        self.base.elapsed().as_nanos() as u64
+        self.guest_elapsed().as_nanos() as u64
+    }
+
+    /// Wall-clock time since the clock was created, less the time the host
+    /// spent on the emulator's own work.
+    fn guest_elapsed(&self) -> Duration {
+        self.base.elapsed().saturating_sub(self.host_overhead)
+    }
+
+    /// Record `d` of host time that was not the guest running.
+    pub fn charge_host_overhead(&mut self, d: Duration) {
+        self.host_overhead += d;
+    }
+
+    /// Total host time charged as emulator overhead.
+    pub fn host_overhead(&self) -> Duration {
+        self.host_overhead
     }
 }
 
@@ -87,6 +113,39 @@ impl Default for VirtualClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Host overhead is subtracted from what the guest can see, so a slow
+    /// frame does not read to the guest as its own CPU having stalled.
+    #[test]
+    fn host_overhead_is_not_charged_to_the_guest() {
+        let mut c = VirtualClock::new();
+        let before = c.elapsed_nanos();
+        std::thread::sleep(Duration::from_millis(20));
+        c.charge_host_overhead(Duration::from_millis(20));
+        let after = c.elapsed_nanos();
+        // Twenty milliseconds passed and all of it was the emulator's own
+        // work, so guest time should barely have moved.
+        assert!(
+            after.saturating_sub(before) < 5_000_000,
+            "guest was charged {} ns for host work",
+            after - before
+        );
+    }
+
+    /// Charging overhead must never make the TSC run backwards: Linux
+    /// disqualifies a clocksource that does.
+    #[test]
+    fn charging_overhead_never_moves_the_tsc_backwards() {
+        let mut c = VirtualClock::new();
+        let mut last = c.tsc();
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(1));
+            c.charge_host_overhead(Duration::from_micros(500));
+            let now = c.tsc();
+            assert!(now >= last, "TSC went backwards: {last} -> {now}");
+            last = now;
+        }
+    }
 
     #[test]
     fn tsc_is_monotonic_and_tracks_wall_clock() {

@@ -37,6 +37,7 @@ pub mod lapic;
 pub mod ioapic;
 pub mod hpet;
 pub mod port61;
+pub mod rtc;
 
 pub use pic::Pic;
 pub use pit::Pit;
@@ -48,3 +49,4 @@ pub use lapic::Lapic;
 pub use ioapic::IoApic;
 pub use hpet::Hpet;
 pub use port61::Port61;
+pub use rtc::Rtc;
