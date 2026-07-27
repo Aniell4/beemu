@@ -468,7 +468,7 @@ impl Interpreter {
         bus: &mut dyn Bus,
         pio: &mut dyn PioBus,
         clock: &mut VirtualClock,
-    ) -> Result<u32, CpuError> {
+    ) -> (u32, Option<Result<StopReason, CpuError>>) {
         // The prefetch window has already been translated, so the physical
         // address is arithmetic rather than a page walk. Without a window there
         // is nothing to key on and nothing to compile from.
@@ -477,7 +477,7 @@ impl Interpreter {
         }
         self.ensure_ifetch(bus);
         if self.ifetch_len == 0 {
-            return Ok(0);
+            return (0, None);
         }
         let phys = self.ifetch_phys + self.instr_win_off as u64;
         // The same bytes decode differently in 16-, 32- and 64-bit code, so
@@ -498,7 +498,7 @@ impl Interpreter {
             if self.state_hash_every != 0
                 && self.instr_count + instrs as u64 >= self.next_state_hash
             {
-                return Ok(0);
+                return (0, None);
             }
             self.jit.entered += 1;
             // SAFETY: `entry` is the sealed entry point of a block compiled by
@@ -527,13 +527,12 @@ impl Interpreter {
                 (ctx.retired, ctx.result)
             };
             if let Some(r) = result {
-                // A callback stopped the block: a fault, a halt, an error.
-                // Everything it ran went through `step`, which has already
-                // counted it.
-                return match r {
-                    Ok(_) => Ok(retired.max(1) as u32),
-                    Err(e) => Err(e),
-                };
+                // A callback stopped the block: a halt, an error. Everything it
+                // ran went through `step`, which has already counted it. The
+                // reason has to reach the caller — discarding a `Hlt` here left
+                // the machine running a halted guest until it hit the
+                // instruction cap.
+                return (retired.max(1) as u32, Some(r));
             }
             // Instructions the block ran natively never passed through `step`,
             // so nothing has counted them. Without this the machine reports a
@@ -543,7 +542,7 @@ impl Interpreter {
             let native_ran = instrs as u64 - retired;
             self.instr_count = self.instr_count.wrapping_add(native_ran);
             clock.advance_instructions(native_ran);
-            return Ok(instrs.max(1));
+            return (instrs.max(1), None);
         }
 
         if self.jit.note_visit(phys, mode) {
@@ -558,7 +557,7 @@ impl Interpreter {
             }
             self.page_fault = saved_fault;
         }
-        Ok(0)
+        (0, None)
     }
 
     /// Run up to `max` instructions without returning to the caller between
@@ -594,13 +593,13 @@ impl Interpreter {
                 }
             }
             if self.jit.enabled {
-                match self.run_translated(bus, pio, clock) {
-                    Ok(0) => {}
-                    Ok(done) => {
-                        n += done.min(max - n);
-                        continue;
-                    }
-                    Err(e) => return (n, Err(e)),
+                let (done, stop) = self.run_translated(bus, pio, clock);
+                n += done.min(max - n);
+                if let Some(r) = stop {
+                    return (n, r);
+                }
+                if done > 0 {
+                    continue;
                 }
             }
             let r = self.step(bus, pio, clock);
