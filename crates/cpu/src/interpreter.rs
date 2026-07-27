@@ -66,6 +66,15 @@ pub struct Interpreter {
     /// Register state as of the start of the instruction being executed,
     /// restored if it faults. See [`Regs::snapshot`].
     regs_at_instr: crate::regs::RegSnapshot,
+    /// Whether [`Self::regs_at_instr`] holds this instruction's registers.
+    ///
+    /// Taking the snapshot for every instruction was half the interpreter's
+    /// runtime: 136 bytes copied per instruction, dirtying cache lines in a
+    /// three-kilobyte struct. It is only ever needed by an instruction that
+    /// can fault part-way through, which means one that touches memory, so
+    /// the memory helpers take it on their way in and everything else pays
+    /// nothing.
+    snapshot_taken: bool,
     /// x87 floating-point state. See [`crate::x87`].
     fpu: crate::x87::Fpu,
     /// Bytes of the instruction stream already fetched, and the linear
@@ -179,6 +188,7 @@ impl Interpreter {
             tlb: Tlb::new(),
             page_fault: None,
             regs_at_instr: crate::regs::RegSnapshot::default(),
+            snapshot_taken: false,
             fpu: crate::x87::Fpu::new(),
             ifetch: [0; MAX_INSTR_BYTES],
             bytes_fetched: 0,
@@ -835,11 +845,25 @@ impl Interpreter {
 
     // ---- memory access via the bus (all go through translate for paging) ----
     fn read_mem8(&mut self, bus: &dyn Bus, seg: u8, off: u16) -> u8 {
+        self.ensure_snapshot();
         let lin = self.regs.lin16(seg, off);
         let phys = self.translate(bus, lin, false);
         if self.page_fault.is_some() { return 0; }
         bus.read8(phys)
     }
+    /// Record where the registers stood before this instruction, once.
+    ///
+    /// Called by every memory accessor: those are the operations that can
+    /// fault after the instruction has already changed something, and a fault
+    /// has to leave no trace for the re-execution to be correct.
+    #[inline]
+    fn ensure_snapshot(&mut self) {
+        if !self.snapshot_taken {
+            self.regs.snapshot_into(&mut self.regs_at_instr);
+            self.snapshot_taken = true;
+        }
+    }
+
     /// True when an access of `len` bytes at linear address `lin` spans two
     /// pages.
     ///
@@ -890,6 +914,7 @@ impl Interpreter {
     }
 
     fn read_mem16(&mut self, bus: &dyn Bus, seg: u8, off: u16) -> u16 {
+        self.ensure_snapshot();
         let lin = self.regs.lin16(seg, off);
         if Self::crosses_page(lin, 2) {
             return self.read_split(bus, lin, 2) as u16;
@@ -899,12 +924,14 @@ impl Interpreter {
         bus.read16(phys)
     }
     fn write_mem8(&mut self, bus: &mut dyn Bus, seg: u8, off: u16, v: u8) {
+        self.ensure_snapshot();
         let lin = self.regs.lin16(seg, off);
         let phys = self.translate(bus, lin, true);
         if self.page_fault.is_some() { return; }
         bus.write8(phys, v);
     }
     fn write_mem16(&mut self, bus: &mut dyn Bus, seg: u8, off: u16, v: u16) {
+        self.ensure_snapshot();
         let lin = self.regs.lin16(seg, off);
         if Self::crosses_page(lin, 2) {
             self.write_split(bus, lin, 2, v as u64);
@@ -915,6 +942,7 @@ impl Interpreter {
         bus.write16(phys, v);
     }
     fn read_mem32(&mut self, bus: &dyn Bus, seg: u8, off: u16) -> u32 {
+        self.ensure_snapshot();
         let lin = self.regs.lin16(seg, off);
         if Self::crosses_page(lin, 4) {
             return self.read_split(bus, lin, 4) as u32;
@@ -924,6 +952,7 @@ impl Interpreter {
         bus.read32(phys)
     }
     fn write_mem32(&mut self, bus: &mut dyn Bus, seg: u8, off: u16, v: u32) {
+        self.ensure_snapshot();
         let lin = self.regs.lin16(seg, off);
         if Self::crosses_page(lin, 4) {
             self.write_split(bus, lin, 4, v as u64);
@@ -935,12 +964,14 @@ impl Interpreter {
     }
     /// 32-bit-offset memory access (protected mode with 32-bit addressing).
     fn read_mem8_32(&mut self, bus: &dyn Bus, seg: u8, off: u64) -> u8 {
+        self.ensure_snapshot();
         let lin = self.regs.lin64(seg, off);
         let phys = self.translate(bus, lin, false);
         if self.page_fault.is_some() { return 0; }
         bus.read8(phys)
     }
     fn read_mem16_32(&mut self, bus: &dyn Bus, seg: u8, off: u64) -> u16 {
+        self.ensure_snapshot();
         let lin = self.regs.lin64(seg, off);
         if Self::crosses_page(lin, 2) {
             return self.read_split(bus, lin, 2) as u16;
@@ -950,6 +981,7 @@ impl Interpreter {
         bus.read16(phys)
     }
     fn read_mem32_32(&mut self, bus: &dyn Bus, seg: u8, off: u64) -> u32 {
+        self.ensure_snapshot();
         let lin = self.regs.lin64(seg, off);
         if Self::crosses_page(lin, 4) {
             return self.read_split(bus, lin, 4) as u32;
@@ -959,6 +991,7 @@ impl Interpreter {
         bus.read32(phys)
     }
     fn write_mem8_32(&mut self, bus: &mut dyn Bus, seg: u8, off: u64, v: u8) {
+        self.ensure_snapshot();
         let lin = self.regs.lin64(seg, off);
         let phys = self.translate(bus, lin, true);
         self.note_watch_write(phys, lin, 1, v as u64);
@@ -967,6 +1000,7 @@ impl Interpreter {
         bus.write8(phys, v);
     }
     fn write_mem16_32(&mut self, bus: &mut dyn Bus, seg: u8, off: u64, v: u16) {
+        self.ensure_snapshot();
         let lin = self.regs.lin64(seg, off);
         if Self::crosses_page(lin, 2) {
             self.write_split(bus, lin, 2, v as u64);
@@ -979,6 +1013,7 @@ impl Interpreter {
         bus.write16(phys, v);
     }
     fn write_mem32_32(&mut self, bus: &mut dyn Bus, seg: u8, off: u64, v: u32) {
+        self.ensure_snapshot();
         let lin = self.regs.lin64(seg, off);
         if Self::crosses_page(lin, 4) {
             self.write_split(bus, lin, 4, v as u64);
@@ -2061,6 +2096,7 @@ impl Interpreter {
     /// pointers must survive a fault on a later element.
     fn commit_regs(&mut self) {
         self.regs_at_instr = self.regs.snapshot();
+        self.snapshot_taken = true;
     }
 
     fn deliver_page_fault(
@@ -2098,8 +2134,12 @@ impl Interpreter {
         }
         // Undo whatever this instruction managed to write before it faulted.
         // Anything it retired for real — the elements a string op already
-        // copied — was committed to the snapshot as it went.
-        self.regs.restore(&self.regs_at_instr);
+        // copied — was committed to the snapshot as it went. An instruction
+        // that never reached memory cannot have anything to undo: the only
+        // register it could have changed is RIP, restored just below.
+        if self.snapshot_taken {
+            self.regs.restore(&self.regs_at_instr);
+        }
         self.regs.rip = instr_start;
         self.regs.cr2 = addr;
         // Clear before delivery so the pushes inside do_int() don't see a stale
@@ -2141,8 +2181,8 @@ impl CpuBackend for Interpreter {
         self.addr_32 = false;
         self.rex = 0;
         self.page_fault = None;
-        // Rollback point for a fault part-way through this instruction.
-        self.regs_at_instr = self.regs.snapshot();
+        // The rollback point is taken on the first memory access, not here.
+        self.snapshot_taken = false;
         // One translation for the whole instruction's bytes.
         self.refill_ifetch(bus);
         self.bytes_fetched = 0;

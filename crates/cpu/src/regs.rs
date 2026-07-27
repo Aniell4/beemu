@@ -558,6 +558,31 @@ impl Regs {
     /// would then compute its address from the clobbered register — which is
     /// how a routine demand-paged read turns into a segmentation fault at
     /// address zero.
+    /// Write the rollback point directly into `dst`.
+    ///
+    /// Returning a `RegSnapshot` by value leaves the compiler free to build it
+    /// on the stack and copy it in; at one call per memory access that copy is
+    /// not free.
+    pub fn snapshot_into(&self, dst: &mut RegSnapshot) {
+        dst.gpr[0] = self.rax;
+        dst.gpr[1] = self.rcx;
+        dst.gpr[2] = self.rdx;
+        dst.gpr[3] = self.rbx;
+        dst.gpr[4] = self.rsp;
+        dst.gpr[5] = self.rbp;
+        dst.gpr[6] = self.rsi;
+        dst.gpr[7] = self.rdi;
+        dst.gpr[8] = self.r8;
+        dst.gpr[9] = self.r9;
+        dst.gpr[10] = self.r10;
+        dst.gpr[11] = self.r11;
+        dst.gpr[12] = self.r12;
+        dst.gpr[13] = self.r13;
+        dst.gpr[14] = self.r14;
+        dst.gpr[15] = self.r15;
+        dst.rflags = self.rflags;
+    }
+
     pub fn snapshot(&self) -> RegSnapshot {
         RegSnapshot {
             gpr: [
