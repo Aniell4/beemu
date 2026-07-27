@@ -28,4 +28,6 @@
 //!   already gets right, and it does not help MMIO at all.
 
 pub mod buf;
+pub mod compile;
 pub mod emit;
+pub mod rt;

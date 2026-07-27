@@ -119,6 +119,11 @@ pub struct Interpreter {
     pub runaway: bool,
     /// Whether to record retired instructions. Off makes `BEEMU_FAST` fast.
     pub tracing: bool,
+    /// Fingerprint architectural state every this many instructions, for
+    /// differential checking against another run. Zero means never.
+    state_hash_every: u64,
+    /// Instruction count the next fingerprint is due at.
+    next_state_hash: u64,
     /// Watch for a third-party bootloader jumping back to 0000:7C00, which
     /// means it gave up and reset itself. Only meaningful when booting a disc.
     pub watch_iso_reset: bool,
@@ -259,6 +264,8 @@ impl Interpreter {
             zero_run: 0,
             runaway: false,
             tracing: !beemu_mem::debug_flag!("BEEMU_FAST"),
+            state_hash_every: crate::diff::interval_from_env(),
+            next_state_hash: crate::diff::interval_from_env(),
             watch_iso_reset: false,
             iso_reset: false,
             fpu: crate::x87::Fpu::new(),
@@ -2407,6 +2414,14 @@ impl CpuBackend for Interpreter {
         self.instr_count = self.instr_count.wrapping_add(1);
         if self.tracing {
             self.note_retired(bus, instr_start);
+        }
+        if self.state_hash_every != 0 && self.instr_count >= self.next_state_hash {
+            self.next_state_hash = self.instr_count + self.state_hash_every;
+            eprintln!(
+                "STATEHASH {} {:016x}",
+                self.instr_count,
+                crate::diff::state_hash(&self.regs)
+            );
         }
         // Apply A/D-bit updates queued by the previous instruction's walks.
         if !self.pending_ad.is_empty() {

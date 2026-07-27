@@ -7,6 +7,7 @@
 
 pub mod backend;
 pub mod decode;
+pub mod diff;
 pub mod interpreter;
 pub mod jit;
 pub mod mmu;
