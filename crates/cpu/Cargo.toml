@@ -9,6 +9,10 @@ description = "x86-64 CPU: decoder, interpreter, CpuBackend trait"
 [dependencies]
 beemu-mem.workspace = true
 beemu-timing.workspace = true
+# Only for mapping executable memory for the JIT. There is no std API for it,
+# and this is a binding to the system call rather than a code generator — the
+# machine code is ours.
+libc = "0.2"
 
 [lib]
 name = "beemu_cpu"
