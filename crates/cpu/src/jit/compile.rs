@@ -478,7 +478,11 @@ fn translate_one(
     // Memory operands. The address arithmetic and the access itself are both
     // emitted: a probe of the translation cache, then a plain host load or
     // store. Only a miss calls out.
-    if wide && regs.long_mode_active() {
+    // Both widths: a 32-bit load writes the full register with the top half
+    // zeroed, which is what the same host instruction without REX.W does, and
+    // a 32-bit store writes four bytes. Restricting this to REX.W left most of
+    // what runs going through the interpreter.
+    if translatable && regs.long_mode_active() {
         if let Some(modrm_at) = l.modrm_at {
             let modrm = read(at + modrm_at as u32);
             if modrm >> 6 != 3 && l.seg_override.is_none() {
@@ -501,15 +505,18 @@ fn translate_one(
                     let is_load = l.opcode == 0x8B;
                     let is_store = l.opcode == 0x89;
                     if is_load || is_store {
+                        let size: u8 = if wide { 8 } else { 4 };
                         emit_addr(e, state, &m);
-                        let slow = emit_probe(e, tlb, ram, is_store, 8);
+                        let slow = emit_probe(e, tlb, ram, is_store, size);
                         // RSI now holds the host address of the guest byte.
                         if is_load {
-                            e.mov_r_mem(Reg::Rax, Reg::Rsi, 0);
+                            // A 32-bit load zero-extends, so the value written
+                            // back to the guest's slot is always 64-bit wide.
+                            e.mov_r_mem_w(Reg::Rax, Reg::Rsi, 0, wide);
                             e.mov_mem_r(state, gpr_at(reg), Reg::Rax);
                         } else {
-                            e.mov_r_mem(Reg::Rax, state, gpr_at(reg));
-                            e.mov_mem_r(Reg::Rsi, 0, Reg::Rax);
+                            e.mov_r_mem_w(Reg::Rax, state, gpr_at(reg), wide);
+                            e.mov_mem_r_w(Reg::Rsi, 0, Reg::Rax, wide);
                         }
                         let done = e.jmp_rel32();
                         for sp in slow {
@@ -519,11 +526,11 @@ fn translate_one(
                         emit_addr(e, state, &m);
                         e.mov_r_r(Reg::Rdx, Reg::Rax);
                         if is_load {
-                            call_mem_read(e, ctx, m.seg, 8, leaves);
+                            call_mem_read(e, ctx, m.seg, size, leaves);
                             e.mov_mem_r(state, gpr_at(reg), Reg::Rax);
                         } else {
-                            e.mov_r_mem(Reg::Rax, state, gpr_at(reg));
-                            call_mem_write(e, ctx, m.seg, 8, Reg::Rax, leaves);
+                            e.mov_r_mem_w(Reg::Rax, state, gpr_at(reg), wide);
+                            call_mem_write(e, ctx, m.seg, size, Reg::Rax, leaves);
                         }
                         e.patch_to_here(done);
                         advance_rip(e, state, l.len);
