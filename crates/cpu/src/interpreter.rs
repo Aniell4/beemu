@@ -124,6 +124,8 @@ pub struct Interpreter {
     pub runaway: bool,
     /// Whether to record retired instructions. Off makes `BEEMU_FAST` fast.
     pub tracing: bool,
+    /// Rolling count used to warm cold pages cheaply; see `run_translated`.
+    jit_warm: u32,
     /// Translations laid out for compiled code to probe without a call,
     /// filled from the same page walks that fill `tlb`.
     pub jit_tlb: Box<crate::mmu::JitTlb>,
@@ -280,6 +282,7 @@ impl Interpreter {
             zero_run: 0,
             runaway: false,
             tracing: !beemu_mem::debug_flag!("BEEMU_FAST"),
+            jit_warm: 0,
             jit_tlb: Box::new(crate::mmu::JitTlb::new()),
             ram_lo: 0,
             ram_hi: 0,
@@ -485,6 +488,18 @@ impl Interpreter {
         // the default size comes from the code segment's D bit, which the
         // interpreter models as "32-bit in protected mode" — the same rule
         // `decode::layout` uses.
+        // Most instructions are on pages nothing has been translated from, and
+        // for those the lookup, and the counter write behind it, are pure cost
+        // — they are the majority of what the JIT adds to the interpreter's
+        // work. A page that holds no code is a bitmap bit test, and only every
+        // sixty-fourth such instruction goes on to warm the counter, which
+        // still gets code compiled, just a little later.
+        if !self.jit.page_holds_code(phys) {
+            self.jit_warm = self.jit_warm.wrapping_add(1);
+            if self.jit_warm & 0x3F != 0 {
+                return (0, None);
+            }
+        }
         let long = self.regs.long_mode_active();
         let mode = (long as u8) | (((long || self.regs.protected_mode()) as u8) << 1);
 
