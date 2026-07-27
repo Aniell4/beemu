@@ -53,20 +53,21 @@ fn alu_of(opcode: u16) -> Option<(AluOp, bool, bool)> {
     Some(match opcode {
         0x01 => (AluOp::Add, true, true),
         0x09 => (AluOp::Or, true, true),
-        0x11 => (AluOp::Adc, true, true),
-        0x19 => (AluOp::Sbb, true, true),
         0x21 => (AluOp::And, true, true),
         0x29 => (AluOp::Sub, true, true),
         0x31 => (AluOp::Xor, true, true),
         0x39 => (AluOp::Cmp, true, false),
         0x03 => (AluOp::Add, false, true),
         0x0B => (AluOp::Or, false, true),
-        0x13 => (AluOp::Adc, false, true),
-        0x1B => (AluOp::Sbb, false, true),
         0x23 => (AluOp::And, false, true),
         0x2B => (AluOp::Sub, false, true),
         0x33 => (AluOp::Xor, false, true),
         0x3B => (AluOp::Cmp, false, false),
+        // ADC and SBB are deliberately absent. They *read* the carry flag, and
+        // the host's carry at that point is whatever the last emitted
+        // instruction left there — not the guest's. Translating them would
+        // need the guest's flags loaded into the host's first, which is a
+        // `popfq` per instruction; until that is worth doing they interpret.
         _ => return None,
     })
 }
@@ -88,6 +89,15 @@ fn ends_block(opcode: u16) -> bool {
         | 0x0F0B           // UD2
         | 0x0F30..=0x0F35  // MSRs, RDTSC
         | 0x0FA2           // CPUID
+        // Anything that can change what the rest of this block's addresses
+        // mean. A `mov cr3, rax` swaps the address space underneath us, and
+        // the instructions after it in the block were translated from the
+        // mapping that is no longer in force; group 7 covers LGDT/LIDT/LMSW
+        // and INVLPG, which move the ground the same way.
+        | 0x0F00 | 0x0F01  // group 6 / group 7
+        | 0x0F06           // CLTS
+        | 0x0F20..=0x0F23  // MOV to/from CR and DR
+        | 0x0F08 | 0x0F09  // INVD / WBINVD
     )
 }
 

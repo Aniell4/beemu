@@ -27,16 +27,18 @@ use beemu_timing::VirtualClock;
 /// Everything compiled code may need to reach.
 ///
 /// `repr(C)` because the emitter addresses its fields by offset.
+/// The lifetime is the borrow the caller holds across one entry into compiled
+/// code: the pointers are only good for that long, and the type says so.
 #[repr(C)]
-pub struct JitCtx {
+pub struct JitCtx<'a> {
     /// The guest register file. First, and at a fixed offset, because every
     /// natively translated instruction loads it — `Interpreter` is
     /// `repr(Rust)`, so the offset of its `regs` field is not something the
     /// emitter is allowed to guess.
     pub regs: *mut crate::regs::Regs,
     pub cpu: *mut Interpreter,
-    pub bus: *mut dyn Bus,
-    pub pio: *mut dyn PioBus,
+    pub bus: *mut (dyn Bus + 'a),
+    pub pio: *mut (dyn PioBus + 'a),
     pub clock: *mut VirtualClock,
     /// Set by a callback that could not complete: a fault was raised, or the
     /// instruction stopped the machine. Compiled code checks it and leaves.
@@ -47,16 +49,16 @@ pub struct JitCtx {
     pub retired: u64,
 }
 
-impl JitCtx {
+impl<'a> JitCtx<'a> {
     /// # Safety
-    /// The four pointers must be derived from live `&mut` borrows that outlive
-    /// this context, and no other reference to that state may be used while
+    /// The pointers must be derived from live `&mut` borrows that outlive this
+    /// context, and no other reference to that state may be used while
     /// compiled code runs.
     pub unsafe fn new(
         regs: *mut crate::regs::Regs,
         cpu: *mut Interpreter,
-        bus: *mut dyn Bus,
-        pio: *mut dyn PioBus,
+        bus: *mut (dyn Bus + 'a),
+        pio: *mut (dyn PioBus + 'a),
         clock: *mut VirtualClock,
     ) -> Self {
         Self { regs, cpu, bus, pio, clock, exited: 0, result: None, retired: 0 }
@@ -72,7 +74,7 @@ impl JitCtx {
 ///
 /// # Safety
 /// `ctx` must be a pointer to a live [`JitCtx`] built as documented above.
-pub unsafe extern "C" fn interpret_one(ctx: *mut JitCtx) -> u64 {
+pub unsafe extern "C" fn interpret_one(ctx: *mut JitCtx<'_>) -> u64 {
     // SAFETY: the caller is compiled code that was handed this exact pointer.
     let c = unsafe { &mut *ctx };
     // SAFETY: the pointers came from live &mut borrows; see the type's docs.

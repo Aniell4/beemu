@@ -119,6 +119,8 @@ pub struct Interpreter {
     pub runaway: bool,
     /// Whether to record retired instructions. Off makes `BEEMU_FAST` fast.
     pub tracing: bool,
+    /// Translated blocks, when `BEEMU_JIT` is set.
+    pub jit: crate::jit::JitCache,
     /// Fingerprint architectural state every this many instructions, for
     /// differential checking against another run. Zero means never.
     state_hash_every: u64,
@@ -264,6 +266,7 @@ impl Interpreter {
             zero_run: 0,
             runaway: false,
             tracing: !beemu_mem::debug_flag!("BEEMU_FAST"),
+            jit: crate::jit::JitCache::new(),
             state_hash_every: crate::diff::interval_from_env(),
             next_state_hash: crate::diff::interval_from_env(),
             watch_iso_reset: false,
@@ -370,6 +373,104 @@ impl Interpreter {
         }
     }
 
+    /// Run the translated block at the current RIP, if there is one, and
+    /// translate it if it has been reached often enough to be worth it.
+    ///
+    /// Returns how many guest instructions ran — zero when there was nothing
+    /// translated, which leaves the caller to interpret as usual.
+    fn run_translated(
+        &mut self,
+        bus: &mut dyn Bus,
+        pio: &mut dyn PioBus,
+        clock: &mut VirtualClock,
+    ) -> Result<u32, CpuError> {
+        // The prefetch window has already been translated, so the physical
+        // address is arithmetic rather than a page walk. Without a window there
+        // is nothing to key on and nothing to compile from.
+        self.ensure_ifetch(bus);
+        if self.ifetch_len == 0 {
+            return Ok(0);
+        }
+        let phys = self.ifetch_phys + self.instr_win_off as u64;
+        // The same bytes decode differently in 16-, 32- and 64-bit code, so
+        // the mode is part of what identifies a translation. Outside long mode
+        // the default size comes from the code segment's D bit, which the
+        // interpreter models as "32-bit in protected mode" — the same rule
+        // `decode::layout` uses.
+        let long = self.regs.long_mode_active();
+        let mode = (long as u8) | (((long || self.regs.protected_mode()) as u8) << 1);
+
+        if let Some((entry, instrs)) = self.jit.lookup(phys, mode) {
+            // A block retires several instructions at once, so it would step
+            // over a fingerprint sample point rather than landing on it, and
+            // the two runs being compared would sample one instruction apart.
+            // While differential checking is on, interpret up to the boundary
+            // instead — the comparison is only worth anything if both runs
+            // sample at the same places.
+            if self.state_hash_every != 0
+                && self.instr_count + instrs as u64 >= self.next_state_hash
+            {
+                return Ok(0);
+            }
+            self.jit.entered += 1;
+            // SAFETY: `entry` is the sealed entry point of a block compiled by
+            // `jit::compile`, whose calling convention is
+            // `extern "C" fn(*mut JitCtx) -> u64`. The context is built here
+            // from live borrows and is dead when the call returns; compiled
+            // code is handed that pointer and nothing else.
+            let (retired, result) = unsafe {
+                let f: extern "C" fn(*mut crate::jit::rt::JitCtx) -> u64 =
+                    std::mem::transmute(entry);
+                let mut ctx = crate::jit::rt::JitCtx::new(
+                    &mut self.regs as *mut _,
+                    std::ptr::null_mut(),
+                    bus as *mut dyn Bus,
+                    pio as *mut dyn PioBus,
+                    clock as *mut VirtualClock,
+                );
+                // The block calls back into the interpreter for instructions
+                // it does not translate, so it needs a pointer to us. Taking
+                // it here, after the register pointer, keeps both borrows
+                // confined to this call.
+                ctx.cpu = self as *mut Interpreter;
+                f(&mut ctx);
+                (ctx.retired, ctx.result)
+            };
+            if let Some(r) = result {
+                // A callback stopped the block: a fault, a halt, an error.
+                // Everything it ran went through `step`, which has already
+                // counted it.
+                return match r {
+                    Ok(_) => Ok(retired.max(1) as u32),
+                    Err(e) => Err(e),
+                };
+            }
+            // Instructions the block ran natively never passed through `step`,
+            // so nothing has counted them. Without this the machine reports a
+            // different number of retired instructions depending on whether it
+            // translated — which is not just bad bookkeeping, it moves the
+            // sampling points the differential check compares.
+            let native_ran = instrs as u64 - retired;
+            self.instr_count = self.instr_count.wrapping_add(native_ran);
+            clock.advance_instructions(native_ran);
+            return Ok(instrs.max(1));
+        }
+
+        if self.jit.note_visit(phys, mode) {
+            // Hot enough to be worth translating. Read the guest's bytes
+            // through the same path the decoder uses.
+            let start = self.regs.rip;
+            let regs = self.regs;
+            let saved_fault = self.page_fault;
+            let mut read = |o: u32| self.debug_read_linear(bus, start.wrapping_add(o as u64));
+            if let Some(c) = crate::jit::compile::compile(&regs, &mut read) {
+                self.jit.insert(phys, mode, &c);
+            }
+            self.page_fault = saved_fault;
+        }
+        Ok(0)
+    }
+
     /// Run up to `max` instructions without returning to the caller between
     /// them.
     ///
@@ -389,6 +490,16 @@ impl Interpreter {
     ) -> (u32, Result<StopReason, CpuError>) {
         let mut n = 0;
         while n < max {
+            if self.jit.enabled {
+                match self.run_translated(bus, pio, clock) {
+                    Ok(0) => {}
+                    Ok(done) => {
+                        n += done.min(max - n);
+                        continue;
+                    }
+                    Err(e) => return (n, Err(e)),
+                }
+            }
             let r = self.step(bus, pio, clock);
             n += 1;
             match r {
@@ -1293,6 +1404,14 @@ impl Interpreter {
             && self.ifetch_phys < phys + len
         {
             self.invalidate_ifetch();
+        }
+        // The same rule for translated code: a store into a page a block was
+        // compiled from drops that block.
+        if self.jit.page_holds_code(phys) {
+            self.jit.invalidate_page(phys);
+        }
+        if len > 1 && self.jit.page_holds_code(phys + len - 1) {
+            self.jit.invalidate_page(phys + len - 1);
         }
         if let Some(w) = self.watch_phys {
             if phys <= w && w < phys + len {
