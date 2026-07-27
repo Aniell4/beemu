@@ -41,6 +41,97 @@ struct TlbEntry {
     dirty: bool,
 }
 
+/// A translation cache laid out for compiled code to read directly.
+///
+/// The interpreter's own [`TlbEntry`] carries permissions, page size and dirty
+/// state, all of which have to be *examined* on a hit. Emitted code cannot
+/// afford that, so this is the answer to a narrower question: "this exact 4 KB
+/// page, for this exact kind of access, with nothing left to check." An entry
+/// only exists when the access needs no further examination at all, so a hit
+/// is a tag compare and nothing else.
+///
+/// Separate tag and frame arrays with a power-of-two stride, because the probe
+/// indexes them with a scaled register and a struct-of-arrays layout makes
+/// that one instruction instead of a multiply.
+///
+/// `repr(C)`: the emitter addresses these by offset, so the layout is part of
+/// the interface and is pinned by a test.
+#[repr(C)]
+pub struct JitTlb {
+    /// Linear page number for a read that needs no checks, or [`NO_TAG`].
+    pub rtag: [u64; TLB_SIZE],
+    /// Physical frame base for that read.
+    pub rframe: [u64; TLB_SIZE],
+    /// Linear page number for a write that needs no checks: the page is
+    /// present, writable, and already dirty, so nothing has to be updated.
+    pub wtag: [u64; TLB_SIZE],
+    pub wframe: [u64; TLB_SIZE],
+}
+
+/// A tag no linear page can have, marking an empty slot.
+///
+/// Linear addresses are canonical, so page numbers never reach all-ones.
+pub const NO_TAG: u64 = u64::MAX;
+
+impl Default for JitTlb {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JitTlb {
+    pub fn new() -> Self {
+        Self {
+            rtag: [NO_TAG; TLB_SIZE],
+            rframe: [0; TLB_SIZE],
+            wtag: [NO_TAG; TLB_SIZE],
+            wframe: [0; TLB_SIZE],
+        }
+    }
+
+    /// Index for a linear page. Compiled code computes the same thing.
+    #[inline]
+    pub fn index(linear_page: u64) -> usize {
+        (linear_page as usize) & (TLB_SIZE - 1)
+    }
+
+    /// Offer a translation. `usable` says the frame is plain RAM the emitted
+    /// code may address directly; anything else is refused, so a hit implies
+    /// the access can be done with a load.
+    pub fn fill(&mut self, linear_page: u64, frame: u64, write: bool, usable: bool) {
+        if !usable || linear_page == NO_TAG {
+            return;
+        }
+        let i = Self::index(linear_page);
+        if write {
+            self.wtag[i] = linear_page;
+            self.wframe[i] = frame;
+        }
+        // A page that can be written can also be read.
+        self.rtag[i] = linear_page;
+        self.rframe[i] = frame;
+    }
+
+    pub fn flush(&mut self) {
+        self.rtag = [NO_TAG; TLB_SIZE];
+        self.wtag = [NO_TAG; TLB_SIZE];
+    }
+
+    /// Drop any entry covering `linear_page`.
+    ///
+    /// Only 4 KB translations are ever stored, so unlike the interpreter's TLB
+    /// this needs no scan for a large page that happens to cover the address.
+    pub fn invalidate(&mut self, linear_page: u64) {
+        let i = Self::index(linear_page);
+        if self.rtag[i] == linear_page {
+            self.rtag[i] = NO_TAG;
+        }
+        if self.wtag[i] == linear_page {
+            self.wtag[i] = NO_TAG;
+        }
+    }
+}
+
 /// Translation Lookaside Buffer: a direct-mapped cache of page translations.
 pub struct Tlb {
     entries: [TlbEntry; TLB_SIZE],

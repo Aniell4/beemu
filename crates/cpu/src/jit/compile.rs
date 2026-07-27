@@ -28,8 +28,11 @@ pub const MAX_BLOCK_INSTRS: u32 = 64;
 /// interpreting once, so only code that repeats is worth it.
 pub const HOT_THRESHOLD: u32 = 50;
 
-/// Offset of the guest register file pointer inside [`JitCtx`].
+/// Offsets inside [`JitCtx`], which compiled code addresses directly.
 const CTX_REGS: i32 = 0;
+const CTX_TLB: i32 = 8;
+const CTX_RAM: i32 = 16;
+const CTX_EXITED: i32 = 72;
 
 /// How an instruction was translated.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -111,7 +114,119 @@ fn advance_rip(e: &mut Emitter, state: Reg, len: u8) {
     e.mov_mem_r(state, RIP_OFF, Reg::Rax);
 }
 
+/// Entries in the probe cache, which compiled code indexes with a mask.
+const TLB_MASK: i32 = 63;
+/// Byte offset of each array inside `JitTlb`.
+const TLB_RTAG: i32 = 0;
+const TLB_RFRAME: i32 = 64 * 8;
+const TLB_WTAG: i32 = 64 * 16;
+const TLB_WFRAME: i32 = 64 * 24;
+
+/// Compute a memory operand's effective address into RAX.
+///
+/// Pure register arithmetic, which is exactly the part worth translating.
+fn emit_addr(e: &mut Emitter, state: Reg, m: &Modrm32Full) {
+    match m.base {
+        Some(b) => e.mov_r_mem(Reg::Rax, state, gpr_at(b)),
+        None => e.mov_r_imm64(Reg::Rax, 0),
+    }
+    if let Some(i) = m.index {
+        e.mov_r_mem(Reg::Rcx, state, gpr_at(i));
+        if m.scale != 0 {
+            e.shl_r_imm8(Reg::Rcx, m.scale);
+        }
+        e.alu_r_r(AluOp::Add, Reg::Rax, Reg::Rcx);
+    }
+    if m.disp != 0 {
+        e.alu_r_imm32(AluOp::Add, Reg::Rax, m.disp);
+    }
+}
+
+/// Probe the translation cache for the address in RAX, leaving the host
+/// address of the guest byte in RSI on a hit.
+///
+/// This is the whole point of the exercise. Every guest memory access used to
+/// be a call into the interpreter, which costs about what interpreting the
+/// instruction cost in the first place. Here it is a shift, a mask, a compare
+/// and an add:
+///
+/// ```text
+///   rcx = lin >> 12                  the page
+///   r10 = rcx & 63                   the slot
+///   cmp rcx, [tlb + r10*8 + tag]     is this that page?
+///   jne  slow
+///   rsi = [tlb + r10*8 + frame]      the frame
+///   rax = rax & 0xFFF                the offset within it
+///   rsi = rsi + rax + ram            the host address
+/// ```
+///
+/// An entry only exists when the access needs no further checks at all, so a
+/// hit is exactly this and nothing more. Returns the branch to patch to the
+/// slow path.
+fn emit_probe(e: &mut Emitter, tlb: Reg, ram: Reg, write: bool, size: u8) -> Vec<usize> {
+    let mut slow = Vec::new();
+
+    // An access that straddles a page needs two translations; let the
+    // interpreter have it.
+    if size > 1 {
+        e.mov_r_r(Reg::Rcx, Reg::Rax);
+        e.alu_r_imm32(AluOp::And, Reg::Rcx, 0xFFF);
+        e.alu_r_imm32(AluOp::Cmp, Reg::Rcx, 0x1000 - size as i32);
+        slow.push(e.jcc_rel32(Cond::A));
+    }
+
+    e.mov_r_r(Reg::Rcx, Reg::Rax);
+    e.shr_r_imm8(Reg::Rcx, 12);
+    e.mov_r_r(Reg::R10, Reg::Rcx);
+    e.alu_r_imm32(AluOp::And, Reg::R10, TLB_MASK);
+    let (tag_off, frame_off) = if write {
+        (TLB_WTAG, TLB_WFRAME)
+    } else {
+        (TLB_RTAG, TLB_RFRAME)
+    };
+    e.alu_r_mem_idx(AluOp::Cmp, Reg::Rcx, tlb, Reg::R10, tag_off);
+    slow.push(e.jcc_rel32(Cond::Ne));
+
+    e.mov_r_mem_idx(Reg::Rsi, tlb, Reg::R10, frame_off);
+    e.alu_r_imm32(AluOp::And, Reg::Rax, 0xFFF);
+    e.alu_r_r(AluOp::Add, Reg::Rsi, Reg::Rax);
+    e.alu_r_r(AluOp::Add, Reg::Rsi, ram);
+    slow
+}
+
+/// Leave the block if a callback could not finish.
+///
+/// The instruction has not advanced RIP or written a register at that point,
+/// so the interpreter simply runs it again and raises the fault properly.
+fn check_exit(e: &mut Emitter, ctx: Reg, leaves: &mut Vec<usize>) {
+    e.mov_r_mem(Reg::R11, ctx, CTX_EXITED);
+    e.alu_r_imm32(AluOp::Cmp, Reg::R11, 0);
+    leaves.push(e.jcc_rel32(Cond::Ne));
+}
+
+/// Call the interpreter's memory read: offset in RDX, value back in RAX.
+fn call_mem_read(e: &mut Emitter, ctx: Reg, seg: u8, size: u8, leaves: &mut Vec<usize>) {
+    e.mov_r_r(Reg::Rdi, ctx);
+    e.mov_r_imm64(Reg::Rsi, seg as u64);
+    e.mov_r_imm64(Reg::Rcx, size as u64);
+    e.mov_r_imm64(Reg::R11, super::rt::mem_read as *const () as u64);
+    e.call_r(Reg::R11);
+    check_exit(e, ctx, leaves);
+}
+
+/// Call the interpreter's memory write: offset in RDX, value in `val`.
+fn call_mem_write(e: &mut Emitter, ctx: Reg, seg: u8, size: u8, val: Reg, leaves: &mut Vec<usize>) {
+    e.mov_r_r(Reg::R8, val);
+    e.mov_r_r(Reg::Rdi, ctx);
+    e.mov_r_imm64(Reg::Rsi, seg as u64);
+    e.mov_r_imm64(Reg::Rcx, size as u64);
+    e.mov_r_imm64(Reg::R11, super::rt::mem_write as *const () as u64);
+    e.call_r(Reg::R11);
+    check_exit(e, ctx, leaves);
+}
+
 /// Translate one instruction. `None` means it ends the block.
+#[allow(clippy::too_many_arguments)]
 fn translate_one(
     e: &mut Emitter,
     regs: &Regs,
@@ -119,6 +234,9 @@ fn translate_one(
     at: u32,
     ctx: Reg,
     state: Reg,
+    tlb: Reg,
+    ram: Reg,
+    leaves: &mut Vec<usize>,
 ) -> Option<(How, u8)> {
     let l = layout(regs, &mut |o: u8| read(at + o as u32));
     if l.len == 0 || ends_block(l.opcode) {
@@ -168,6 +286,65 @@ fn translate_one(
         }
     }
 
+    // Memory operands. The address arithmetic and the access itself are both
+    // emitted: a probe of the translation cache, then a plain host load or
+    // store. Only a miss calls out.
+    if wide {
+        if let Some(modrm_at) = l.modrm_at {
+            let modrm = read(at + modrm_at as u32);
+            if modrm >> 6 != 3 && l.seg_override.is_none() {
+                let sib = if modrm & 7 == 4 {
+                    Some(read(at + modrm_at as u32 + 1))
+                } else {
+                    None
+                };
+                let mut disp_at = at + modrm_at as u32 + 1 + sib.is_some() as u32;
+                let m = Modrm32Full::decode(modrm, sib, l.rex, || {
+                    let b = read(disp_at);
+                    disp_at += 1;
+                    b
+                });
+                // RIP-relative resolves against the end of the instruction, and
+                // the default segment must be the flat one — anything else is
+                // the interpreter's.
+                if !m.rip_relative && m.seg == 3 {
+                    let reg = m.reg | ((l.rex & 0x04) << 1);
+                    let is_load = l.opcode == 0x8B;
+                    let is_store = l.opcode == 0x89;
+                    if is_load || is_store {
+                        emit_addr(e, state, &m);
+                        let slow = emit_probe(e, tlb, ram, is_store, 8);
+                        // RSI now holds the host address of the guest byte.
+                        if is_load {
+                            e.mov_r_mem(Reg::Rax, Reg::Rsi, 0);
+                            e.mov_mem_r(state, gpr_at(reg), Reg::Rax);
+                        } else {
+                            e.mov_r_mem(Reg::Rax, state, gpr_at(reg));
+                            e.mov_mem_r(Reg::Rsi, 0, Reg::Rax);
+                        }
+                        let done = e.jmp_rel32();
+                        for sp in slow {
+                            e.patch_to_here(sp);
+                        }
+                        // Miss: recompute the address and call out.
+                        emit_addr(e, state, &m);
+                        e.mov_r_r(Reg::Rdx, Reg::Rax);
+                        if is_load {
+                            call_mem_read(e, ctx, m.seg, 8, leaves);
+                            e.mov_mem_r(state, gpr_at(reg), Reg::Rax);
+                        } else {
+                            e.mov_r_mem(Reg::Rax, state, gpr_at(reg));
+                            call_mem_write(e, ctx, m.seg, 8, Reg::Rax, leaves);
+                        }
+                        e.patch_to_here(done);
+                        advance_rip(e, state, l.len);
+                        return Some((How::Native, l.len));
+                    }
+                }
+            }
+        }
+    }
+
     // Everything else: hand this one instruction to the interpreter.
     e.mov_r_r(Reg::Rdi, ctx);
     e.mov_r_imm64(Reg::Rax, super::rt::interpret_one as *const () as u64);
@@ -193,15 +370,23 @@ pub fn compile(regs: &Regs, read: &mut impl FnMut(u32) -> u8) -> Option<Compiled
     let mut e = Emitter::new();
     let ctx = Reg::Rbx;
     let state = Reg::R12;
+    // The probe reads these on every access, so they live in callee-saved
+    // registers for the whole block rather than being reloaded each time.
+    let tlb = Reg::R13;
+    let ram = Reg::R14;
 
     // Prologue. RBX and R12 are callee-saved and must be given back; RBP is
     // pushed as well to keep the stack 16-byte aligned at the call sites,
     // which the ABI requires.
     e.push(Reg::Rbx);
     e.push(Reg::R12);
+    e.push(Reg::R13);
+    e.push(Reg::R14);
     e.push(Reg::Rbp);
     e.mov_r_r(ctx, Reg::Rdi);
     e.mov_r_mem(state, ctx, CTX_REGS);
+    e.mov_r_mem(tlb, ctx, CTX_TLB);
+    e.mov_r_mem(ram, ctx, CTX_RAM);
 
     let mut at: u32 = 0;
     let mut count: u32 = 0;
@@ -216,7 +401,8 @@ pub fn compile(regs: &Regs, read: &mut impl FnMut(u32) -> u8) -> Option<Compiled
         if start_page_off + at >= 0x1000 {
             break;
         }
-        let Some((how, len)) = translate_one(&mut e, regs, read, at, ctx, state) else {
+        let Some((how, len)) =
+            translate_one(&mut e, regs, read, at, ctx, state, tlb, ram, &mut leaves)        else {
             break;
         };
         if start_page_off + at + len as u32 > 0x1000 {
@@ -237,11 +423,22 @@ pub fn compile(regs: &Regs, read: &mut impl FnMut(u32) -> u8) -> Option<Compiled
     if count == 0 {
         return None;
     }
+    // A block is only worth entering if enough of it is host code. Every
+    // instruction that falls back costs a call and the interpreter's full
+    // price on top, so a block that is mostly fallbacks is strictly worse than
+    // interpreting the same code — which is what made the first working
+    // version slower than no JIT at all. Blocks that do not clear the bar are
+    // left to the interpreter.
+    if native * 2 < count {
+        return None;
+    }
 
     for l in leaves {
         e.patch_to_here(l);
     }
     e.pop(Reg::Rbp);
+    e.pop(Reg::R14);
+    e.pop(Reg::R13);
     e.pop(Reg::R12);
     e.pop(Reg::Rbx);
     e.ret();
@@ -262,6 +459,17 @@ mod tests {
     fn context_layout_is_pinned() {
         use std::mem::offset_of;
         assert_eq!(offset_of!(JitCtx, regs), CTX_REGS as usize);
+        assert_eq!(offset_of!(JitCtx, tlb), CTX_TLB as usize);
+        assert_eq!(offset_of!(JitCtx, ram), CTX_RAM as usize);
+        // A wrong offset here would read some other field as the exit flag and
+        // either never leave a faulting block or always leave every block.
+        assert_eq!(offset_of!(JitCtx, exited), CTX_EXITED as usize);
+        // And the probe indexes these arrays by offset.
+        use crate::mmu::JitTlb;
+        assert_eq!(offset_of!(JitTlb, rtag), TLB_RTAG as usize);
+        assert_eq!(offset_of!(JitTlb, rframe), TLB_RFRAME as usize);
+        assert_eq!(offset_of!(JitTlb, wtag), TLB_WTAG as usize);
+        assert_eq!(offset_of!(JitTlb, wframe), TLB_WFRAME as usize);
     }
 
     /// A register file set up as 64-bit code, which is the only mode the
@@ -291,8 +499,12 @@ mod tests {
         let mut buf = CodeBuf::new(8192).unwrap();
         let at = buf.push(&c.code).unwrap();
         assert!(buf.seal());
+        // The instruction under test is register-only, so it never probes.
+        let mut tlb = crate::mmu::JitTlb::new();
         let mut ctx = JitCtx {
             regs,
+            tlb: &mut tlb,
+            ram: std::ptr::null_mut(),
             cpu: std::ptr::null_mut(),
             bus: std::ptr::null_mut::<TestBus>(),
             pio: std::ptr::null_mut::<beemu_mem::NopPioBus>(),
@@ -429,9 +641,22 @@ mod tests {
     fn a_non_rex_w_form_is_not_claimed_as_native() {
         let regs = long_mode_regs();
         // 01 CB = add ebx, ecx — 32-bit, so it must not take the native path.
+        // Nothing in the block translates, so it is not worth entering at all
+        // and is refused rather than compiled into a run of calls.
         let bytes = [0x01u8, 0xCB, 0xC3, 0xC3];
-        let c = compile(&regs, &mut |o| bytes[o as usize]).expect("compiles");
-        assert_eq!(c.native, 0, "32-bit forms fall back");
+        assert!(compile(&regs, &mut |o| bytes[o as usize]).is_none());
+    }
+
+    /// A block that is mostly calls back into the interpreter is slower than
+    /// interpreting the same code, so it is not kept.
+    #[test]
+    fn a_block_that_barely_translates_is_refused() {
+        let regs = long_mode_regs();
+        // One native mov, then three instructions that fall back.
+        let mut bytes = vec![0x48, 0x89, 0xCB]; // mov rbx, rcx
+        bytes.extend_from_slice(&[0x01, 0xCB, 0x01, 0xCB, 0x01, 0xCB]); // 32-bit adds
+        bytes.resize(32, 0xC3);
+        assert!(compile(&regs, &mut |o| bytes[o as usize]).is_none());
     }
 
     /// Control flow ends a block so the run loop can deliver interrupts.
@@ -460,8 +685,11 @@ mod tests {
     fn a_block_stops_at_the_page_boundary() {
         let mut regs = long_mode_regs();
         regs.rip = 0x1FFA; // six bytes left in the page
-        let bytes = [0x90u8; 64]; // nops, which never end a block
+        // Three-byte `mov rbx, rcx`, which translates natively and never ends
+        // a block — so only the page edge can stop it.
+        let bytes = [0x48u8, 0x89, 0xCB].repeat(32);
         let c = compile(&regs, &mut |o| bytes[o as usize]).expect("compiles");
         assert!(c.bytes <= 6, "stopped at the page edge, covered {}", c.bytes);
+        assert_eq!(c.instrs, 2, "two instructions fit in six bytes");
     }
 }

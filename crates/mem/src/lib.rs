@@ -52,6 +52,21 @@ pub trait Bus {
     fn read_bytes(&self, addr: u64, dst: &mut [u8]);
     fn write_bytes(&mut self, addr: u64, src: &[u8]);
 
+    /// The host address of guest physical zero, and the half-open range of
+    /// guest physical addresses that may be reached through it directly.
+    ///
+    /// Compiled code loads and stores inside that range with a plain host
+    /// access and no dispatch. Outside it — device registers, the aliased low
+    /// megabyte, anything past the end of RAM — there is no such address, and
+    /// the default answer says so.
+    ///
+    /// # Safety
+    /// The pointer is only valid while the bus is alive and unmoved, and only
+    /// for offsets inside the returned range.
+    fn ram_window(&self) -> Option<(*mut u8, u64, u64)> {
+        None
+    }
+
     /// How many bytes from `addr`, at most `max`, are plain memory: readable
     /// ahead of time with no device side effects and no aliasing of MMIO.
     ///
@@ -294,6 +309,19 @@ impl Bus for PhysBus {
         for (i, b) in src.iter().enumerate() {
             self.write8(addr + i as u64, *b);
         }
+    }
+
+    fn ram_window(&self) -> Option<(*mut u8, u64, u64)> {
+        // Only the region above the legacy hole: below it, RAM and devices
+        // interleave and an access has to go through the MMIO dispatch.
+        if self.fast_ram_end <= LOW_MMIO_TOP {
+            return None;
+        }
+        Some((
+            self.ram.as_ptr() as *mut u8,
+            LOW_MMIO_TOP,
+            self.fast_ram_end,
+        ))
     }
 
     fn prefetch_span(&self, addr: u64, max: u64) -> u64 {

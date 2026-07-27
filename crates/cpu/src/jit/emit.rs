@@ -213,6 +213,62 @@ impl Emitter {
         self.imm32(v);
     }
 
+    /// `[base + index*8 + disp32]`, which is how the TLB probe reaches a tag
+    /// or a frame: the arrays are indexed by a computed register.
+    fn mem_index8(&mut self, reg: Reg, base: Reg, index: Reg, disp: i32) {
+        self.modrm(0b10, reg.low3(), 0b100); // r/m=100: a SIB byte follows
+        // scale=3 (times eight), then the index and the base.
+        self.byte((3 << 6) | (index.low3() << 3) | base.low3());
+        self.imm32(disp);
+    }
+
+    /// `mov r64, [base + index*8 + disp]`
+    pub fn mov_r_mem_idx(&mut self, dst: Reg, base: Reg, index: Reg, disp: i32) {
+        self.rex(true, dst.ext(), index.ext(), base.ext());
+        self.byte(0x8B);
+        self.mem_index8(dst, base, index, disp);
+    }
+
+    /// `<alu> r64, [base + index*8 + disp]`
+    pub fn alu_r_mem_idx(&mut self, op: AluOp, dst: Reg, base: Reg, index: Reg, disp: i32) {
+        self.rex(true, dst.ext(), index.ext(), base.ext());
+        self.byte(op as u8 + 3);
+        self.mem_index8(dst, base, index, disp);
+    }
+
+    /// `mov r64, [base + index]` — the guest's value, once the probe has
+    /// formed its physical address.
+    pub fn mov_r_ram(&mut self, dst: Reg, base: Reg, index: Reg) {
+        self.rex(true, dst.ext(), index.ext(), base.ext());
+        self.byte(0x8B);
+        self.modrm(0b00, dst.low3(), 0b100);
+        self.byte((index.low3() << 3) | base.low3()); // scale=1
+    }
+
+    /// `mov [base + index], r64`
+    pub fn mov_ram_r(&mut self, base: Reg, index: Reg, src: Reg) {
+        self.rex(true, src.ext(), index.ext(), base.ext());
+        self.byte(0x89);
+        self.modrm(0b00, src.low3(), 0b100);
+        self.byte((index.low3() << 3) | base.low3());
+    }
+
+    /// `shr r64, imm8`
+    pub fn shr_r_imm8(&mut self, dst: Reg, by: u8) {
+        self.rex(true, false, false, dst.ext());
+        self.byte(0xC1);
+        self.modrm(0b11, 5, dst.low3());
+        self.byte(by);
+    }
+
+    /// `shl r64, imm8` — scaling a SIB index.
+    pub fn shl_r_imm8(&mut self, dst: Reg, by: u8) {
+        self.rex(true, false, false, dst.ext());
+        self.byte(0xC1);
+        self.modrm(0b11, 4, dst.low3());
+        self.byte(by);
+    }
+
     /// `push r64` / `pop r64`, for saving host registers across a call.
     pub fn push(&mut self, r: Reg) {
         self.rex(false, false, false, r.ext());

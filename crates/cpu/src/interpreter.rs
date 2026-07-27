@@ -119,6 +119,15 @@ pub struct Interpreter {
     pub runaway: bool,
     /// Whether to record retired instructions. Off makes `BEEMU_FAST` fast.
     pub tracing: bool,
+    /// Translations laid out for compiled code to probe without a call,
+    /// filled from the same page walks that fill `tlb`.
+    pub jit_tlb: Box<crate::mmu::JitTlb>,
+    /// Guest physical addresses reachable directly from `ram_base`.
+    ram_lo: u64,
+    ram_hi: u64,
+    /// Host address of guest physical zero, or null when the bus has no such
+    /// window.
+    ram_base: *mut u8,
     /// Translated blocks, when `BEEMU_JIT` is set.
     pub jit: crate::jit::JitCache,
     /// Fingerprint architectural state every this many instructions, for
@@ -266,6 +275,10 @@ impl Interpreter {
             zero_run: 0,
             runaway: false,
             tracing: !beemu_mem::debug_flag!("BEEMU_FAST"),
+            jit_tlb: Box::new(crate::mmu::JitTlb::new()),
+            ram_lo: 0,
+            ram_hi: 0,
+            ram_base: std::ptr::null_mut(),
             jit: crate::jit::JitCache::new(),
             state_hash_every: crate::diff::interval_from_env(),
             next_state_hash: crate::diff::interval_from_env(),
@@ -373,6 +386,73 @@ impl Interpreter {
         }
     }
 
+    /// Offer a translation the interpreter just made to the JIT's probe cache.
+    ///
+    /// It is refused unless a compiled load or store could use it with no
+    /// further examination at all: a 4 KB page (a large one masks its offset
+    /// differently), landing in plain RAM that emitted code can address, and
+    /// for a write, one already dirty so nothing has to be updated. Everything
+    /// else keeps going through the interpreter, which is where the rules live.
+    fn offer_to_jit_tlb(
+        &mut self,
+        page: u64,
+        frame: u64,
+        page_size: u64,
+        writable: bool,
+        is_write: bool,
+    ) {
+        if self.ram_base.is_null() || page_size != 4096 {
+            return;
+        }
+        let usable = frame >= self.ram_lo && frame + 4096 <= self.ram_hi;
+        self.jit_tlb.fill(page, frame, is_write && writable, usable);
+    }
+
+    /// Learn where guest RAM is so compiled code can reach it.
+    fn bind_ram_window(&mut self, bus: &dyn Bus) {
+        if let Some((base, lo, hi)) = bus.ram_window() {
+            self.ram_base = base;
+            self.ram_lo = lo;
+            self.ram_hi = hi;
+        }
+    }
+
+    /// Whether the instruction just attempted raised a fault.
+    ///
+    /// Compiled code asks after a slow-path access. A fault means the block
+    /// stops and the interpreter re-runs the instruction, raising it properly
+    /// — so the flag is cleared here and the guest is left as it was.
+    pub fn took_fault(&mut self) -> bool {
+        if self.page_fault.is_some() {
+            self.page_fault = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Read guest memory for a translated instruction that could not use the
+    /// inline probe. Segmentation, the page walk and device dispatch stay
+    /// here, so there is one implementation of what an access means.
+    pub fn jit_read_mem(&mut self, bus: &dyn Bus, seg: u8, off: u64, size: u8) -> u64 {
+        match size {
+            1 => self.read_mem8_32(bus, seg, off) as u64,
+            2 => self.read_mem16_32(bus, seg, off) as u64,
+            4 => self.read_mem32_32(bus, seg, off) as u64,
+            _ => self.read_mem64_32(bus, seg, off),
+        }
+    }
+
+    /// Write guest memory for a translated instruction. See [`Self::jit_read_mem`].
+    pub fn jit_write_mem(&mut self, bus: &mut dyn Bus, seg: u8, off: u64, size: u8, v: u64) {
+        match size {
+            1 => self.write_mem8_32(bus, seg, off, v as u8),
+            2 => self.write_mem16_32(bus, seg, off, v as u16),
+            4 => self.write_mem32_32(bus, seg, off, v as u32),
+            _ => self.write_mem64_32(bus, seg, off, v),
+        }
+    }
+
     /// Run the translated block at the current RIP, if there is one, and
     /// translate it if it has been reached often enough to be worth it.
     ///
@@ -387,6 +467,9 @@ impl Interpreter {
         // The prefetch window has already been translated, so the physical
         // address is arithmetic rather than a page walk. Without a window there
         // is nothing to key on and nothing to compile from.
+        if self.ram_base.is_null() {
+            self.bind_ram_window(bus);
+        }
         self.ensure_ifetch(bus);
         if self.ifetch_len == 0 {
             return Ok(0);
@@ -423,6 +506,8 @@ impl Interpreter {
                     std::mem::transmute(entry);
                 let mut ctx = crate::jit::rt::JitCtx::new(
                     &mut self.regs as *mut _,
+                    &mut *self.jit_tlb as *mut _,
+                    self.ram_base,
                     std::ptr::null_mut(),
                     bus as *mut dyn Bus,
                     pio as *mut dyn PioBus,
@@ -1006,6 +1091,7 @@ impl Interpreter {
             // unrelated 4KB address whose page number happens to equal this
             // 4MB number hit it — translating to a frame it never mapped.
             self.tlb.insert(page, phys_frame, page_size, writable, true, is_write);
+            self.offer_to_jit_tlb(page, phys_frame, page_size, writable, is_write);
             return phys_frame | (linear & 0x3FFFFF) as u64;
         }
 
@@ -1030,6 +1116,7 @@ impl Interpreter {
         let ad = 0x20 | if is_write { 0x40 } else { 0 };
         self.queue_ad(pte_addr, pte as u64, ad);
         self.tlb.insert(page, phys_frame, 4096, writable, true, is_write);
+        self.offer_to_jit_tlb(page, phys_frame, 4096, writable, is_write);
 
         phys_frame | (linear & 0xFFF) as u64
     }
@@ -1109,6 +1196,7 @@ impl Interpreter {
             let ad = 0x20 | if is_write { 0x40 } else { 0 };
             self.queue_ad(pdp_addr + pdp_idx * 8, pdpe, ad);
             self.tlb.insert(page_4k, phys_frame, page_size, writable, executable, is_write);
+            self.offer_to_jit_tlb(page_4k, phys_frame, page_size, writable, is_write);
             return phys_frame | (linear & (page_size - 1));
         }
 
@@ -1144,6 +1232,7 @@ impl Interpreter {
             let ad = 0x20 | if is_write { 0x40 } else { 0 };
             self.queue_ad(pd_addr + pd_idx * 8, pde, ad);
             self.tlb.insert(page_4k, phys_frame, page_size, writable, executable, is_write);
+            self.offer_to_jit_tlb(page_4k, phys_frame, page_size, writable, is_write);
             return phys_frame | (linear & (page_size - 1));
         }
 
@@ -1176,6 +1265,7 @@ impl Interpreter {
         let ad = 0x20 | if is_write { 0x40 } else { 0 };
         self.queue_ad(pt_addr + pt_idx * 8, pte, ad);
         self.tlb.insert(page_4k, phys_frame, 4096, writable, executable, is_write);
+        self.offer_to_jit_tlb(page_4k, phys_frame, 4096, writable, is_write);
 
         phys_frame | offset_4k
     }
@@ -4572,6 +4662,7 @@ impl CpuBackend for Interpreter {
                                 if m.is_mem {
                                     let addr = self.rm_off_auto(&m);
                                     self.tlb.invalidate(addr >> 12);
+                                    self.jit_tlb.invalidate(addr >> 12);
                                     self.invalidate_ifetch();
                                 } else if m.rm_reg == 0 {
                                     std::mem::swap(&mut self.regs.gs_base, &mut self.regs.kernel_gs_base);
@@ -4648,12 +4739,14 @@ impl CpuBackend for Interpreter {
                                 self.regs.cr0 = val;
                                 self.regs.update_lma();
                                 self.tlb.flush();
+                                self.jit_tlb.flush();
                                 self.invalidate_ifetch();
                             }
                             2 => self.regs.cr2 = val,
                             3 => {
                                 self.regs.cr3 = val;
                                 self.tlb.flush();
+                                self.jit_tlb.flush();
                                 self.invalidate_ifetch();
                             }
                             4 => {
@@ -4668,6 +4761,7 @@ impl CpuBackend for Interpreter {
                                 self.regs.cr4 = val;
                                 self.regs.update_lma();
                                 self.tlb.flush();
+                                self.jit_tlb.flush();
                                 self.invalidate_ifetch();
                             }
                             8 => self.regs.cr8 = val,

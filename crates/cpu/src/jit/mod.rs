@@ -36,28 +36,43 @@ use buf::CodeBuf;
 use compile::{Compiled, HOT_THRESHOLD};
 
 /// Translated blocks, found by the guest physical address they start at.
+///
+/// Direct-mapped, because this is consulted for *every* guest instruction that
+/// is not already inside a block: a hash lookup here costs more than the
+/// translation saves, which is the same arithmetic that sank an earlier
+/// per-instruction decode cache. A lookup is an index, a load and a compare.
 pub struct JitCache {
     /// Whether translation is enabled at all (`BEEMU_JIT`).
     pub enabled: bool,
     buf: Option<CodeBuf>,
-    /// Entry offset, guest instruction count and guest byte length, by
-    /// physical address and mode.
-    blocks: std::collections::HashMap<(u64, u8), Entry>,
-    /// How often each address has been reached without a translation yet.
-    heat: std::collections::HashMap<(u64, u8), u32>,
-    /// Physical pages a translation was made from, so a store can ask cheaply
-    /// whether it has invalidated anything.
-    code_pages: std::collections::HashSet<u64>,
+    slots: Box<[Slot]>,
+    /// One bit per guest physical page a block was translated from. Every
+    /// guest store consults this, so it has to be a bit test rather than a
+    /// hash.
+    code_pages: Box<[u64]>,
     pub entered: u64,
     pub compiled: u64,
     pub native_instrs: u64,
     pub invalidations: u64,
 }
 
-struct Entry {
-    at: usize,
+/// Entries in the block table.
+const SLOTS: usize = 1 << 12;
+/// Guest physical pages the code-page bitmap covers (4 GiB worth).
+const MAX_PAGES: usize = 1 << 20;
+/// A tag no real entry can have.
+const EMPTY: u64 = u64::MAX;
+
+#[derive(Clone, Copy)]
+struct Slot {
+    /// Physical address and mode of the block that owns this slot.
+    tag: u64,
+    /// Offset of its entry point in the code buffer.
+    at: u32,
+    /// Guest instructions it covers, or zero when only the heat is live.
     instrs: u32,
-    bytes: u32,
+    /// Times this address has been reached without a translation yet.
+    heat: u32,
 }
 
 impl Default for JitCache {
@@ -71,11 +86,10 @@ impl JitCache {
         let enabled = beemu_mem::debug_flag!("BEEMU_JIT");
         Self {
             enabled,
-            // A megabyte of host code holds a lot of translated guest.
-            buf: if enabled { CodeBuf::new(1 << 20) } else { None },
-            blocks: std::collections::HashMap::new(),
-            heat: std::collections::HashMap::new(),
-            code_pages: std::collections::HashSet::new(),
+            buf: if enabled { CodeBuf::new(1 << 21) } else { None },
+            slots: vec![Slot { tag: EMPTY, at: 0, instrs: 0, heat: 0 }; SLOTS]
+                .into_boxed_slice(),
+            code_pages: vec![0u64; MAX_PAGES / 64].into_boxed_slice(),
             entered: 0,
             compiled: 0,
             native_instrs: 0,
@@ -83,23 +97,52 @@ impl JitCache {
         }
     }
 
+    /// Tag identifying a block: its address and the mode it was decoded in.
+    #[inline]
+    fn tag(phys: u64, mode: u8) -> u64 {
+        (phys << 2) | mode as u64
+    }
+
+    #[inline]
+    fn slot_of(tag: u64) -> usize {
+        // Fold the higher bits in so distant regions of code do not all land
+        // on the same handful of slots.
+        let t = tag ^ (tag >> 12) ^ (tag >> 24);
+        (t as usize) & (SLOTS - 1)
+    }
+
     /// The translation for `phys`, if there is one.
+    #[inline]
     pub fn lookup(&self, phys: u64, mode: u8) -> Option<(*const u8, u32)> {
-        let e = self.blocks.get(&(phys, mode))?;
+        let tag = Self::tag(phys, mode);
+        let s = &self.slots[Self::slot_of(tag)];
+        if s.tag != tag || s.instrs == 0 {
+            return None;
+        }
         let buf = self.buf.as_ref()?;
         // SAFETY: `at` came from `push` on this buffer, which is sealed before
         // any lookup can succeed.
-        Some((unsafe { buf.entry(e.at) }, e.instrs))
+        Some((unsafe { buf.entry(s.at as usize) }, s.instrs))
     }
 
     /// Count a visit, and say whether this address is now worth translating.
+    #[inline]
     pub fn note_visit(&mut self, phys: u64, mode: u8) -> bool {
         if !self.enabled {
             return false;
         }
-        let h = self.heat.entry((phys, mode)).or_insert(0);
-        *h += 1;
-        *h == HOT_THRESHOLD
+        let tag = Self::tag(phys, mode);
+        let s = &mut self.slots[Self::slot_of(tag)];
+        if s.tag != tag {
+            // Someone else's slot: take it over and start counting again.
+            *s = Slot { tag, at: 0, instrs: 0, heat: 1 };
+            return false;
+        }
+        if s.instrs != 0 {
+            return false; // already translated
+        }
+        s.heat += 1;
+        s.heat == HOT_THRESHOLD
     }
 
     /// Store a translation.
@@ -111,46 +154,55 @@ impl JitCache {
             return false;
         }
         let Some(at) = buf.push(&c.code) else {
-            // Out of room. Everything already translated stays valid; new code
-            // just runs interpreted.
+            // Out of room. What is already translated stays valid; new code
+            // simply runs interpreted.
             buf.seal();
             return false;
         };
         if !buf.seal() {
             return false;
         }
-        self.blocks
-            .insert((phys, mode), Entry { at, instrs: c.instrs, bytes: c.bytes });
-        self.code_pages.insert(phys >> 12);
+        let tag = Self::tag(phys, mode);
+        self.slots[Self::slot_of(tag)] = Slot {
+            tag,
+            at: at as u32,
+            instrs: c.instrs,
+            heat: 0,
+        };
+        let page = (phys >> 12) as usize;
+        if page < MAX_PAGES {
+            self.code_pages[page / 64] |= 1 << (page % 64);
+        }
         self.compiled += 1;
         self.native_instrs += c.native as u64;
         true
     }
 
-    /// Whether any translation came from the page holding `phys`.
+    /// Whether any block was translated from the page holding `phys`.
     #[inline]
     pub fn page_holds_code(&self, phys: u64) -> bool {
-        !self.code_pages.is_empty() && self.code_pages.contains(&(phys >> 12))
+        let page = (phys >> 12) as usize;
+        page < MAX_PAGES && self.code_pages[page / 64] & (1 << (page % 64)) != 0
     }
 
-    /// Drop every translation made from the page holding `phys`.
+    /// Drop every block translated from the page holding `phys`.
     ///
     /// Required, and not only for literal self-modifying code: Linux rewrites
     /// its own text at boot from CPU features, keeps patching jump labels
     /// afterwards, and hands a dead process's code pages to the next process.
     pub fn invalidate_page(&mut self, phys: u64) {
         let page = phys >> 12;
-        if !self.code_pages.remove(&page) {
+        let idx = page as usize;
+        if idx >= MAX_PAGES || self.code_pages[idx / 64] & (1 << (idx % 64)) == 0 {
             return;
         }
         self.invalidations += 1;
-        self.blocks.retain(|(p, _), _| p >> 12 != page);
-        self.heat.retain(|(p, _), _| p >> 12 != page);
-    }
-
-    /// Guest bytes the block starting at `phys` covers, for reporting.
-    pub fn block_bytes(&self, phys: u64, mode: u8) -> u32 {
-        self.blocks.get(&(phys, mode)).map_or(0, |e| e.bytes)
+        for s in self.slots.iter_mut() {
+            if s.tag != EMPTY && (s.tag >> 2) >> 12 == page {
+                *s = Slot { tag: EMPTY, at: 0, instrs: 0, heat: 0 };
+            }
+        }
+        self.code_pages[idx / 64] &= !(1 << (idx % 64));
     }
 }
 

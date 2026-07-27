@@ -36,6 +36,10 @@ pub struct JitCtx<'a> {
     /// `repr(Rust)`, so the offset of its `regs` field is not something the
     /// emitter is allowed to guess.
     pub regs: *mut crate::regs::Regs,
+    /// The probe cache compiled code indexes directly.
+    pub tlb: *mut crate::mmu::JitTlb,
+    /// Host address of guest physical zero, for the probe's final load.
+    pub ram: *mut u8,
     pub cpu: *mut Interpreter,
     pub bus: *mut (dyn Bus + 'a),
     pub pio: *mut (dyn PioBus + 'a),
@@ -54,14 +58,17 @@ impl<'a> JitCtx<'a> {
     /// The pointers must be derived from live `&mut` borrows that outlive this
     /// context, and no other reference to that state may be used while
     /// compiled code runs.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn new(
         regs: *mut crate::regs::Regs,
+        tlb: *mut crate::mmu::JitTlb,
+        ram: *mut u8,
         cpu: *mut Interpreter,
         bus: *mut (dyn Bus + 'a),
         pio: *mut (dyn PioBus + 'a),
         clock: *mut VirtualClock,
     ) -> Self {
-        Self { regs, cpu, bus, pio, clock, exited: 0, result: None, retired: 0 }
+        Self { regs, tlb, ram, cpu, bus, pio, clock, exited: 0, result: None, retired: 0 }
     }
 }
 
@@ -93,6 +100,52 @@ pub unsafe extern "C" fn interpret_one(ctx: *mut JitCtx<'_>) -> u64 {
             1
         }
     }
+}
+
+/// Read guest memory when the inline probe missed.
+///
+/// Segmentation, the page walk, accessed/dirty bookkeeping and device
+/// dispatch all stay with the interpreter, so there is exactly one
+/// implementation of what a guest memory access means. A fault leaves the
+/// guest untouched and asks the block to stop: the instruction has not
+/// advanced RIP or written a register yet, so the interpreter simply runs it
+/// again and raises the fault properly. The JIT never delivers one.
+///
+/// # Safety
+/// `ctx` must be a live [`JitCtx`].
+pub unsafe extern "C" fn mem_read(ctx: *mut JitCtx<'_>, seg: u64, off: u64, size: u64) -> u64 {
+    // SAFETY: the caller is compiled code holding this exact pointer.
+    let c = unsafe { &mut *ctx };
+    // SAFETY: derived from live &mut borrows; see the type's docs.
+    let (cpu, bus) = unsafe { (&mut *c.cpu, &*c.bus) };
+    let v = cpu.jit_read_mem(bus, seg as u8, off, size as u8);
+    if cpu.took_fault() {
+        c.exited = 1;
+    }
+    v
+}
+
+/// Write guest memory when the inline probe missed. See [`mem_read`].
+///
+/// # Safety
+/// `ctx` must be a live [`JitCtx`].
+pub unsafe extern "C" fn mem_write(
+    ctx: *mut JitCtx<'_>,
+    seg: u64,
+    off: u64,
+    size: u64,
+    val: u64,
+) -> u64 {
+    // SAFETY: as `mem_read`.
+    let c = unsafe { &mut *ctx };
+    // SAFETY: as `mem_read`.
+    let (cpu, bus) = unsafe { (&mut *c.cpu, &mut *c.bus) };
+    cpu.jit_write_mem(bus, seg as u8, off, size as u8, val);
+    if cpu.took_fault() {
+        c.exited = 1;
+        return 1;
+    }
+    0
 }
 
 #[cfg(test)]
@@ -161,6 +214,8 @@ mod tests {
         let mut ctx = unsafe {
             JitCtx::new(
                 &mut cpu.regs,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
                 &mut cpu,
                 &mut bus as *mut dyn Bus,
                 &mut pio as *mut dyn PioBus,
