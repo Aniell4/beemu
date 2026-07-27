@@ -531,7 +531,20 @@ fn translate_one(
                 // Widening moves. x86-64 code is full of these: bytes and
                 // words coming out of structures, and MOVSXD wherever a 32-bit
                 // index becomes a pointer offset.
-                if matches!(l.opcode, 0x0FB6 | 0x0FB7 | 0x0FBE | 0x0FBF | 0x63) && !class_off(b'x') {
+                // Without a REX prefix, byte register operands 4 to 7 are
+                // AH, CH, DH and BH — the *high* byte of the first four
+                // registers, not the low byte of RSP, RBP, RSI and RDI. This
+                // loads guest register `rm` and takes its low byte, so
+                // `movzx eax, ah` came out as `movzx eax, spl`: the wrong
+                // register entirely. It is the reason a boot with wide
+                // coverage panicked, and it was invisible while the code
+                // buffer's ceiling kept coverage at an eighth of a boot.
+                let byte_src = matches!(l.opcode, 0x0FB6 | 0x0FBE);
+                let high_byte_reg = byte_src && l.rex == 0 && (4..=7).contains(&rm);
+                if matches!(l.opcode, 0x0FB6 | 0x0FB7 | 0x0FBE | 0x0FBF | 0x63)
+                    && !class_off(b'x')
+                    && !high_byte_reg
+                {
                     e.mov_r_mem(Reg::Rax, state, gpr_at(rm));
                     match l.opcode {
                         0x63 => e.movsxd_r_r(Reg::Rax, Reg::Rax),
