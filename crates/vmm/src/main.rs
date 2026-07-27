@@ -1200,6 +1200,16 @@ fn main() {
                 cpu.snapshots_taken,
                 cpu.snapshots_taken as f64 * 100.0 / total as f64
             );
+            if cpu.jit.enabled {
+                eprintln!(
+                    "beemu: jit {} blocks compiled, {} entered, {} native instrs, \
+                     {} page invalidations",
+                    cpu.jit.compiled,
+                    cpu.jit.entered,
+                    cpu.jit.native_instrs,
+                    cpu.jit.invalidations
+                );
+            }
             eprintln!(
                 "beemu: prefetch refills {} ({:.1} instructions per refill)",
                 cpu.ifetch_refills,

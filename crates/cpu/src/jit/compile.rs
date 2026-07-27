@@ -28,6 +28,13 @@ pub const MAX_BLOCK_INSTRS: u32 = 64;
 /// interpreting once, so only code that repeats is worth it.
 pub const HOT_THRESHOLD: u32 = 50;
 
+/// Fewest guest instructions worth entering a block for.
+///
+/// Entering costs a context, an indirect call, a prologue and an epilogue. A
+/// block of one or two instructions cannot repay that, however well it
+/// translates.
+pub const MIN_BLOCK_INSTRS: u32 = 8;
+
 /// Offsets inside [`JitCtx`], which compiled code addresses directly.
 const CTX_REGS: i32 = 0;
 const CTX_TLB: i32 = 8;
@@ -243,13 +250,29 @@ fn translate_one(
         return None;
     }
 
-    // Native forms: 64-bit register-to-register arithmetic and moves, where
-    // the guest operation and the host operation are the same instruction on
-    // the same values, and the flags the host sets are the flags the guest is
-    // owed. Only REX.W forms — the narrower ones need the result masked to
-    // width, which is not free and is not what makes code hot.
+    // Native forms: register-to-register arithmetic and moves, where the guest
+    // operation and the host operation are the same instruction on the same
+    // values and the flags the host sets are the flags the guest is owed.
+    //
+    // Both widths, because a 32-bit guest operation writes its full 64-bit
+    // register with the upper half zeroed — which is exactly what the same
+    // host instruction without REX.W does. Restricting this to REX.W left
+    // almost nothing translatable: measured on a kernel boot, sixty-two blocks
+    // held eighty-nine native instructions between them, because ordinary
+    // 32-bit code is most of what runs.
     let wide = l.rex & 0x08 != 0;
-    if wide {
+    // A 0x66 prefix means sixteen-bit, which does *not* zero the rest of the
+    // register and so is not this simple.
+    let translatable = !l.opsize_prefix;
+
+    // NOP does nothing but move RIP along, and kernels are full of them from
+    // alternatives padding.
+    if l.opcode == 0x90 && l.rex & 0x07 == 0 {
+        advance_rip(e, state, l.len);
+        return Some((How::Native, l.len));
+    }
+
+    if translatable {
         if let Some(modrm_at) = l.modrm_at {
             let modrm = read(at + modrm_at as u32);
             // Register-to-register only for now: a memory operand has to go
@@ -265,19 +288,88 @@ fn translate_one(
                 let rm = m.rm_reg | ((l.rex & 0x01) << 3);
                 if let Some((op, dst_is_rm, stores)) = alu_of(l.opcode) {
                     let (dst, src) = if dst_is_rm { (rm, reg) } else { (reg, rm) };
-                    e.mov_r_mem(Reg::Rax, state, gpr_at(dst));
-                    e.alu_r_mem(op, Reg::Rax, state, gpr_at(src));
+                    e.mov_r_mem_w(Reg::Rax, state, gpr_at(dst), wide);
+                    e.alu_r_mem_w(op, Reg::Rax, state, gpr_at(src), wide);
                     if stores {
+                        // RAX already holds the zero-extended result for a
+                        // 32-bit operation, so the store is always 64-bit.
                         e.mov_mem_r(state, gpr_at(dst), Reg::Rax);
                     }
                     e.merge_flags(state, Reg::Rcx, Reg::Rdx);
                     advance_rip(e, state, l.len);
                     return Some((How::Native, l.len));
                 }
+                // ALU with an immediate: `cmp rax, 8`, `add rsp, 0x18`. As
+                // common as the register forms and just as direct.
+                if matches!(l.opcode, 0x81 | 0x83) {
+                    if let Some((imm_at, imm_w)) = l.imm_at {
+                        let mut v: i64 = 0;
+                        for i in 0..imm_w {
+                            v |= (read(at + imm_at as u32 + i as u32) as i64) << (8 * i);
+                        }
+                        // Both forms sign-extend their immediate to the
+                        // operand size.
+                        let bits = 64 - 8 * imm_w as u32;
+                        let imm = ((v << bits) >> bits) as i32;
+                        let op = match (modrm >> 3) & 7 {
+                            0 => AluOp::Add,
+                            1 => AluOp::Or,
+                            4 => AluOp::And,
+                            5 => AluOp::Sub,
+                            6 => AluOp::Xor,
+                            7 => AluOp::Cmp,
+                            // ADC and SBB read the carry; see `alu_of`.
+                            _ => {
+                                e.mov_r_r(Reg::Rdi, ctx);
+                                e.mov_r_imm64(
+                                    Reg::Rax,
+                                    super::rt::interpret_one as *const () as u64,
+                                );
+                                e.call_r(Reg::Rax);
+                                return Some((How::Fallback, l.len));
+                            }
+                        };
+                        e.mov_r_mem_w(Reg::Rax, state, gpr_at(rm), wide);
+                        e.alu_r_imm32_w(op, Reg::Rax, imm, wide);
+                        if op != AluOp::Cmp {
+                            e.mov_mem_r(state, gpr_at(rm), Reg::Rax);
+                        }
+                        e.merge_flags(state, Reg::Rcx, Reg::Rdx);
+                        advance_rip(e, state, l.len);
+                        return Some((How::Native, l.len));
+                    }
+                }
+
+                // MOV r/m, imm32.
+                if l.opcode == 0xC7 {
+                    if let Some((imm_at, imm_w)) = l.imm_at {
+                        let mut v: i64 = 0;
+                        for i in 0..imm_w {
+                            v |= (read(at + imm_at as u32 + i as u32) as i64) << (8 * i);
+                        }
+                        let bits = 64 - 8 * imm_w as u32;
+                        let imm = ((v << bits) >> bits) as i32;
+                        e.mov_r_imm32_w(Reg::Rax, imm, wide);
+                        e.mov_mem_r(state, gpr_at(rm), Reg::Rax);
+                        advance_rip(e, state, l.len);
+                        return Some((How::Native, l.len));
+                    }
+                }
+
+                // TEST: an AND that keeps only the flags.
+                if l.opcode == 0x85 {
+                    e.mov_r_mem_w(Reg::Rax, state, gpr_at(rm), wide);
+                    e.mov_r_mem_w(Reg::Rcx, state, gpr_at(reg), wide);
+                    e.test_r_r(Reg::Rax, Reg::Rcx, wide);
+                    e.merge_flags(state, Reg::Rcx, Reg::Rdx);
+                    advance_rip(e, state, l.len);
+                    return Some((How::Native, l.len));
+                }
+
                 // MOV r/m64, r64 and MOV r64, r/m64 — no flags.
                 if l.opcode == 0x89 || l.opcode == 0x8B {
                     let (dst, src) = if l.opcode == 0x89 { (rm, reg) } else { (reg, rm) };
-                    e.mov_r_mem(Reg::Rax, state, gpr_at(src));
+                    e.mov_r_mem_w(Reg::Rax, state, gpr_at(src), wide);
                     e.mov_mem_r(state, gpr_at(dst), Reg::Rax);
                     advance_rip(e, state, l.len);
                     return Some((How::Native, l.len));
@@ -367,6 +459,16 @@ pub struct Compiled {
 ///
 /// `read` supplies guest instruction bytes at an offset from the block start.
 pub fn compile(regs: &Regs, read: &mut impl FnMut(u32) -> u8) -> Option<Compiled> {
+    compile_min(regs, read, MIN_BLOCK_INSTRS)
+}
+
+/// As [`compile`], with the shortest acceptable block given explicitly so a
+/// test can translate a single instruction and check what it did.
+pub fn compile_min(
+    regs: &Regs,
+    read: &mut impl FnMut(u32) -> u8,
+    min_instrs: u32,
+) -> Option<Compiled> {
     let mut e = Emitter::new();
     let ctx = Reg::Rbx;
     let state = Reg::R12;
@@ -423,13 +525,18 @@ pub fn compile(regs: &Regs, read: &mut impl FnMut(u32) -> u8) -> Option<Compiled
     if count == 0 {
         return None;
     }
-    // A block is only worth entering if enough of it is host code. Every
-    // instruction that falls back costs a call and the interpreter's full
-    // price on top, so a block that is mostly fallbacks is strictly worse than
-    // interpreting the same code — which is what made the first working
-    // version slower than no JIT at all. Blocks that do not clear the bar are
-    // left to the interpreter.
-    if native * 2 < count {
+    // A block has to be worth entering at all. Entry is not free: a context is
+    // built, an indirect call made, a prologue and epilogue run. Measured on a
+    // kernel boot, the translator was producing sixty-two blocks holding
+    // eighty-nine native instructions between them — one or two each — and
+    // entering them 1.7 million times. Every one of those entries cost more
+    // than interpreting the one or two instructions it saved.
+    //
+    // So a block must be long enough to amortise its entry, and enough of it
+    // must be host code: an instruction that falls back costs a call *and* the
+    // interpreter's full price. Anything else is left to the interpreter,
+    // where it is cheaper.
+    if count < min_instrs || native * 2 < count {
         return None;
     }
 
@@ -492,7 +599,7 @@ mod tests {
     fn run_one(regs: &mut Regs, code: &[u8]) -> Compiled {
         let mut bytes = code.to_vec();
         bytes.resize(32, 0xC3); // ret: ends the block
-        let c = compile(regs, &mut |o| bytes[o as usize]).expect("compiles");
+        let c = compile_min(regs, &mut |o| bytes[o as usize], 1).expect("compiles");
         assert_eq!(c.instrs, 1, "exactly the instruction under test");
         assert_eq!(c.native, 1, "and it was translated natively");
 
@@ -688,7 +795,7 @@ mod tests {
         // Three-byte `mov rbx, rcx`, which translates natively and never ends
         // a block — so only the page edge can stop it.
         let bytes = [0x48u8, 0x89, 0xCB].repeat(32);
-        let c = compile(&regs, &mut |o| bytes[o as usize]).expect("compiles");
+        let c = compile_min(&regs, &mut |o| bytes[o as usize], 1).expect("compiles");
         assert!(c.bytes <= 6, "stopped at the page edge, covered {}", c.bytes);
         assert_eq!(c.instrs, 2, "two instructions fit in six bytes");
     }

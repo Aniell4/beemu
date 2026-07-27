@@ -156,6 +156,20 @@ impl Emitter {
         self.imm32(disp);
     }
 
+    /// `mov r32/r64, [base + disp]`
+    pub fn mov_r_mem_w(&mut self, dst: Reg, base: Reg, disp: i32, w: bool) {
+        self.rex(w, dst.ext(), false, base.ext());
+        self.byte(0x8B);
+        self.mem_disp32(dst, base, disp);
+    }
+
+    /// `<alu> r32/r64, [base + disp]`
+    pub fn alu_r_mem_w(&mut self, op: AluOp, dst: Reg, base: Reg, disp: i32, w: bool) {
+        self.rex(w, dst.ext(), false, base.ext());
+        self.byte(op as u8 + 3);
+        self.mem_disp32(dst, base, disp);
+    }
+
     /// `mov r64, [base + disp]`
     pub fn mov_r_mem(&mut self, dst: Reg, base: Reg, disp: i32) {
         self.rex(true, dst.ext(), false, base.ext());
@@ -211,6 +225,36 @@ impl Emitter {
         self.byte(0x81);
         self.modrm(0b11, (op as u8) >> 3, dst.low3());
         self.imm32(v);
+    }
+
+    /// `mov [base + disp], r32/r64`
+    pub fn mov_mem_r_w(&mut self, base: Reg, disp: i32, src: Reg, w: bool) {
+        self.rex(w, src.ext(), false, base.ext());
+        self.byte(0x89);
+        self.mem_disp32(src, base, disp);
+    }
+
+    /// `<alu> r32/r64, imm32` (sign-extended into the wider form).
+    pub fn alu_r_imm32_w(&mut self, op: AluOp, dst: Reg, v: i32, w: bool) {
+        self.rex(w, false, false, dst.ext());
+        self.byte(0x81);
+        self.modrm(0b11, (op as u8) >> 3, dst.low3());
+        self.imm32(v);
+    }
+
+    /// `mov r32/r64, imm32` (sign-extended into the wider form).
+    pub fn mov_r_imm32_w(&mut self, dst: Reg, v: i32, w: bool) {
+        self.rex(w, false, false, dst.ext());
+        self.byte(0xC7);
+        self.modrm(0b11, 0, dst.low3());
+        self.imm32(v);
+    }
+
+    /// `test r32/r64, r32/r64` — the flags of an AND, without the result.
+    pub fn test_r_r(&mut self, a: Reg, b: Reg, w: bool) {
+        self.rex(w, b.ext(), false, a.ext());
+        self.byte(0x85);
+        self.modrm(0b11, b.low3(), a.low3());
     }
 
     /// `[base + index*8 + disp32]`, which is how the TLB probe reaches a tag
