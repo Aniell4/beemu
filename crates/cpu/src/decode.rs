@@ -160,6 +160,111 @@ pub fn layout(regs: &Regs, src: &mut impl ByteSource) -> Layout {
     l
 }
 
+/// Whether an instruction can touch memory, and so might fault part-way
+/// through and need its registers rolled back.
+///
+/// `next` is the byte after the opcode — the ModR/M byte for the forms that
+/// have one. Answering yes costs a register snapshot; answering yes wrongly
+/// only costs speed, so anything unrecognised says yes.
+///
+/// The point of asking at all is that a snapshot reachable from every memory
+/// accessor pins all sixteen guest registers in memory for the whole
+/// instruction. Deciding once, here, lets the instructions that cannot fault
+/// keep their operands in host registers.
+pub fn touches_memory(opcode: u16, next: u8) -> bool {
+    let (table, op) = if opcode >= 0x0F00 {
+        (&TWO_BYTE_MEM, (opcode & 0xFF) as u8)
+    } else {
+        (&ONE_BYTE_MEM, opcode as u8)
+    };
+    match table[op as usize] {
+        MEM_NEVER => false,
+        MEM_ALWAYS => true,
+        // MEM_MODRM: only when the operand is not a register.
+        _ => next >> 6 != 3,
+    }
+}
+
+/// Cannot reach memory: no ModR/M operand and no implicit one.
+const MEM_NEVER: u8 = 0;
+/// Always reaches memory, whatever the ModR/M byte says.
+const MEM_ALWAYS: u8 = 1;
+/// Reaches memory exactly when the ModR/M operand is a memory operand.
+const MEM_MODRM: u8 = 2;
+
+/// Opcodes with an implicit memory operand: the stack, the string registers,
+/// the moffs forms, and anything that pushes a frame.
+const fn implicit_memory(opcode: u16) -> bool {
+    matches!(
+        opcode,
+        // PUSH/POP r, PUSHA/POPA
+        0x50..=0x61
+        // PUSH imm, PUSH imm8, INS/OUTS
+        | 0x68 | 0x6A | 0x6C..=0x6F
+        // CALL far, PUSHF/POPF
+        | 0x9A | 0x9C | 0x9D
+        // MOV al/eAX, moffs and back
+        | 0xA0..=0xA3
+        // MOVS, CMPS, STOS, LODS, SCAS
+        | 0xA4..=0xA7 | 0xAA..=0xAF
+        // RET imm16, RET, ENTER, LEAVE, RET far, INT3, INT imm8, INTO, IRET
+        | 0xC2 | 0xC3 | 0xC8..=0xCF
+        // XLAT
+        | 0xD7
+        // CALL rel (LOOP/JCXZ next to it do not touch memory)
+        | 0xE8
+        // JMP far
+        | 0xEA
+        // SYSCALL/SYSRET and the descriptor-table groups
+        | 0x0F05 | 0x0F07 | 0x0F01 | 0x0F00
+        // PUSH/POP FS and GS
+        | 0x0FA0 | 0x0FA1 | 0x0FA8 | 0x0FA9
+    )
+}
+
+/// Fold an opcode's [`Form`] and its implicit operands into one of the three
+/// `MEM_*` answers. Anything the decoder does not recognise says `MEM_ALWAYS`:
+/// a snapshot that was not needed only costs speed, a missing one costs
+/// correctness.
+const fn mem_class(opcode: u16) -> u8 {
+    if implicit_memory(opcode) {
+        return MEM_ALWAYS;
+    }
+    let form = if opcode >= 0x0F00 {
+        two_byte_form((opcode & 0xFF) as u8)
+    } else {
+        one_byte_form(opcode as u8)
+    };
+    match form {
+        Form::Modrm | Form::ModrmImm(_) => MEM_MODRM,
+        Form::None | Form::Imm(_) => MEM_NEVER,
+        Form::Invalid => MEM_ALWAYS,
+    }
+}
+
+/// `mem_class` for every one-byte opcode, built at compile time so the hot
+/// path is a load and a compare rather than a walk through the form tables.
+static ONE_BYTE_MEM: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = mem_class(i as u16);
+        i += 1;
+    }
+    t
+};
+
+/// The same for the 0x0F escape opcodes.
+static TWO_BYTE_MEM: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = mem_class(0x0F00 | i as u16);
+        i += 1;
+    }
+    t
+};
+
 /// Bytes the ModR/M byte pulls in after itself: a SIB byte and a displacement.
 fn modrm_extra_bytes(
     modrm: u8,
@@ -272,7 +377,7 @@ fn group_form(opcode: u16, modrm: u8) -> Option<Form> {
 }
 
 /// What follows a one-byte opcode.
-fn one_byte_form(op: u8) -> Form {
+const fn one_byte_form(op: u8) -> Form {
     match op {
         // ALU groups: r/m,r | r,r/m | al,imm8 | eAX,imm.
         0x00..=0x3F => match op & 7 {
@@ -345,7 +450,7 @@ fn one_byte_form(op: u8) -> Form {
 }
 
 /// What follows a two-byte (0x0F) opcode.
-fn two_byte_form(op: u8) -> Form {
+const fn two_byte_form(op: u8) -> Form {
     match op {
         0x00..=0x03 => Form::Modrm,      // group6, group7, LAR, LSL
         0x05..=0x0B => Form::None,       // SYSCALL, CLTS, SYSRET, UD2

@@ -31,7 +31,14 @@ const PHASE3_MBR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/phase3.bin")
 const MBR_LOAD: u64 = 0x7C00;
 
 /// Depth of the always-on crash-context ring buffer (instructions retained).
-const TRACE_RING: usize = 300_000;
+///
+/// This is written once per retired instruction, so the whole ring is walked
+/// through every `TRACE_RING` instructions. Sized to stay in cache: at a few
+/// hundred thousand entries the ring was several megabytes, and streaming it
+/// evicted the emulator's own working set on every pass — paying memory
+/// bandwidth on every guest instruction for history that only gets read after
+/// a fault, and then only the tail of it.
+const TRACE_RING: usize = 8192;
 
 /// Safety cap per batch of instructions before yielding to the event loop.
 const BATCH_SIZE: u64 = 500_000;
@@ -602,7 +609,15 @@ fn main() {
     // A fixed ring with a wrapping index: this is written for every retired
     // instruction, and a VecDeque's push/pop pair showed up in the profile as
     // a measurable share of the outer loop.
-    let mut trace_buf: TraceRing = TraceRing::new(TRACE_RING);
+    // BEEMU_TRACE_RING=<n>: keep more (or less) crash context than the default.
+    // Chasing a fault whose cause is a long way back is worth the cache it
+    // costs; the default is sized for the common case, where it is not.
+    let trace_ring = env::var("BEEMU_TRACE_RING")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(TRACE_RING);
+    let mut trace_buf: TraceRing = TraceRing::new(trace_ring);
     let trace_on = env::var("BEEMU_TRACE").is_ok();
     let progress_on = trace_on || env::var("BEEMU_PROGRESS").is_ok();
     let rsp_trap = env::var("BEEMU_RSPTRAP").is_ok();
@@ -795,7 +810,7 @@ fn main() {
                         (beemu_mem::Bus::read8(&bus, phys), beemu_mem::Bus::read8(&bus, phys.wrapping_add(1)))
                     };
                     cur_b0 = b0;
-                    trace_buf.push(instructions, cs_before, rip_before);
+                    trace_buf.push(cs_before, rip_before);
                     // Runaway = plowing through uniform data (0x0000, 0xa7a7, …)
                     // one byte at a time: same opcode byte in both positions. Only
                     // meaningful without paging (see above).
@@ -1156,6 +1171,19 @@ fn main() {
     // Translation statistics: the TLB hit rate says whether page walks are
     // where the time goes before any effort is spent making them cheaper.
     if env::var("BEEMU_TLBSTAT").is_ok() {
+        let total = cpu.instr_count;
+        if total > 0 {
+            eprintln!(
+                "beemu: rollback points taken for {} of {total} instructions ({:.1}%)",
+                cpu.snapshots_taken,
+                cpu.snapshots_taken as f64 * 100.0 / total as f64
+            );
+            eprintln!(
+                "beemu: prefetch refills {} ({:.1} instructions per refill)",
+                cpu.ifetch_refills,
+                total as f64 / cpu.ifetch_refills.max(1) as f64
+            );
+        }
         let (hits, misses) = cpu.tlb.stats();
         let total = hits + misses;
         let rate = if total == 0 { 0.0 } else { hits as f64 * 100.0 / total as f64 };
@@ -1369,25 +1397,38 @@ fn load_snapshot(path: &str) -> (beemu_cpu::regs::Regs, Vec<u8>, u64) {
 /// touched once per retired instruction, and the queue's bookkeeping was a
 /// visible share of the outer loop in a profile.
 struct TraceRing {
-    entries: Box<[(u64, u16, u64)]>,
+    entries: Box<[TraceEntry]>,
     /// Where the next entry goes.
     next: usize,
     /// Entries written so far, saturating at the buffer size.
     filled: usize,
+    /// Instructions pushed since reset. Entries are numbered from this at
+    /// dump time rather than each carrying its own count.
+    total: u64,
+}
+
+/// One retired instruction. The instruction number is left out — it is the
+/// running total minus the entry's distance from the newest — which keeps the
+/// record to one 16-byte slot instead of 24.
+#[derive(Clone, Copy)]
+struct TraceEntry {
+    rip: u64,
+    cs: u16,
 }
 
 impl TraceRing {
     fn new(capacity: usize) -> Self {
         Self {
-            entries: vec![(0, 0, 0); capacity].into_boxed_slice(),
+            entries: vec![TraceEntry { rip: 0, cs: 0 }; capacity].into_boxed_slice(),
             next: 0,
             filled: 0,
+            total: 0,
         }
     }
 
     #[inline]
-    fn push(&mut self, instructions: u64, cs: u16, rip: u64) {
-        self.entries[self.next] = (instructions, cs, rip);
+    fn push(&mut self, cs: u16, rip: u64) {
+        self.entries[self.next] = TraceEntry { rip, cs };
         self.next += 1;
         if self.next == self.entries.len() {
             self.next = 0;
@@ -1395,20 +1436,25 @@ impl TraceRing {
         if self.filled < self.entries.len() {
             self.filled += 1;
         }
+        self.total += 1;
     }
 
     fn len(&self) -> usize {
         self.filled
     }
 
-    /// Oldest entry first.
-    fn iter(&self) -> impl Iterator<Item = &(u64, u16, u64)> {
+    /// Oldest entry first, each paired with the instruction number it had.
+    fn iter(&self) -> impl Iterator<Item = (u64, u16, u64)> + '_ {
         let start = if self.filled < self.entries.len() {
             0
         } else {
             self.next
         };
-        (0..self.filled).map(move |i| &self.entries[(start + i) % self.entries.len()])
+        let first = self.total - self.filled as u64;
+        (0..self.filled).map(move |i| {
+            let e = self.entries[(start + i) % self.entries.len()];
+            (first + i as u64, e.cs, e.rip)
+        })
     }
 }
 
@@ -1419,7 +1465,7 @@ impl TraceRing {
 fn dump_trace_paged(buf: &TraceRing, cpu: &mut Interpreter, bus: &dyn beemu_mem::Bus) {
     eprintln!("=== last {} instructions before fault ===", buf.len());
     for (n, cs, rip) in buf.iter() {
-        let b0 = cpu.debug_read_linear(bus, *rip);
+        let b0 = cpu.debug_read_linear(bus, rip);
         let b1 = cpu.debug_read_linear(bus, rip.wrapping_add(1));
         eprintln!("  {n}: cs={cs:#06x} rip={rip:#018x} op={b0:02x}{b1:02x}");
     }

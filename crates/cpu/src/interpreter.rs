@@ -24,6 +24,17 @@ const MXCSR_DEFAULT: u32 = 0x1F80;
 /// ever needs to hold.
 const MAX_INSTR_BYTES: usize = 15;
 
+/// Size of the instruction prefetch window.
+///
+/// Every byte past the longest instruction is one the next instruction can be
+/// decoded from without another translation, so the useful capacity is
+/// `IFETCH_WINDOW - MAX_INSTR_BYTES`. At 128 a distribution boot gets about
+/// fifteen instructions per refill — short of what the byte count alone would
+/// suggest, because branches leave the window long before it runs out —
+/// against one refill per instruction when the window held a single
+/// instruction.
+const IFETCH_WINDOW: usize = 128;
+
 /// Offset of RSP0 in a 64-bit TSS: the stack an interrupt switches to when it
 /// raises privilege.
 const TSS_RSP0: u64 = 0x04;
@@ -75,6 +86,17 @@ pub struct Interpreter {
     /// the memory helpers take it on their way in and everything else pays
     /// nothing.
     snapshot_taken: bool,
+    /// Set once this instruction's opcode has been decoded, so a fault can
+    /// tell instruction fetch apart from the instruction's own work.
+    body_started: bool,
+    /// Instructions that needed a rollback point. Against `instr_count`,
+    /// reported by `BEEMU_TLBSTAT`: how much the classification can ever save
+    /// depends entirely on that ratio, which a distribution boot puts near a
+    /// third.
+    pub snapshots_taken: u64,
+    /// Prefetch-window refills. Against `instr_count` this says how many
+    /// instructions each translation of the instruction stream served.
+    pub ifetch_refills: u64,
     /// x87 floating-point state. See [`crate::x87`].
     fpu: crate::x87::Fpu,
     /// Bytes of the instruction stream already fetched, and the linear
@@ -82,11 +104,18 @@ pub struct Interpreter {
     ///
     /// Fetching a byte at a time cost a page walk and a bus dispatch per
     /// byte: measured at 3.9 translations per instruction, most of them
-    /// instruction fetch. One translation per instruction fills this
-    /// instead. It is refilled every step, so code the guest rewrites is
-    /// picked up on the next instruction, and it never spans a page —
-    /// the byte after the boundary takes the slow path and can fault.
-    ifetch: [u8; MAX_INSTR_BYTES],
+    /// instruction fetch. One translation fills this instead, and it is kept
+    /// across instructions: straight-line code runs out of the window until
+    /// fewer than one instruction's worth of bytes remain. It never spans a
+    /// page — the byte after the boundary takes the slow path and can fault.
+    ///
+    /// Keeping it means it can go stale, so it is dropped whenever the
+    /// linear-to-physical mapping changes (a TLB flush, `INVLPG`) and
+    /// whenever the guest writes into the bytes it holds. That last check is
+    /// what makes self-modifying code work: x86 keeps instruction fetch
+    /// coherent with stores on the same processor, so a store into the next
+    /// instruction has to be seen.
+    ifetch: [u8; IFETCH_WINDOW],
     /// Bytes taken from the instruction stream by the instruction being
     /// executed. This is the interpreter's own answer to "how long was
     /// that?", which `BEEMU_DECODE_CHECK` compares the decoder against.
@@ -96,8 +125,15 @@ pub struct Interpreter {
     /// one compare against a field already in cache.
     watch_from: u64,
     watch_to: u64,
+    /// Linear address the prefetch window starts at.
     ifetch_lin: u64,
+    /// Physical address it starts at, for the store-coherence check. The
+    /// window never spans a page, so this range is contiguous.
+    ifetch_phys: u64,
     ifetch_len: u8,
+    /// Window offset of the first byte of the instruction being decoded.
+    /// `bytes_fetched` counts from there, not from the window start.
+    instr_win_off: u8,
 
     /// Vector currently being delivered, if any. A second exception
     /// raised while this is set is what the double-fault rules judge.
@@ -120,7 +156,7 @@ pub struct Interpreter {
     /// Instructions started since reset. Debug output stamps this so events
     /// can be ordered in time — CR3 alone cannot identify a process, since
     /// the kernel recycles PGD frames as processes come and go.
-    instr_count: u64,
+    pub instr_count: u64,
     /// Physical address armed by the `BEEMU_WATCH` linear watchpoint (see
     /// [`Self::note_phys_write`]). Once a watched linear address is written,
     /// every later write to the *physical* location it resolved to is
@@ -189,13 +225,18 @@ impl Interpreter {
             page_fault: None,
             regs_at_instr: crate::regs::RegSnapshot::default(),
             snapshot_taken: false,
+            body_started: false,
+            snapshots_taken: 0,
+            ifetch_refills: 0,
             fpu: crate::x87::Fpu::new(),
-            ifetch: [0; MAX_INSTR_BYTES],
+            ifetch: [0; IFETCH_WINDOW],
             bytes_fetched: 0,
             watch_from: watch_env().0,
             watch_to: watch_env().0.wrapping_add(watch_env().1),
             ifetch_lin: 0,
+            ifetch_phys: 0,
             ifetch_len: 0,
+            instr_win_off: 0,
 
             delivering: None,
             mxcsr: MXCSR_DEFAULT,
@@ -261,20 +302,63 @@ impl Interpreter {
 
     // ---- instruction fetch (CS:IP/EIP/RIP, little-endian) ----
     fn fetch8(&mut self, bus: &dyn Bus) -> u8 {
+        // Where the next byte sits in the window is where this instruction
+        // started plus what it has consumed. That is the same answer as
+        // recomputing the linear address of RIP, without redoing the
+        // mode-dependent segment arithmetic for every byte of every
+        // instruction. `BEEMU_DECODE_CHECK` holds the two against each other.
+        let idx = self.instr_win_off as usize + self.bytes_fetched as usize;
+        debug_assert!(
+            self.ifetch_len == 0 || self.rip_linear() == self.ifetch_lin + idx as u64,
+            "prefetch cursor drifted from RIP: rip_linear={:#x} window={:#x}+{idx}",
+            self.rip_linear(),
+            self.ifetch_lin,
+        );
+        if idx < self.ifetch_len as usize {
+            let b = self.ifetch[idx];
+            self.regs.rip = self.regs.rip.wrapping_add(1);
+            self.bytes_fetched = self.bytes_fetched.saturating_add(1);
+            return b;
+        }
+        self.fetch8_uncached(bus)
+    }
+
+    /// Fetch a byte the prefetch window does not hold: the instruction runs
+    /// past the end of its page, or the window could not be filled at all
+    /// because the code is not in plain memory. Translating here rather than
+    /// at the window fill is what lets a fault name the byte the decoder
+    /// actually asked for.
+    #[cold]
+    #[inline(never)]
+    fn fetch8_uncached(&mut self, bus: &dyn Bus) -> u8 {
         let lin = self.rip_linear();
-        let offset = lin.wrapping_sub(self.ifetch_lin);
-        let b = if offset < self.ifetch_len as u64 {
-            self.ifetch[offset as usize]
-        } else {
-            let phys = self.translate_fetch(bus, lin);
-            if self.page_fault.is_some() {
-                return 0xF4;
-            }
-            bus.read8(phys)
-        };
+        let phys = self.translate_fetch(bus, lin);
+        if self.page_fault.is_some() {
+            return 0xF4;
+        }
+        let b = bus.read8(phys);
         self.regs.rip = self.regs.rip.wrapping_add(1);
         self.bytes_fetched = self.bytes_fetched.saturating_add(1);
         b
+    }
+
+    /// Byte `ahead` positions past the opcode byte, from the prefetch window.
+    ///
+    /// Used to look at a ModR/M byte before the instruction's own arm decodes
+    /// it. Outside the window — an instruction that runs over a page edge —
+    /// the answer is a byte that reads as a memory operand, which is the safe
+    /// direction: it only costs a snapshot that was not needed.
+    #[inline]
+    fn peek_ifetch(&self, ahead: u8) -> u8 {
+        // The opcode was the last byte fetched, so it sits at bytes_fetched-1
+        // from the start of this instruction, which is itself at an offset
+        // into a window shared with the instructions before it.
+        let idx = self.instr_win_off as usize + self.bytes_fetched as usize + ahead as usize - 1;
+        if idx < self.ifetch_len as usize {
+            self.ifetch[idx]
+        } else {
+            0
+        }
     }
 
     /// Linear address of RIP under the current mode.
@@ -298,7 +382,7 @@ impl Interpreter {
     fn refill_ifetch(&mut self, bus: &dyn Bus) {
         let lin = self.rip_linear();
         let to_page_end = 0x1000 - (lin & 0xFFF) as usize;
-        let want = to_page_end.min(MAX_INSTR_BYTES);
+        let want = to_page_end.min(IFETCH_WINDOW);
         let saved = self.page_fault;
         let phys = self.translate_fetch(bus, lin);
         if self.page_fault.is_some() {
@@ -306,9 +390,50 @@ impl Interpreter {
             self.ifetch_len = 0;
             return;
         }
+        // Only plain memory is read ahead. Fetching from a device region —
+        // the option-ROM window during boot, say — would otherwise turn one
+        // instruction into a hundred bytes of register reads.
+        let want = bus.prefetch_span(phys, want as u64) as usize;
+        if want == 0 {
+            self.ifetch_len = 0;
+            return;
+        }
         bus.read_bytes(phys, &mut self.ifetch[..want]);
+        self.ifetch_refills += 1;
         self.ifetch_lin = lin;
+        self.ifetch_phys = phys;
         self.ifetch_len = want as u8;
+    }
+
+    /// Make the prefetch window cover the instruction at RIP, reusing what is
+    /// already there when it can.
+    ///
+    /// A window is reusable when RIP falls inside it with a whole
+    /// instruction's worth of bytes to spare, or when it already runs to the
+    /// end of its page and a refill could not add anything — the tail bytes
+    /// then go through `fetch8`'s per-byte path, which translates the next
+    /// page separately and so can fault on it exactly as hardware does.
+    #[inline]
+    fn ensure_ifetch(&mut self, bus: &dyn Bus) {
+        let lin = self.rip_linear();
+        let off = lin.wrapping_sub(self.ifetch_lin);
+        if off < self.ifetch_len as u64 {
+            let left = self.ifetch_len as u64 - off;
+            let ends_at_page = (self.ifetch_lin + self.ifetch_len as u64) & 0xFFF == 0;
+            if left >= MAX_INSTR_BYTES as u64 || ends_at_page {
+                self.instr_win_off = off as u8;
+                return;
+            }
+        }
+        self.refill_ifetch(bus);
+        self.instr_win_off = 0;
+    }
+
+    /// Drop the prefetch window: its bytes may no longer be what is at those
+    /// linear addresses.
+    #[inline]
+    fn invalidate_ifetch(&mut self) {
+        self.ifetch_len = 0;
     }
     fn fetch16(&mut self, bus: &dyn Bus) -> u16 {
         let lo = self.fetch8(bus) as u16;
@@ -845,25 +970,11 @@ impl Interpreter {
 
     // ---- memory access via the bus (all go through translate for paging) ----
     fn read_mem8(&mut self, bus: &dyn Bus, seg: u8, off: u16) -> u8 {
-        self.ensure_snapshot();
         let lin = self.regs.lin16(seg, off);
         let phys = self.translate(bus, lin, false);
         if self.page_fault.is_some() { return 0; }
         bus.read8(phys)
     }
-    /// Record where the registers stood before this instruction, once.
-    ///
-    /// Called by every memory accessor: those are the operations that can
-    /// fault after the instruction has already changed something, and a fault
-    /// has to leave no trace for the re-execution to be correct.
-    #[inline]
-    fn ensure_snapshot(&mut self) {
-        if !self.snapshot_taken {
-            self.regs.snapshot_into(&mut self.regs_at_instr);
-            self.snapshot_taken = true;
-        }
-    }
-
     /// True when an access of `len` bytes at linear address `lin` spans two
     /// pages.
     ///
@@ -914,7 +1025,6 @@ impl Interpreter {
     }
 
     fn read_mem16(&mut self, bus: &dyn Bus, seg: u8, off: u16) -> u16 {
-        self.ensure_snapshot();
         let lin = self.regs.lin16(seg, off);
         if Self::crosses_page(lin, 2) {
             return self.read_split(bus, lin, 2) as u16;
@@ -924,14 +1034,13 @@ impl Interpreter {
         bus.read16(phys)
     }
     fn write_mem8(&mut self, bus: &mut dyn Bus, seg: u8, off: u16, v: u8) {
-        self.ensure_snapshot();
         let lin = self.regs.lin16(seg, off);
         let phys = self.translate(bus, lin, true);
         if self.page_fault.is_some() { return; }
+        self.note_phys_write(phys, 1, v as u64);
         bus.write8(phys, v);
     }
     fn write_mem16(&mut self, bus: &mut dyn Bus, seg: u8, off: u16, v: u16) {
-        self.ensure_snapshot();
         let lin = self.regs.lin16(seg, off);
         if Self::crosses_page(lin, 2) {
             self.write_split(bus, lin, 2, v as u64);
@@ -939,10 +1048,10 @@ impl Interpreter {
         }
         let phys = self.translate(bus, lin, true);
         if self.page_fault.is_some() { return; }
+        self.note_phys_write(phys, 2, v as u64);
         bus.write16(phys, v);
     }
     fn read_mem32(&mut self, bus: &dyn Bus, seg: u8, off: u16) -> u32 {
-        self.ensure_snapshot();
         let lin = self.regs.lin16(seg, off);
         if Self::crosses_page(lin, 4) {
             return self.read_split(bus, lin, 4) as u32;
@@ -952,7 +1061,6 @@ impl Interpreter {
         bus.read32(phys)
     }
     fn write_mem32(&mut self, bus: &mut dyn Bus, seg: u8, off: u16, v: u32) {
-        self.ensure_snapshot();
         let lin = self.regs.lin16(seg, off);
         if Self::crosses_page(lin, 4) {
             self.write_split(bus, lin, 4, v as u64);
@@ -960,18 +1068,17 @@ impl Interpreter {
         }
         let phys = self.translate(bus, lin, true);
         if self.page_fault.is_some() { return; }
+        self.note_phys_write(phys, 4, v as u64);
         bus.write32(phys, v);
     }
     /// 32-bit-offset memory access (protected mode with 32-bit addressing).
     fn read_mem8_32(&mut self, bus: &dyn Bus, seg: u8, off: u64) -> u8 {
-        self.ensure_snapshot();
         let lin = self.regs.lin64(seg, off);
         let phys = self.translate(bus, lin, false);
         if self.page_fault.is_some() { return 0; }
         bus.read8(phys)
     }
     fn read_mem16_32(&mut self, bus: &dyn Bus, seg: u8, off: u64) -> u16 {
-        self.ensure_snapshot();
         let lin = self.regs.lin64(seg, off);
         if Self::crosses_page(lin, 2) {
             return self.read_split(bus, lin, 2) as u16;
@@ -981,7 +1088,6 @@ impl Interpreter {
         bus.read16(phys)
     }
     fn read_mem32_32(&mut self, bus: &dyn Bus, seg: u8, off: u64) -> u32 {
-        self.ensure_snapshot();
         let lin = self.regs.lin64(seg, off);
         if Self::crosses_page(lin, 4) {
             return self.read_split(bus, lin, 4) as u32;
@@ -991,7 +1097,6 @@ impl Interpreter {
         bus.read32(phys)
     }
     fn write_mem8_32(&mut self, bus: &mut dyn Bus, seg: u8, off: u64, v: u8) {
-        self.ensure_snapshot();
         let lin = self.regs.lin64(seg, off);
         let phys = self.translate(bus, lin, true);
         self.note_watch_write(phys, lin, 1, v as u64);
@@ -1000,7 +1105,6 @@ impl Interpreter {
         bus.write8(phys, v);
     }
     fn write_mem16_32(&mut self, bus: &mut dyn Bus, seg: u8, off: u64, v: u16) {
-        self.ensure_snapshot();
         let lin = self.regs.lin64(seg, off);
         if Self::crosses_page(lin, 2) {
             self.write_split(bus, lin, 2, v as u64);
@@ -1013,7 +1117,6 @@ impl Interpreter {
         bus.write16(phys, v);
     }
     fn write_mem32_32(&mut self, bus: &mut dyn Bus, seg: u8, off: u64, v: u32) {
-        self.ensure_snapshot();
         let lin = self.regs.lin64(seg, off);
         if Self::crosses_page(lin, 4) {
             self.write_split(bus, lin, 4, v as u64);
@@ -1059,7 +1162,23 @@ impl Interpreter {
     /// `BEEMU_WATCH` linear watchpoint, naming the linear address and address
     /// space doing it — that identifies overwrites arriving through a
     /// *different* mapping of the same page.
-    fn note_phys_write(&self, phys: u64, len: u64, v: u64) {
+    fn note_phys_write(&mut self, phys: u64, len: u64, v: u64) {
+        // Instruction fetch is coherent with stores on the same processor, so
+        // a write landing in the prefetch window has to be seen by the code
+        // that follows it. Self-modifying code — a bootloader patching itself,
+        // a kernel rewriting an alternative — depends on this.
+        //
+        // Every write to guest memory comes through here today: the bus-master
+        // IDE registers are a stub that never transfers, and there is one CPU.
+        // A real DMA engine, or a second processor, would each need to reach
+        // this check too — cross-modifying code is allowed to require explicit
+        // synchronisation, but a device writing under our feet is not.
+        if self.ifetch_len != 0
+            && phys < self.ifetch_phys + self.ifetch_len as u64
+            && self.ifetch_phys < phys + len
+        {
+            self.invalidate_ifetch();
+        }
         if let Some(w) = self.watch_phys {
             if phys <= w && w < phys + len {
                 eprintln!(
@@ -2068,12 +2187,15 @@ impl Interpreter {
         // The prefetch window already holds this instruction's bytes; only an
         // instruction that runs past the end of its page needs a real read.
         let mut bytes = [0u8; crate::decode::MAX_LEN as usize];
-        let from_window = if base == self.ifetch_lin {
-            self.ifetch_len as usize
+        let win_off = base.wrapping_sub(self.ifetch_lin);
+        let from_window = if win_off < self.ifetch_len as u64 {
+            ((self.ifetch_len as u64 - win_off) as usize).min(bytes.len())
         } else {
             0
         };
-        bytes[..from_window].copy_from_slice(&self.ifetch[..from_window]);
+        let win_off = win_off as usize;
+        bytes[..from_window]
+            .copy_from_slice(&self.ifetch[win_off..win_off + from_window]);
         for (i, b) in bytes.iter_mut().enumerate().skip(from_window) {
             *b = self.debug_read_linear(bus, base.wrapping_add(i as u64));
         }
@@ -2107,6 +2229,17 @@ impl Interpreter {
         addr: u64,
         error_code: u32,
     ) -> Result<StopReason, CpuError> {
+        // An instruction that faulted on data without having taken a rollback
+        // point was misclassified by `decode::touches_memory`, and its
+        // registers cannot be put back. That is the one way this optimisation
+        // can be wrong, so say so loudly while checking.
+        if beemu_mem::debug_flag!("BEEMU_DECODE_CHECK") && !self.snapshot_taken && self.body_started {
+            eprintln!(
+                "ROLLBACK MISSING at {instr_start:#x}: opcode {:#06x} faulted on data but \
+                 was classified as not touching memory",
+                self.opcode
+            );
+        }
         if beemu_mem::debug_flag!("BEEMU_FAULTDBG") {
             eprintln!(
                 "#PF @ instr_start={instr_start:#x} cr2={addr:#x} ec={error_code:#x} rsp={:#x} cr3={:#x} idtr={:#x} long={}",
@@ -2181,10 +2314,12 @@ impl CpuBackend for Interpreter {
         self.addr_32 = false;
         self.rex = 0;
         self.page_fault = None;
-        // The rollback point is taken on the first memory access, not here.
+        // The rollback point is taken below, once the opcode is known.
         self.snapshot_taken = false;
-        // One translation for the whole instruction's bytes.
-        self.refill_ifetch(bus);
+        self.body_started = false;
+        // One translation covering this instruction's bytes and, usually, the
+        // bytes of the instructions after it.
+        self.ensure_ifetch(bus);
         self.bytes_fetched = 0;
 
         // ---- prefixes ----
@@ -2222,6 +2357,25 @@ impl CpuBackend for Interpreter {
             return self.deliver_page_fault(bus, pio, instr_start, addr, error_code);
         }
         let op = self.opcode;
+
+        // Take the rollback point now, and only for an instruction that can
+        // fault part-way through — which means one that touches memory. Doing
+        // it here rather than from inside the memory accessors is the whole
+        // point: a snapshot reachable from every accessor forces all sixteen
+        // guest registers to stay in memory for the entire instruction, while
+        // one taken at a single early point leaves them free afterwards.
+        let opcode_wide = if op == 0x0F {
+            0x0F00 | self.peek_ifetch(1) as u16
+        } else {
+            op as u16
+        };
+        let next = self.peek_ifetch(if op == 0x0F { 2 } else { 1 });
+        if crate::decode::touches_memory(opcode_wide, next) {
+            self.regs.snapshot_into(&mut self.regs_at_instr);
+            self.snapshot_taken = true;
+            self.snapshots_taken += 1;
+        }
+        self.body_started = true;
 
         // Effective operand and address widths for this instruction.
         // 64-bit mode: default operand = 32-bit (NOT 64-bit!), REX.W -> 64-bit.
@@ -4175,6 +4329,7 @@ impl CpuBackend for Interpreter {
                                 if m.is_mem {
                                     let addr = self.rm_off_auto(&m);
                                     self.tlb.invalidate(addr >> 12);
+                                    self.invalidate_ifetch();
                                 } else if m.rm_reg == 0 {
                                     std::mem::swap(&mut self.regs.gs_base, &mut self.regs.kernel_gs_base);
                                 } else if m.rm_reg == 1 {
@@ -4250,11 +4405,13 @@ impl CpuBackend for Interpreter {
                                 self.regs.cr0 = val;
                                 self.regs.update_lma();
                                 self.tlb.flush();
+                                self.invalidate_ifetch();
                             }
                             2 => self.regs.cr2 = val,
                             3 => {
                                 self.regs.cr3 = val;
                                 self.tlb.flush();
+                                self.invalidate_ifetch();
                             }
                             4 => {
                                 // Writing CR4 flushes the TLB — and Linux
@@ -4268,6 +4425,7 @@ impl CpuBackend for Interpreter {
                                 self.regs.cr4 = val;
                                 self.regs.update_lma();
                                 self.tlb.flush();
+                                self.invalidate_ifetch();
                             }
                             8 => self.regs.cr8 = val,
                             _ => return Err(self.unimpl(0x0F22, "CRx write")),
@@ -7364,6 +7522,12 @@ mod tests {
                 self.write8(a + i as u64, *b);
             }
         }
+        /// Flat RAM throughout, so the whole of it may be prefetched. Without
+        /// this the interpreter tests would never exercise the prefetch
+        /// window, which is the path a real bus takes.
+        fn prefetch_span(&self, a: u64, max: u64) -> u64 {
+            max.min((self.mem.len() as u64).saturating_sub(a))
+        }
     }
 
     /// Load `prog` at 0x7C00, run until halt/error/cap, return the CPU state.
@@ -7383,6 +7547,45 @@ mod tests {
             }
         }
         cpu
+    }
+
+    /// A store into an instruction that has already been prefetched has to be
+    /// seen when that instruction runs. x86 keeps instruction fetch coherent
+    /// with stores from the same processor, and boot code relies on it — a
+    /// stale prefetch window would execute the byte that used to be there.
+    #[test]
+    fn store_into_the_prefetch_window_is_seen_by_the_patched_instruction() {
+        // 7C00: mov byte [0x7C08], 0x43   (0x43 = INC BX)
+        // 7C05: nop / nop / nop
+        // 7C08: 0x40 = INC AX, patched above to INC BX
+        // 7C09: hlt
+        let cpu = run(&[
+            0xC6, 0x06, 0x08, 0x7C, 0x43, // mov byte [7C08], 43
+            0x90, 0x90, 0x90, // nop x3
+            0x40, // inc ax  <- overwritten
+            0xF4, // hlt
+        ]);
+        assert_eq!(cpu.regs.gpr16(3), 1, "patched INC BX did not run");
+        assert_eq!(cpu.regs.gpr16(0), 0, "stale prefetch executed the old INC AX");
+    }
+
+    /// The window is meant to serve many instructions per translation. A
+    /// straight run of one-byte instructions should refill it about once per
+    /// window, not once per instruction.
+    #[test]
+    fn straight_line_code_runs_out_of_one_prefetch_window() {
+        let mut prog = vec![0x90; 100]; // 100 nops
+        prog.push(0xF4); // hlt
+        let cpu = run(&prog);
+        assert_eq!(cpu.instr_count, 101);
+        // 101 bytes inside one 128-byte window, minus the reserve kept for a
+        // maximum-length instruction: two refills, not 101.
+        assert!(
+            cpu.ifetch_refills <= 3,
+            "expected the window to be reused, got {} refills for {} instructions",
+            cpu.ifetch_refills,
+            cpu.instr_count
+        );
     }
 
     /// Run `prog` in 64-bit long mode with identity-mapped memory.

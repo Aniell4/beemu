@@ -51,6 +51,18 @@ pub trait Bus {
     fn write32(&mut self, addr: u64, v: u32);
     fn read_bytes(&self, addr: u64, dst: &mut [u8]);
     fn write_bytes(&mut self, addr: u64, src: &[u8]);
+
+    /// How many bytes from `addr`, at most `max`, are plain memory: readable
+    /// ahead of time with no device side effects and no aliasing of MMIO.
+    ///
+    /// The CPU asks before filling its instruction prefetch window. Reading
+    /// ahead into a device would turn a fetch into a string of register reads
+    /// the guest never asked for, so anything but plain RAM answers zero and
+    /// the fetch falls back to one dispatched byte at a time.
+    fn prefetch_span(&self, addr: u64, max: u64) -> u64 {
+        let _ = (addr, max);
+        0
+    }
 }
 
 struct MmioRegion {
@@ -282,5 +294,87 @@ impl Bus for PhysBus {
         for (i, b) in src.iter().enumerate() {
             self.write8(addr + i as u64, *b);
         }
+    }
+
+    fn prefetch_span(&self, addr: u64, max: u64) -> u64 {
+        // Above the legacy hole the fast-RAM window is the whole answer.
+        if addr >= LOW_MMIO_TOP {
+            return if addr < self.fast_ram_end {
+                max.min(self.fast_ram_end - addr)
+            } else {
+                0
+            };
+        }
+        // Below it, RAM and devices interleave — the VGA aperture, the
+        // option-ROM shadow. Real-mode boot code runs down here, so rather
+        // than give up on the whole megabyte, read up to whichever device
+        // region comes first. This is asked once per window fill, not once
+        // per access, so the scan is off the hot path.
+        let ram_left = (self.ram.len() as u64).saturating_sub(addr);
+        let mut span = max.min(LOW_MMIO_TOP - addr).min(ram_left);
+        for r in &self.mmio {
+            if r.base + r.len <= addr {
+                continue;
+            }
+            if r.base <= addr {
+                return 0; // the fetch itself starts inside a device
+            }
+            span = span.min(r.base - addr);
+        }
+        span
+    }
+}
+
+#[cfg(test)]
+mod prefetch_tests {
+    use super::*;
+
+    struct DeadDev;
+    impl Mmio for DeadDev {
+        fn mmio_read(&self, _offset: u64, _len: u8) -> u64 {
+            0
+        }
+        fn mmio_write(&mut self, _offset: u64, _len: u8, _val: u64) {}
+    }
+
+    fn bus_with_vga() -> PhysBus {
+        let mut bus = PhysBus::new(16 << 20);
+        // A stand-in for the VGA aperture, in the middle of the low megabyte.
+        bus.register_mmio(0xA_0000, 0x2_0000, Rc::new(RefCell::new(DeadDev)));
+        bus
+    }
+
+    /// Reading ahead must stop at the first device, not run into it: a
+    /// prefetch that crossed into the VGA aperture would issue reads the
+    /// guest never asked for.
+    #[test]
+    fn prefetch_stops_at_a_device_boundary() {
+        let bus = bus_with_vga();
+        assert_eq!(bus.prefetch_span(0x9_FF80, 128), 0x80);
+        assert_eq!(bus.prefetch_span(0x9_FFF0, 128), 0x10);
+    }
+
+    /// Inside a device there is nothing safe to read ahead at all.
+    #[test]
+    fn prefetch_inside_a_device_is_refused() {
+        let bus = bus_with_vga();
+        assert_eq!(bus.prefetch_span(0xA_8000, 128), 0);
+    }
+
+    /// Plain low RAM well clear of any device prefetches in full — real-mode
+    /// boot code lives here and would otherwise fetch a byte at a time.
+    #[test]
+    fn prefetch_in_plain_low_ram_is_the_full_window() {
+        let bus = bus_with_vga();
+        assert_eq!(bus.prefetch_span(0x7C00, 128), 128);
+    }
+
+    /// Above the legacy hole the fast-RAM window answers, and past the end of
+    /// RAM there is nothing to prefetch.
+    #[test]
+    fn prefetch_above_the_legacy_hole_and_past_ram() {
+        let bus = bus_with_vga();
+        assert_eq!(bus.prefetch_span(0x10_0000, 128), 128);
+        assert_eq!(bus.prefetch_span(64 << 20, 128), 0);
     }
 }
