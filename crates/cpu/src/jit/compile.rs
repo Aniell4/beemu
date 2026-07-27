@@ -949,6 +949,7 @@ pub fn compile_min(
     let mut count: u32 = 0;
     let mut native: u32 = 0;
     let mut leaves: Vec<usize> = Vec::new();
+    let mut refused_op: u16 = 0;
     let start_page_off = (regs.rip & 0xFFF) as u32;
 
     while count < MAX_BLOCK_INSTRS {
@@ -969,7 +970,8 @@ pub fn compile_min(
         if how == How::Native {
             native += 1;
         } else {
-            note_refused(layout(regs, &mut |o: u8| read(at + o as u32)).opcode);
+            refused_op = layout(regs, &mut |o: u8| read(at + o as u32)).opcode;
+            note_refused(refused_op);
             // A fallback returns non-zero when the guest faulted, halted or
             // errored; the block has to stop there and let the run loop see it.
             e.alu_r_imm32(AluOp::Cmp, Reg::Rax, 0);
@@ -977,6 +979,17 @@ pub fn compile_min(
         }
         at += len as u32;
         count += 1;
+        // A conditional branch that was *not* translated has to end the block.
+        // Blocks run on past branches only because the emitted code leaves
+        // when one is taken; an interpreted branch moves RIP itself, and
+        // anything emitted after it would then run instructions the guest
+        // jumped over. This killed a boot outright once coverage was wide
+        // enough to make it common.
+        if how == How::Fallback
+            && ((0x70..=0x7F).contains(&refused_op) || (0x0F80..=0x0F8F).contains(&refused_op))
+        {
+            break;
+        }
     }
 
     if count == 0 {

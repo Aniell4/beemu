@@ -63,7 +63,12 @@ pub struct JitCache {
 }
 
 /// Entries in the block table.
-const SLOTS: usize = 1 << 12;
+///
+/// Four thousand was far too few, and the code buffer behind it far too small.
+/// A boot compiles blocks until the buffer fills and then simply stops
+/// translating, which is the ceiling that held block coverage to 12% of a full
+/// boot while a profile showed 72% of the time still in the interpreter.
+const SLOTS: usize = 1 << 16;
 /// Guest physical pages the code-page bitmap covers (4 GiB worth).
 const MAX_PAGES: usize = 1 << 20;
 /// A tag no real entry can have.
@@ -92,7 +97,7 @@ impl JitCache {
         let enabled = beemu_mem::debug_flag!("BEEMU_JIT");
         Self {
             enabled,
-            buf: if enabled { CodeBuf::new(1 << 21) } else { None },
+            buf: if enabled { CodeBuf::new(1 << 26) } else { None },
             slots: vec![Slot { tag: EMPTY, at: 0, instrs: 0, heat: 0 }; SLOTS]
                 .into_boxed_slice(),
             code_pages: vec![0u64; MAX_PAGES / 64].into_boxed_slice(),
