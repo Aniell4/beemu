@@ -29,6 +29,11 @@ use beemu_timing::VirtualClock;
 /// `repr(C)` because the emitter addresses its fields by offset.
 #[repr(C)]
 pub struct JitCtx {
+    /// The guest register file. First, and at a fixed offset, because every
+    /// natively translated instruction loads it — `Interpreter` is
+    /// `repr(Rust)`, so the offset of its `regs` field is not something the
+    /// emitter is allowed to guess.
+    pub regs: *mut crate::regs::Regs,
     pub cpu: *mut Interpreter,
     pub bus: *mut dyn Bus,
     pub pio: *mut dyn PioBus,
@@ -48,12 +53,13 @@ impl JitCtx {
     /// this context, and no other reference to that state may be used while
     /// compiled code runs.
     pub unsafe fn new(
+        regs: *mut crate::regs::Regs,
         cpu: *mut Interpreter,
         bus: *mut dyn Bus,
         pio: *mut dyn PioBus,
         clock: *mut VirtualClock,
     ) -> Self {
-        Self { cpu, bus, pio, clock, exited: 0, result: None, retired: 0 }
+        Self { regs, cpu, bus, pio, clock, exited: 0, result: None, retired: 0 }
     }
 }
 
@@ -151,7 +157,13 @@ mod tests {
         // SAFETY: all four borrows are live for the duration of the call, and
         // nothing else touches them meanwhile.
         let mut ctx = unsafe {
-            JitCtx::new(&mut cpu, &mut bus as *mut dyn Bus, &mut pio as *mut dyn PioBus, &mut clock)
+            JitCtx::new(
+                &mut cpu.regs,
+                &mut cpu,
+                &mut bus as *mut dyn Bus,
+                &mut pio as *mut dyn PioBus,
+                &mut clock,
+            )
         };
         // SAFETY: `ctx` is the live context just built.
         let r = unsafe { interpret_one(&mut ctx) };
