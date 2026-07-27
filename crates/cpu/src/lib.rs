@@ -5,6 +5,7 @@
 //! backend arrive in Phase 8 and implement the same trait.
 
 pub mod backend;
+pub mod decode;
 pub mod interpreter;
 pub mod mmu;
 pub mod modrm;

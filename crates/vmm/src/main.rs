@@ -599,8 +599,10 @@ fn main() {
     // Lightweight always-on ring buffer of (instr#, cs, rip, op0, op1) for crash
     // context — cheap to push, formatted only on a fault. Verbose per-instruction
     // logging is opt-in via BEEMU_TRACE.
-    let mut trace_buf: std::collections::VecDeque<(u64, u16, u64, u8, u8)> =
-        std::collections::VecDeque::with_capacity(TRACE_RING);
+    // A fixed ring with a wrapping index: this is written for every retired
+    // instruction, and a VecDeque's push/pop pair showed up in the profile as
+    // a measurable share of the outer loop.
+    let mut trace_buf: TraceRing = TraceRing::new(TRACE_RING);
     let trace_on = env::var("BEEMU_TRACE").is_ok();
     let progress_on = trace_on || env::var("BEEMU_PROGRESS").is_ok();
     let rsp_trap = env::var("BEEMU_RSPTRAP").is_ok();
@@ -626,6 +628,9 @@ fn main() {
     // 0x7000_0000_0000+ means a corrupted return address or function pointer —
     // the trace ring buffer then shows the control transfer that got there.
     let stack_trap = env::var("BEEMU_STACKTRAP").is_ok();
+    let stop_after: Option<u64> = env::var("BEEMU_STOPAFTER")
+        .ok()
+        .and_then(|s| s.parse().ok());
     let trunc_at: Option<u64> = env::var("BEEMU_TRUNCAT").ok()
         .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok());
     let mut valtrap_hit = false;
@@ -720,6 +725,16 @@ fn main() {
                         }
                     }
                 }
+                // BEEMU_STOPAFTER=<decimal>: stop after this many instructions.
+                // Profilers cost tens of times the runtime, so a profiling run
+                // needs a slice of the boot rather than all of it.
+                if let Some(limit) = stop_after {
+                    if instructions >= limit {
+                        eprintln!("beemu: stopping after {instructions} instructions (BEEMU_STOPAFTER)");
+                        halted = true;
+                        break;
+                    }
+                }
                 if instructions >= MAX_INSTRUCTIONS {
                     eprintln!("beemu: instruction cap reached ({MAX_INSTRUCTIONS})");
                     halted = true;
@@ -780,8 +795,7 @@ fn main() {
                         (beemu_mem::Bus::read8(&bus, phys), beemu_mem::Bus::read8(&bus, phys.wrapping_add(1)))
                     };
                     cur_b0 = b0;
-                    if trace_buf.len() >= TRACE_RING { trace_buf.pop_front(); }
-                    trace_buf.push_back((instructions, cs_before, rip_before, b0, b1));
+                    trace_buf.push(instructions, cs_before, rip_before);
                     // Runaway = plowing through uniform data (0x0000, 0xa7a7, …)
                     // one byte at a time: same opcode byte in both positions. Only
                     // meaningful without paging (see above).
@@ -1348,17 +1362,63 @@ fn load_snapshot(path: &str) -> (beemu_cpu::regs::Regs, Vec<u8>, u64) {
 }
 
 /// Print the last instructions leading up to a fault (ring-buffer contents).
+/// The last few hundred thousand instructions, kept so a crash can say what
+/// led to it.
+///
+/// A fixed buffer with a wrapping write index rather than a queue: this is
+/// touched once per retired instruction, and the queue's bookkeeping was a
+/// visible share of the outer loop in a profile.
+struct TraceRing {
+    entries: Box<[(u64, u16, u64)]>,
+    /// Where the next entry goes.
+    next: usize,
+    /// Entries written so far, saturating at the buffer size.
+    filled: usize,
+}
+
+impl TraceRing {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: vec![(0, 0, 0); capacity].into_boxed_slice(),
+            next: 0,
+            filled: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, instructions: u64, cs: u16, rip: u64) {
+        self.entries[self.next] = (instructions, cs, rip);
+        self.next += 1;
+        if self.next == self.entries.len() {
+            self.next = 0;
+        }
+        if self.filled < self.entries.len() {
+            self.filled += 1;
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.filled
+    }
+
+    /// Oldest entry first.
+    fn iter(&self) -> impl Iterator<Item = &(u64, u16, u64)> {
+        let start = if self.filled < self.entries.len() {
+            0
+        } else {
+            self.next
+        };
+        (0..self.filled).map(move |i| &self.entries[(start + i) % self.entries.len()])
+    }
+}
+
 /// Dump the instruction ring buffer, reading each recorded RIP's opcode bytes
 /// through the guest's current page tables. Recording the bytes as the guest
 /// ran would cost two page walks per instruction; the addresses are enough,
 /// and the code they point at is still there when a fault stops the machine.
-fn dump_trace_paged(
-    buf: &std::collections::VecDeque<(u64, u16, u64, u8, u8)>,
-    cpu: &mut Interpreter,
-    bus: &dyn beemu_mem::Bus,
-) {
+fn dump_trace_paged(buf: &TraceRing, cpu: &mut Interpreter, bus: &dyn beemu_mem::Bus) {
     eprintln!("=== last {} instructions before fault ===", buf.len());
-    for (n, cs, rip, _, _) in buf.iter() {
+    for (n, cs, rip) in buf.iter() {
         let b0 = cpu.debug_read_linear(bus, *rip);
         let b1 = cpu.debug_read_linear(bus, rip.wrapping_add(1));
         eprintln!("  {n}: cs={cs:#06x} rip={rip:#018x} op={b0:02x}{b1:02x}");

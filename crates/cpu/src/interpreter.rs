@@ -78,6 +78,15 @@ pub struct Interpreter {
     /// picked up on the next instruction, and it never spans a page —
     /// the byte after the boundary takes the slow path and can fault.
     ifetch: [u8; MAX_INSTR_BYTES],
+    /// Bytes taken from the instruction stream by the instruction being
+    /// executed. This is the interpreter's own answer to "how long was
+    /// that?", which `BEEMU_DECODE_CHECK` compares the decoder against.
+    bytes_fetched: u8,
+    /// `BEEMU_WATCH` window, read once. Every guest write consults this,
+    /// so it cannot afford a thread-local lookup: a zero address here is
+    /// one compare against a field already in cache.
+    watch_from: u64,
+    watch_to: u64,
     ifetch_lin: u64,
     ifetch_len: u8,
 
@@ -172,6 +181,9 @@ impl Interpreter {
             regs_at_instr: crate::regs::RegSnapshot::default(),
             fpu: crate::x87::Fpu::new(),
             ifetch: [0; MAX_INSTR_BYTES],
+            bytes_fetched: 0,
+            watch_from: watch_env().0,
+            watch_to: watch_env().0.wrapping_add(watch_env().1),
             ifetch_lin: 0,
             ifetch_len: 0,
 
@@ -251,6 +263,7 @@ impl Interpreter {
             bus.read8(phys)
         };
         self.regs.rip = self.regs.rip.wrapping_add(1);
+        self.bytes_fetched = self.bytes_fetched.saturating_add(1);
         b
     }
 
@@ -979,13 +992,11 @@ impl Interpreter {
     }
 
     /// Whether `[off, off+len)` overlaps the `BEEMU_WATCH` window.
-    fn watch_hit(off: u64, len: u64) -> bool {
-        let w = WATCH_ADDR.with(|c| c.get());
-        if w == 0 {
+    fn watch_hit(&self, off: u64, len: u64) -> bool {
+        if self.watch_from == 0 {
             return false;
         }
-        let wlen = WATCH_LEN.with(|c| c.get());
-        off < w.wrapping_add(wlen) && w < off.wrapping_add(len)
+        off < self.watch_to && self.watch_from < off.wrapping_add(len)
     }
 
     /// Log a write inside the watched window, with the physical address it
@@ -993,7 +1004,7 @@ impl Interpreter {
     /// copy whose destination translation is stale writes the right bytes to
     /// the wrong frame, and only the physical address shows it.
     fn note_watch_write(&self, phys: u64, lin: u64, len: u64, v: u64) {
-        if !Self::watch_hit(lin, len) {
+        if !self.watch_hit(lin, len) {
             return;
         }
         eprintln!(
@@ -1033,8 +1044,8 @@ impl Interpreter {
         // BEEMU_WATCH=<hex linear addr>: log every 8-byte write covering that
         // address, in any address space, with rip/cs/cr3 — pins who corrupts a
         // stack slot (a kernel rip in a different cr3 = cross-mm corruption).
-        let w = WATCH_ADDR.with(|c| c.get());
-        if Self::watch_hit(off, 8) {
+        if self.watch_hit(off, 8) {
+            let w = self.watch_from;
             // Arm the physical watch on the page-table entry that maps the
             // watched address: every later change to the mapping is then
             // reported with the rip that made it. (Watching the data itself
@@ -1288,13 +1299,16 @@ impl Interpreter {
     /// base/index and 64-bit register values. Masked to 32 bits outside long
     /// mode (32-bit addressing wraps at 4 GiB).
     fn rm_addr32(&self, m: &Modrm32Full) -> u64 {
-        let gprs: [u64; 16] = [
-            self.regs.gpr64(0), self.regs.gpr64(1), self.regs.gpr64(2), self.regs.gpr64(3),
-            self.regs.gpr64(4), self.regs.gpr64(5), self.regs.gpr64(6), self.regs.gpr64(7),
-            self.regs.gpr64(8), self.regs.gpr64(9), self.regs.gpr64(10), self.regs.gpr64(11),
-            self.regs.gpr64(12), self.regs.gpr64(13), self.regs.gpr64(14), self.regs.gpr64(15),
-        ];
-        let addr = m.effective_addr(&gprs);
+        // Read only the base and index the operand names. Materialising all
+        // sixteen registers first cost sixteen loads and stores on every
+        // memory operand, which is most instructions.
+        let mut addr = m.disp as i64 as u64;
+        if let Some(b) = m.base {
+            addr = addr.wrapping_add(self.regs.gpr64(b));
+        }
+        if let Some(i) = m.index {
+            addr = addr.wrapping_add(self.regs.gpr64(i) << m.scale);
+        }
         if self.regs.long_mode_active() {
             addr
         } else {
@@ -2004,6 +2018,42 @@ impl Interpreter {
         Ok(StopReason::Done)
     }
 
+    /// Compare the standalone decoder's idea of this instruction's length
+    /// with the number of bytes the interpreter actually consumed.
+    ///
+    /// The interpreter is the reference: it has booted a distribution, so
+    /// where the two disagree it is the decoder that is wrong. Running a whole
+    /// boot under this is several billion checks against real code.
+    fn check_decoder(&mut self, bus: &dyn Bus, instr_start: u64) {
+        let saved_rip = self.regs.rip;
+        let saved_fault = self.page_fault;
+        self.regs.rip = instr_start;
+        let base = self.rip_linear();
+        self.regs.rip = saved_rip;
+        // The prefetch window already holds this instruction's bytes; only an
+        // instruction that runs past the end of its page needs a real read.
+        let mut bytes = [0u8; crate::decode::MAX_LEN as usize];
+        let from_window = if base == self.ifetch_lin {
+            self.ifetch_len as usize
+        } else {
+            0
+        };
+        bytes[..from_window].copy_from_slice(&self.ifetch[..from_window]);
+        for (i, b) in bytes.iter_mut().enumerate().skip(from_window) {
+            *b = self.debug_read_linear(bus, base.wrapping_add(i as u64));
+        }
+        self.page_fault = saved_fault;
+        let predicted =
+            crate::decode::layout(&self.regs, &mut |o: u8| bytes[o as usize]).len;
+        if predicted != self.bytes_fetched {
+            eprintln!(
+                "DECODE MISMATCH at {instr_start:#x}: decoder says {predicted} bytes, \
+                 interpreter consumed {}: {:02x?}",
+                self.bytes_fetched, bytes
+            );
+        }
+    }
+
     /// Mark everything done so far as architecturally retired: a later fault
     /// in this same instruction rolls back to here rather than to the
     /// instruction's start. String operations call this once per element,
@@ -2095,6 +2145,7 @@ impl CpuBackend for Interpreter {
         self.regs_at_instr = self.regs.snapshot();
         // One translation for the whole instruction's bytes.
         self.refill_ifetch(bus);
+        self.bytes_fetched = 0;
 
         // ---- prefixes ----
         loop {
@@ -5117,6 +5168,10 @@ impl CpuBackend for Interpreter {
             return self.deliver_page_fault(bus, pio, instr_start, addr, error_code);
         }
 
+        if beemu_mem::debug_flag!("BEEMU_DECODE_CHECK") {
+            self.check_decoder(bus, instr_start);
+        }
+
         clock.advance_instructions(1);
         Ok(StopReason::Done)
     }
@@ -7199,14 +7254,6 @@ impl Interpreter {
     }
 }
 
-thread_local! {
-    /// Linear address watched by `BEEMU_WATCH` (0 = disabled): logs every write
-    /// covering it, with rip/cs/cr3. The setting is `<hex addr>[:<dec len>]` —
-    /// a length turns it into a window, which is what shows a block copy
-    /// skipping part of its destination.
-    static WATCH_ADDR: std::cell::Cell<u64> = std::cell::Cell::new(watch_env().0);
-    static WATCH_LEN: std::cell::Cell<u64> = std::cell::Cell::new(watch_env().1);
-}
 
 /// Parse `BEEMU_WATCH=<hex addr>[:<dec len>]` into (address, length).
 fn watch_env() -> (u64, u64) {
