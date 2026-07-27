@@ -14,6 +14,9 @@ use std::ptr::NonNull;
 /// never writable and executable at the same time.
 pub struct CodeBuf {
     ptr: NonNull<u8>,
+    /// Page offset the current `unseal` made writable, so `seal` closes the
+    /// same range after `push` has moved `len` past it.
+    open_from: usize,
     /// Bytes mapped, always a multiple of the page size.
     cap: usize,
     /// Bytes emitted so far.
@@ -47,6 +50,7 @@ impl CodeBuf {
         }
         Some(Self {
             ptr: NonNull::new(p as *mut u8)?,
+            open_from: 0,
             cap,
             len: 0,
             sealed: false,
@@ -85,6 +89,33 @@ impl CodeBuf {
     }
 
     /// Make the mapping executable and no longer writable.
+    /// The page the next write lands in, and how much of the mapping from
+    /// there needs its protection changed.
+    ///
+    /// Flipping the whole region was affordable while it was 2 MiB and filled
+    /// after a couple of thousand blocks. At 64 MiB and forty thousand blocks
+    /// it is two `mprotect` calls over 64 MiB per block — tens of thousands of
+    /// range invalidations, each shooting down TLB entries on every core. Only
+    /// the pages actually being written need to move.
+    fn page_base(&self) -> *mut u8 {
+        // SAFETY: `open_from` is always within `cap`, so this stays inside the
+        // mapping; it is page-aligned, as mprotect requires.
+        unsafe { self.ptr.as_ptr().add(self.open_from) }
+    }
+
+    /// Everything from the opened page to the end of what is now written.
+    ///
+    /// `seal` runs after `push` has advanced `len`, so it must close exactly
+    /// what `unseal` opened rather than recompute from the new position: a
+    /// block crossing a page boundary would otherwise leave the earlier page
+    /// writable, which also means not executable, holding code that is about
+    /// to be run.
+    fn page_span(&self) -> usize {
+        let page = 4096;
+        let end = self.len.div_ceil(page) * page;
+        (end.max(self.open_from + page) - self.open_from).min(self.cap - self.open_from)
+    }
+
     pub fn seal(&mut self) -> bool {
         if self.sealed {
             return true;
@@ -92,8 +123,8 @@ impl CodeBuf {
         // SAFETY: `ptr`/`cap` describe our own mapping.
         let r = unsafe {
             libc::mprotect(
-                self.ptr.as_ptr() as *mut libc::c_void,
-                self.cap,
+                self.page_base() as *mut libc::c_void,
+                self.page_span(),
                 libc::PROT_READ | libc::PROT_EXEC,
             )
         };
@@ -103,14 +134,15 @@ impl CodeBuf {
 
     /// Make the mapping writable again so more code can be appended.
     pub fn unseal(&mut self) -> bool {
+        self.open_from = self.len / 4096 * 4096;
         if !self.sealed {
             return true;
         }
         // SAFETY: as `seal`.
         let r = unsafe {
             libc::mprotect(
-                self.ptr.as_ptr() as *mut libc::c_void,
-                self.cap,
+                self.page_base() as *mut libc::c_void,
+                self.page_span(),
                 libc::PROT_READ | libc::PROT_WRITE,
             )
         };
