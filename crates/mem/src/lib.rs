@@ -9,6 +9,20 @@
 //!
 //! The [`pio`] module provides the separate 16-bit port I/O address space.
 
+/// Read a `BEEMU_*` debug switch from the environment once and cache it.
+///
+/// The switches guard tracing that sits in the page-fault, interrupt and
+/// string-operation paths. Calling `std::env::var` at each of those allocates
+/// a `String` and walks the environment every time, which is real time spent
+/// on a switch that cannot change while the machine runs.
+#[macro_export]
+macro_rules! debug_flag {
+    ($name:literal) => {{
+        static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *FLAG.get_or_init(|| std::env::var($name).is_ok())
+    }};
+}
+
 pub mod pio;
 
 pub use pio::{NopPioBus, Pio, PioBus, PioBusImpl};
@@ -45,18 +59,71 @@ struct MmioRegion {
     dev: Rc<RefCell<dyn Mmio>>,
 }
 
+/// Start of the region above the legacy 1 MiB hole. Below this, low MMIO
+/// (VGA text at 0xB8000, option-ROM shadow) may alias RAM, so accesses must go
+/// through the MMIO dispatch. At or above it (up to `fast_ram_end`) is pure RAM.
+const LOW_MMIO_TOP: u64 = 0x10_0000;
+
 /// Guest physical address space.
 pub struct PhysBus {
     ram: Vec<u8>,
     mmio: Vec<MmioRegion>,
+    /// Upper bound (exclusive) of the contiguous pure-RAM window that starts at
+    /// `LOW_MMIO_TOP`. Accesses in `[LOW_MMIO_TOP, fast_ram_end)` skip the MMIO
+    /// scan entirely — the hot path for kernel/decompressor code and data.
+    fast_ram_end: u64,
+    /// Optional debug watchpoint: logs writes into `[addr, addr+8)`.
+    watch: Option<u64>,
+    /// Set when the watchpoint fires; the CPU loop reads it to report the RIP of
+    /// the responsible instruction (the bus itself cannot see the CPU).
+    watch_hit: std::cell::Cell<bool>,
 }
 
 impl PhysBus {
     /// Create a bus with `ram_size` bytes of flat RAM (zero-initialized).
     pub fn new(ram_size: usize) -> Self {
+        let watch = std::env::var("BEEMU_WATCH")
+            .ok()
+            .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok());
         Self {
             ram: vec![0; ram_size],
             mmio: Vec::new(),
+            fast_ram_end: ram_size as u64,
+            watch,
+            watch_hit: std::cell::Cell::new(false),
+        }
+    }
+
+    /// Consume the "watchpoint fired since last check" flag.
+    pub fn take_watch_hit(&self) -> bool {
+        self.watch_hit.replace(false)
+    }
+
+    /// True if `[addr, addr+len)` lies wholly in the pure-RAM fast window.
+    #[inline(always)]
+    fn is_fast_ram(&self, addr: u64, len: u64) -> bool {
+        addr >= LOW_MMIO_TOP && addr + len <= self.fast_ram_end
+    }
+
+    /// Recompute the pure-RAM window after MMIO registration. Any device that
+    /// overlaps `[LOW_MMIO_TOP, ram_end)` caps the window at its base.
+    fn recompute_fast_ram(&mut self) {
+        let mut end = self.ram.len() as u64;
+        for r in &self.mmio {
+            if r.base < end && r.base + r.len > LOW_MMIO_TOP {
+                end = end.min(r.base.max(LOW_MMIO_TOP));
+            }
+        }
+        self.fast_ram_end = end;
+    }
+
+    #[inline]
+    fn note_write(&self, addr: u64, len: u64, v: u64) {
+        if let Some(w) = self.watch {
+            if addr < w + 8 && addr + len > w {
+                eprintln!("WATCH: write {len}B @ {addr:#x} = {v:#x}");
+                self.watch_hit.set(true);
+            }
         }
     }
 
@@ -64,11 +131,23 @@ impl PhysBus {
         self.ram.len()
     }
 
+    /// Borrow the whole RAM image (for snapshotting).
+    pub fn ram(&self) -> &[u8] {
+        &self.ram
+    }
+
+    /// Overwrite RAM from a snapshot image (truncated/zero-padded to fit).
+    pub fn restore_ram(&mut self, data: &[u8]) {
+        let n = data.len().min(self.ram.len());
+        self.ram[..n].copy_from_slice(&data[..n]);
+    }
+
     /// Register an MMIO device at `[base, base+len)`. Overlapping regions are
     /// resolved first-match (registration order).
     pub fn register_mmio(&mut self, base: u64, len: u64, dev: Rc<RefCell<dyn Mmio>>) {
         assert!(len > 0, "MMIO region must be non-empty");
         self.mmio.push(MmioRegion { base, len, dev });
+        self.recompute_fast_ram();
     }
 
     fn find_mmio(&self, addr: u64) -> Option<&MmioRegion> {
@@ -87,6 +166,9 @@ impl PhysBus {
 
 impl Bus for PhysBus {
     fn read8(&self, addr: u64) -> u8 {
+        if self.is_fast_ram(addr, 1) {
+            return self.ram[addr as usize];
+        }
         if let Some(r) = self.find_mmio(addr) {
             r.dev.borrow().mmio_read(addr - r.base, 1) as u8
         } else {
@@ -96,6 +178,10 @@ impl Bus for PhysBus {
     }
 
     fn read16(&self, addr: u64) -> u16 {
+        if self.is_fast_ram(addr, 2) {
+            let a = addr as usize;
+            return u16::from_le_bytes([self.ram[a], self.ram[a + 1]]);
+        }
         if let Some(r) = self.find_mmio(addr) {
             r.dev.borrow().mmio_read(addr - r.base, 2) as u16
         } else {
@@ -109,6 +195,10 @@ impl Bus for PhysBus {
     }
 
     fn read32(&self, addr: u64) -> u32 {
+        if self.is_fast_ram(addr, 4) {
+            let a = addr as usize;
+            return u32::from_le_bytes([self.ram[a], self.ram[a + 1], self.ram[a + 2], self.ram[a + 3]]);
+        }
         if let Some(r) = self.find_mmio(addr) {
             r.dev.borrow().mmio_read(addr - r.base, 4) as u32
         } else {
@@ -122,6 +212,11 @@ impl Bus for PhysBus {
     }
 
     fn write8(&mut self, addr: u64, v: u8) {
+        if self.watch.is_none() && self.is_fast_ram(addr, 1) {
+            self.ram[addr as usize] = v;
+            return;
+        }
+        self.note_write(addr, 1, v as u64);
         if let Some(r) = self.find_mmio(addr) {
             r.dev.borrow_mut().mmio_write(addr - r.base, 1, v as u64);
         } else {
@@ -131,6 +226,12 @@ impl Bus for PhysBus {
     }
 
     fn write16(&mut self, addr: u64, v: u16) {
+        if self.watch.is_none() && self.is_fast_ram(addr, 2) {
+            let a = addr as usize;
+            self.ram[a..a + 2].copy_from_slice(&v.to_le_bytes());
+            return;
+        }
+        self.note_write(addr, 2, v as u64);
         if let Some(r) = self.find_mmio(addr) {
             r.dev.borrow_mut().mmio_write(addr - r.base, 2, v as u64);
         } else {
@@ -142,6 +243,12 @@ impl Bus for PhysBus {
     }
 
     fn write32(&mut self, addr: u64, v: u32) {
+        if self.watch.is_none() && self.is_fast_ram(addr, 4) {
+            let a = addr as usize;
+            self.ram[a..a + 4].copy_from_slice(&v.to_le_bytes());
+            return;
+        }
+        self.note_write(addr, 4, v as u64);
         if let Some(r) = self.find_mmio(addr) {
             r.dev.borrow_mut().mmio_write(addr - r.base, 4, v as u64);
         } else {
@@ -153,12 +260,25 @@ impl Bus for PhysBus {
     }
 
     fn read_bytes(&self, addr: u64, dst: &mut [u8]) {
+        // A run wholly inside RAM is one copy. The CPU refills its instruction
+        // prefetch through here on every instruction, so doing it a dispatched
+        // byte at a time costs more than the page walks the prefetch saves.
+        if self.is_fast_ram(addr, dst.len() as u64) {
+            let start = addr as usize;
+            dst.copy_from_slice(&self.ram[start..start + dst.len()]);
+            return;
+        }
         for (i, b) in dst.iter_mut().enumerate() {
             *b = self.read8(addr + i as u64);
         }
     }
 
     fn write_bytes(&mut self, addr: u64, src: &[u8]) {
+        if self.is_fast_ram(addr, src.len() as u64) {
+            let start = addr as usize;
+            self.ram[start..start + src.len()].copy_from_slice(src);
+            return;
+        }
         for (i, b) in src.iter().enumerate() {
             self.write8(addr + i as u64, *b);
         }

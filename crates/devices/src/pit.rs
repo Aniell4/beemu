@@ -19,11 +19,16 @@ use crate::Pic;
 /// PIT input frequency: 1.193182 MHz.
 const PIT_FREQ: u64 = 1_193_182;
 
-/// PIT register ports.
-pub const CH0: u16 = 0x40;
-pub const CH1: u16 = 0x41;
-pub const CH2: u16 = 0x42;
-pub const MODE_CMD: u16 = 0x43;
+/// PIT register offsets within the region registered at base port 0x40.
+///
+/// [`beemu_mem::Pio`] hands devices the *offset* from their region base, not the
+/// absolute port — every other device (UART, KBC, IDE, PIC) already follows that
+/// convention. These were previously absolute (0x40-0x43), so no access from the
+/// guest ever matched and the PIT silently ignored all of its programming.
+pub const CH0: u16 = 0;
+pub const CH1: u16 = 1;
+pub const CH2: u16 = 2;
+pub const MODE_CMD: u16 = 3;
 
 /// A single PIT channel.
 struct Channel {
@@ -39,6 +44,14 @@ struct Channel {
     latch: Option<u8>,
     /// Whether the channel has been programmed (reload is valid).
     programmed: bool,
+    /// Gate input. Channels 0 and 1 are permanently gated on; channel 2's gate is
+    /// driven by bit 0 of System Control Port B (0x61).
+    gate: bool,
+    /// OUT pin state. Channel 2's OUT is readable via bit 5 of port 0x61, which is
+    /// how Linux times the PIT when calibrating the TSC.
+    output: bool,
+    /// Phase of a two-byte counter read (false = next read returns the low byte).
+    read_hi: bool,
 }
 
 impl Channel {
@@ -52,7 +65,47 @@ impl Channel {
             hi_byte: false,
             latch: None,
             programmed: false,
+            gate: true,
+            output: false,
+            read_hi: false,
         }
+    }
+
+    /// Advance this channel by `ticks` PIT cycles. Returns true if the counter
+    /// reached terminal count (channel 0 uses this to raise IRQ 0).
+    fn advance(&mut self, ticks: u64) -> bool {
+        // Mode 0 stops at terminal count (OUT latched high until reprogrammed).
+        if !self.programmed || !self.gate || (self.mode == 0 && self.output) {
+            return false;
+        }
+        let mut remaining = ticks;
+        let mut expired = false;
+        while remaining > 0 {
+            // A count value of 0 means 65536 on the 8253/8254 — the BIOS
+            // programs exactly that for the standard 18.2 Hz tick.
+            let current = if self.counter == 0 { 65536 } else { self.counter as u64 };
+            if remaining >= current {
+                remaining -= current;
+                expired = true;
+                match self.mode {
+                    // Mode 0: counting stops at terminal count and OUT stays high.
+                    0 => {
+                        self.counter = 0;
+                        self.output = true;
+                        break;
+                    }
+                    // Rate generator / square wave: reload and keep running.
+                    _ => {
+                        self.counter = self.reload;
+                        self.output = true;
+                    }
+                }
+            } else {
+                self.counter = (current - remaining) as u16;
+                remaining = 0;
+            }
+        }
+        expired
     }
 }
 
@@ -77,45 +130,50 @@ impl Pit {
     /// Advance the PIT by `elapsed_nanos` of wall-clock time. If channel 0's
     /// counter expires, IRQ 0 is raised on the PIC.
     pub fn tick(&mut self, elapsed_nanos: u64) {
-        if !self.channels[0].programmed || self.channels[0].reload == 0 {
-            return;
-        }
-
-        // Convert nanoseconds to PIT ticks (1.193182 MHz).
-        let total_pit_ticks = elapsed_nanos * PIT_FREQ / 1_000_000_000 + self.frac;
-        self.frac = elapsed_nanos * PIT_FREQ % 1_000_000_000;
-
+        // Convert nanoseconds to PIT ticks (1.193182 MHz), carrying the remainder
+        // so the average rate is correct regardless of how often tick() is called.
+        let scaled = elapsed_nanos * PIT_FREQ + self.frac;
+        let total_pit_ticks = scaled / 1_000_000_000;
+        self.frac = scaled % 1_000_000_000;
         if total_pit_ticks == 0 {
             return;
         }
 
-        // Decrement channel 0's counter. In mode 2/3, it reloads on terminal
-        // count and raises IRQ 0.
-        let reload = self.channels[0].reload as u64;
-        if reload == 0 {
-            return;
+        // Channel 0 drives IRQ 0.
+        if self.channels[0].advance(total_pit_ticks) {
+            self.pic.borrow_mut().raise(0);
         }
-        let mut remaining = total_pit_ticks;
-        while remaining > 0 {
-            let current = self.channels[0].counter as u64;
-            if remaining >= current {
-                // Counter expires: reload and raise IRQ.
-                remaining -= current;
-                self.channels[0].counter = self.channels[0].reload;
-                match self.channels[0].mode {
-                    2 | 3 => {
-                        self.pic.borrow_mut().raise(0);
-                    }
-                    _ => {
-                        // Mode 0: raise IRQ once on terminal count.
-                        self.pic.borrow_mut().raise(0);
-                    }
-                }
-            } else {
-                self.channels[0].counter -= remaining as u16;
-                remaining = 0;
-            }
+        // Channel 2 has no interrupt line; its OUT pin is read via port 0x61.
+        // Linux polls it to calibrate the TSC, so it must actually count.
+        self.channels[2].advance(total_pit_ticks);
+    }
+
+    /// (programmed, reload, counter, mode) for channel 0 — diagnostics only.
+    pub fn debug_channel0(&self) -> (bool, u16, u16, u8) {
+        let c = &self.channels[0];
+        (c.programmed, c.reload, c.counter, c.mode)
+    }
+
+    /// (programmed, reload, counter, mode, gate) for channel 2 — diagnostics only.
+    pub fn debug_channel2(&self) -> (bool, u16, u16, u8, bool) {
+        let c = &self.channels[2];
+        (c.programmed, c.reload, c.counter, c.mode, c.gate)
+    }
+
+    /// Channel 2 OUT pin, exposed through bit 5 of System Control Port B (0x61).
+    pub fn channel2_output(&self) -> bool {
+        self.channels[2].output
+    }
+
+    /// Set channel 2's gate (bit 0 of port 0x61). Enabling the gate restarts the
+    /// count from the programmed reload value and drives OUT low.
+    pub fn set_channel2_gate(&mut self, on: bool) {
+        let ch = &mut self.channels[2];
+        if on && !ch.gate {
+            ch.counter = ch.reload;
+            ch.output = false;
         }
+        ch.gate = on;
     }
 }
 
@@ -127,13 +185,24 @@ impl Pio for Pit {
             CH2 => 2,
             _ => return 0,
         };
-        // Read latched value if available, otherwise read counter.
-        if let Some(latched) = self.channels[ch].latch {
-            // After reading the latched byte, clear it (simplified: single-byte latch).
+        // A latched byte (from a counter-latch command) is consumed first.
+        if let Some(latched) = self.channels[ch].latch.take() {
             return latched as u64;
         }
-        // Simplified: return the current counter value's low byte.
-        (self.channels[ch].counter & 0xFF) as u64
+        let value = self.channels[ch].counter;
+        match self.channels[ch].access {
+            // Low byte only / high byte only.
+            1 => (value & 0xFF) as u64,
+            2 => (value >> 8) as u64,
+            // Access mode 3: low byte then high byte on successive reads. Reading
+            // only the low byte (as before) made 16-bit counter reads meaningless,
+            // so timing loops that poll the counter never made progress.
+            _ => {
+                let hi = self.channels[ch].read_hi;
+                self.channels[ch].read_hi = !hi;
+                if hi { (value >> 8) as u64 } else { (value & 0xFF) as u64 }
+            }
+        }
     }
 
     fn pio_write(&mut self, port: u16, _len: u8, val: u64) {
@@ -234,6 +303,20 @@ mod tests {
         assert_eq!(pit.channels[0].reload, 1000);
         assert_eq!(pit.channels[0].counter, 1000);
         assert_eq!(pit.channels[0].mode, 2);
+    }
+
+    #[test]
+    fn reload_zero_counts_full_65536() {
+        // Count 0 = 65536 on the 8253/8254 — the BIOS's standard 18.2 Hz
+        // tick is programmed exactly this way. It used to be treated as
+        // "channel off", freezing every BIOS-tick-based delay loop.
+        let (mut pit, pic) = make_pit();
+        program_ch0(&mut pit, 0);
+        // 65536 PIT cycles ≈ 54.925 ms. Half that must not fire.
+        pit.tick(27_000_000);
+        assert_eq!(pic.borrow().irr & 1, 0, "no IRQ0 before 65536 cycles");
+        pit.tick(28_000_000);
+        assert_eq!(pic.borrow().irr & 1, 1, "IRQ0 after a full 65536-cycle period");
     }
 
     #[test]

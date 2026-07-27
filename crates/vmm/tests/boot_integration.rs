@@ -448,9 +448,16 @@ fn paging_64bit_2mb_and_4kb() {
     assert!(r.is_ok(), "CPU error: {:?}", r.err());
 
     assert!(cpu.regs.long_mode_active(), "should be in 64-bit long mode");
-    // Diagnostic: verify page tables are intact
-    assert_eq!(bus_read64(&bus, pml4), pdp | 0x01, "PML4[0] should be intact");
-    assert_eq!(bus_read64(&bus, pd + 2 * 8), pt | 0x01, "PD[2] -> PT should be intact");
+    // Diagnostic: verify page tables are intact. The walker sets the
+    // architectural Accessed/Dirty bits (0x20/0x40), so mask those out.
+    assert_eq!(bus_read64(&bus, pml4) & !0x60, pdp | 0x01, "PML4[0] should be intact");
+    assert_eq!(bus_read64(&bus, pd + 2 * 8) & !0x60, pt | 0x01, "PD[2] -> PT should be intact");
+    assert_ne!(bus_read64(&bus, pml4) & 0x20, 0, "walker must set the Accessed bit");
+    // The MOV to 0x180000 went through the 2MB leaf at PD[0]: Dirty must be
+    // set there. The 4KB leaf at PT[0] was only read: Accessed, not Dirty.
+    assert_ne!(bus_read64(&bus, pd) & 0x40, 0, "write walk must set Dirty on the 2MB leaf");
+    assert_ne!(bus_read64(&bus, pt) & 0x20, 0, "read walk must set Accessed on the 4KB leaf");
+    assert_eq!(bus_read64(&bus, pt) & 0x40, 0, "read-only page must stay clean");
     // The write went to phys 0x180000 via 2MB identity page; the read from
     // linear 0x400000 maps to phys 0x180000 via the 4KB page.
     assert_eq!(bus.read32(0x180000), 0xCAFEBABE, "physical 0x180000 should have low 32 bits of written value");

@@ -38,6 +38,11 @@ pub struct Modrm16Full {
     /// ModR/M via `decode_modrm_auto`). When `Some`, this is used instead of
     /// `base_hi`/`base_lo`/`disp` for memory access.
     pub eff_addr32: Option<u64>,
+    /// RIP-relative displacement (64-bit mode, mod=00 rm=101). Resolved lazily
+    /// as `RIP + disp` at *access* time, because RIP-relative is relative to the
+    /// end of the whole instruction — including any immediate fetched after the
+    /// ModR/M. Pre-computing at decode time would be short by the immediate size.
+    pub rip_rel_disp: Option<i32>,
 }
 
 impl Modrm16Full {
@@ -58,6 +63,7 @@ impl Modrm16Full {
                 base_lo: Reg::None,
                 disp: 0,
                 eff_addr32: None,
+                rip_rel_disp: None,
             };
         }
 
@@ -102,6 +108,7 @@ impl Modrm16Full {
             base_lo: pair.1,
             disp,
             eff_addr32: None,
+            rip_rel_disp: None,
         }
     }
 
@@ -162,8 +169,12 @@ impl Modrm32Full {
     pub fn decode(
         modrm: u8,
         sib_byte: Option<u8>,
+        rex: u8,
         mut fetch_disp: impl FnMut() -> u8,
     ) -> Modrm32Full {
+        // REX.B (bit 0) extends base / rm; REX.X (bit 1) extends the SIB index.
+        let rex_b = (rex & 0x01) << 3;
+        let rex_x = (rex & 0x02) << 2;
         let mod_field = modrm >> 6;
         let reg = (modrm >> 3) & 7;
         let rm = modrm & 7;
@@ -192,8 +203,9 @@ impl Modrm32Full {
             let index = (sib >> 3) & 7;
             let base = sib & 7;
 
-            // SIB index=100 (ESP) means no index.
-            let index_reg = if index == 4 { None } else { Some(index) };
+            // SIB index=100 (ESP) means no index — but only without REX.X;
+            // with REX.X set, index 0b1100 = r12 is a valid index register.
+            let index_reg = if index == 4 && rex_x == 0 { None } else { Some(index | rex_x) };
 
             // SIB base=101 with mod=00: base is a disp32 (no register base).
             // With mod=01 or mod=10: base is EBP (5) + displacement.
@@ -203,7 +215,7 @@ impl Modrm32Full {
                 // No EBP base, so default segment is DS.
                 (None, d, 3u8)
             } else {
-                let base_reg = Some(base);
+                let base_reg = Some(base | rex_b);
                 // Default segment: SS if base is EBP (5) or ESP (4).
                 let seg = if base == 5 || base == 4 { 2u8 } else { 3u8 };
                 let d = match mod_field {
@@ -262,7 +274,7 @@ impl Modrm32Full {
             rm_reg: 0,
             seg,
             has_sib: false,
-            base: Some(rm),
+            base: Some(rm | rex_b),
             index: None,
             scale: 0,
             disp,
@@ -270,16 +282,18 @@ impl Modrm32Full {
         }
     }
 
-    /// Compute the 32-bit effective address from the current register values.
-    pub fn effective_addr(&self, regs: &[u32; 8]) -> u32 {
-        let mut addr: i64 = self.disp as i64;
+    /// Compute the effective address from the current 64-bit register file.
+    /// `base`/`index` are already REX-extended (0-15). The result wraps to 64
+    /// bits; callers mask to 32 bits outside long mode.
+    pub fn effective_addr(&self, regs: &[u64; 16]) -> u64 {
+        let mut addr: i128 = self.disp as i128;
         if let Some(b) = self.base {
-            addr += regs[b as usize] as i64;
+            addr += regs[b as usize] as i128;
         }
         if let Some(i) = self.index {
-            addr += (regs[i as usize] as i64) << self.scale;
+            addr += (regs[i as usize] as i128) << self.scale;
         }
-        addr as u32
+        addr as u64
     }
 }
 
@@ -349,7 +363,7 @@ mod tests {
     fn decode32_with(modrm: u8, sib: Option<u8>, disps: &[u8]) -> Modrm32Full {
         let mut i = 0;
         let sib_byte = sib;
-        Modrm32Full::decode(modrm, sib_byte, || {
+        Modrm32Full::decode(modrm, sib_byte, 0, || {
             let b = disps[i];
             i += 1;
             b

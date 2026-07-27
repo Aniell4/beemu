@@ -25,8 +25,14 @@ pub trait Pio {
 pub trait PioBus {
     fn pio_read8(&mut self, port: u16) -> u8;
     fn pio_read16(&mut self, port: u16) -> u16;
+    /// 32-bit port read (`inl`). Real hardware has registers that are only
+    /// meaningful as a whole dword — PCI's config-address register is the
+    /// obvious one — so splitting these into narrower accesses corrupts them.
+    fn pio_read32(&mut self, port: u16) -> u32;
     fn pio_write8(&mut self, port: u16, v: u8);
     fn pio_write16(&mut self, port: u16, v: u16);
+    /// 32-bit port write (`outl`). See [`PioBus::pio_read32`].
+    fn pio_write32(&mut self, port: u16, v: u32);
 }
 
 struct PioRegion {
@@ -38,24 +44,45 @@ struct PioRegion {
 /// Port I/O address space dispatcher.
 pub struct PioBusImpl {
     regions: Vec<PioRegion>,
+    /// Port number to registered region, or `NO_REGION`. A PIO disk transfer
+    /// moves a sector two bytes at a time, so this lookup is on the hottest
+    /// path the machine has — a scan of the region list per access showed up
+    /// as real time spent reading a disc.
+    by_port: Box<[u16; 0x10000]>,
 }
+
+/// Marker for a port with nothing registered.
+const NO_REGION: u16 = u16::MAX;
 
 impl PioBusImpl {
     pub fn new() -> Self {
-        Self { regions: Vec::new() }
+        Self {
+            regions: Vec::new(),
+            by_port: vec![NO_REGION; 0x10000].into_boxed_slice().try_into().unwrap(),
+        }
     }
 
     /// Register a device at `[base, base+len)`. Overlapping regions resolve
     /// first-match (registration order).
     pub fn register(&mut self, base: u16, len: u16, dev: Rc<RefCell<dyn Pio>>) {
         assert!(len > 0, "PIO region must be non-empty");
+        let idx = u16::try_from(self.regions.len()).expect("too many PIO regions");
+        assert!(idx != NO_REGION, "too many PIO regions");
+        for port in base..base.saturating_add(len) {
+            // First registration wins, matching the documented resolution
+            // order for overlapping regions.
+            if self.by_port[port as usize] == NO_REGION {
+                self.by_port[port as usize] = idx;
+            }
+        }
         self.regions.push(PioRegion { base, len, dev });
     }
 
     fn find(&self, port: u16) -> Option<&PioRegion> {
-        self.regions
-            .iter()
-            .find(|r| port >= r.base && port < r.base + r.len)
+        match self.by_port[port as usize] {
+            NO_REGION => None,
+            idx => Some(&self.regions[idx as usize]),
+        }
     }
 }
 
@@ -104,6 +131,34 @@ impl PioBus for PioBusImpl {
             }
         }
     }
+
+    fn pio_read32(&mut self, port: u16) -> u32 {
+        match self.find(port) {
+            // Hand the device the whole dword when its region covers it: a
+            // register like PCI's config address only behaves correctly when
+            // written and read as one 32-bit access.
+            Some(r) if r.len - (port - r.base) >= 4 => {
+                r.dev.borrow_mut().pio_read(port - r.base, 4) as u32
+            }
+            _ => {
+                let lo = self.pio_read16(port) as u32;
+                let hi = self.pio_read16(port.wrapping_add(2)) as u32;
+                (hi << 16) | lo
+            }
+        }
+    }
+
+    fn pio_write32(&mut self, port: u16, v: u32) {
+        match self.find(port) {
+            Some(r) if r.len - (port - r.base) >= 4 => {
+                r.dev.borrow_mut().pio_write(port - r.base, 4, v as u64);
+            }
+            _ => {
+                self.pio_write16(port, v as u16);
+                self.pio_write16(port.wrapping_add(2), (v >> 16) as u16);
+            }
+        }
+    }
 }
 
 /// A no-op PioBus for tests that don't exercise port I/O.
@@ -116,8 +171,12 @@ impl PioBus for NopPioBus {
     fn pio_read16(&mut self, _port: u16) -> u16 {
         0xFFFF
     }
+    fn pio_read32(&mut self, _port: u16) -> u32 {
+        0xFFFF_FFFF
+    }
     fn pio_write8(&mut self, _port: u16, _v: u8) {}
     fn pio_write16(&mut self, _port: u16, _v: u16) {}
+    fn pio_write32(&mut self, _port: u16, _v: u32) {}
 }
 
 #[cfg(test)]
@@ -144,6 +203,30 @@ mod tests {
         bus.register(0x3F8, 8, dev);
         bus.pio_write8(0x3F8, 0x42);
         assert_eq!(bus.pio_read8(0x3F8), 0x42);
+    }
+
+    /// A region covers exactly the ports it registered and nothing beyond.
+    #[test]
+    fn region_lookup_is_bounded_to_its_ports() {
+        let mut bus = PioBusImpl::new();
+        let dev: Rc<RefCell<dyn Pio>> = Rc::new(RefCell::new(EchoDev { last: 0 }));
+        bus.register(0x1F0, 8, dev);
+        bus.pio_write8(0x1F7, 0x42);
+        assert_eq!(bus.pio_read8(0x1F7), 0x42, "last port of the region");
+        assert_eq!(bus.pio_read8(0x1F8), 0xFF, "one past the region is unmapped");
+        assert_eq!(bus.pio_read8(0x1EF), 0xFF, "one before it is unmapped");
+    }
+
+    /// Overlapping registrations resolve to the first one, as documented.
+    #[test]
+    fn overlapping_regions_resolve_to_the_first() {
+        let mut bus = PioBusImpl::new();
+        let first: Rc<RefCell<dyn Pio>> = Rc::new(RefCell::new(EchoDev { last: 0x11 }));
+        let second: Rc<RefCell<dyn Pio>> = Rc::new(RefCell::new(EchoDev { last: 0x22 }));
+        bus.register(0x60, 1, first);
+        bus.register(0x60, 4, second);
+        assert_eq!(bus.pio_read8(0x60), 0x11);
+        assert_eq!(bus.pio_read8(0x61), 0x22, "ports the first did not claim");
     }
 
     #[test]

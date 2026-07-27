@@ -9,6 +9,7 @@ pub mod interpreter;
 pub mod mmu;
 pub mod modrm;
 pub mod regs;
+pub mod x87;
 
 pub use backend::{BiosHandler, CpuBackend, CpuError, StopReason};
 pub use backend::{

@@ -144,10 +144,21 @@ impl Default for PciHostBridge {
     }
 }
 
+/// Offset of the config-address register within the host bridge's port
+/// region (the region is based at 0xCF8, so this is port 0xCF8).
+pub const CONFIG_ADDRESS: u16 = 0;
+/// Offset of the config-data register (port 0xCFC).
+pub const CONFIG_DATA: u16 = 4;
+
 impl Pio for PciHostBridge {
+    // The PIO bus addresses devices by offset within their region, so these
+    // match 0-7 (a single 0xCF8-0xCFF region) rather than absolute ports.
+    // Matching absolute ports here meant nothing ever matched and config
+    // space read back as zero — which Linux reports as
+    // "PCI: Fatal: No config space access function found".
     fn pio_read(&mut self, port: u16, len: u8) -> u64 {
         match port {
-            0xCF8 => {
+            CONFIG_ADDRESS..=3 => {
                 // Config address register (32-bit read).
                 // For byte/word reads, return the appropriate slice.
                 let raw = self.config_addr.raw;
@@ -158,11 +169,11 @@ impl Pio for PciHostBridge {
                     _ => 0,
                 }
             }
-            0xCFC..=0xCFF => {
-                // Config data register. The port offset within 0xCFC-0xCFF
+            CONFIG_DATA..=7 => {
+                // Config data register. The offset within the data register
                 // selects which byte(s) of the dword to read.
                 let dword = self.config_dword_read();
-                let byte_offset = (port - 0xCFC) as u32;
+                let byte_offset = (port - CONFIG_DATA) as u32;
                 match len {
                     1 => ((dword >> (byte_offset * 8)) & 0xFF) as u64,
                     2 => ((dword >> (byte_offset * 8)) & 0xFFFF) as u64,
@@ -184,13 +195,13 @@ impl Pio for PciHostBridge {
 
     fn pio_write(&mut self, port: u16, _len: u8, val: u64) {
         match port {
-            0xCF8 => {
+            CONFIG_ADDRESS..=3 => {
                 // Config address register: always a 32-bit write in practice.
                 self.config_addr.raw = val as u32;
             }
-            0xCFC..=0xCFF => {
+            CONFIG_DATA..=7 => {
                 // Config data register.
-                let byte_offset = (port - 0xCFC) as u32;
+                let byte_offset = (port - CONFIG_DATA) as u32;
                 if byte_offset == 0 && _len == 4 {
                     self.config_dword_write(val as u32);
                 } else {
@@ -271,6 +282,102 @@ impl Default for IntelHostBridge {
     }
 }
 
+/// PIIX-compatible IDE controller (00:01.1), the PCI face of the drive that
+/// answers at the legacy ports.
+///
+/// The controller itself lives at the fixed ISA ports (0x1F0/0x3F6), but Linux
+/// only probes those once a PCI function claims the IDE class — without an
+/// entry here the disk exists for BIOS calls and is invisible to the kernel,
+/// so a distribution that boots from it cannot find its own media.
+/// Programming interface 0x80 marks both channels as legacy-mode ISA and
+/// bus-master capable, which is what real PIIX parts report.
+pub struct PiixIdeController {
+    bdf: u32,
+    config_space: [u8; 256],
+}
+
+/// IDE timing register for the primary channel (0x40-0x41). The secondary
+/// channel's sits at 0x42-0x43, and slave timing (SIDETIM) at 0x44.
+pub const PIIX_IDETIM: u8 = 0x40;
+/// Bit 15 of an IDETIM word: "this channel is wired up". Drivers read it
+/// before touching the legacy ports and skip the channel entirely when it is
+/// clear, so the power-on value of zero means a channel stays invisible until
+/// firmware enables it.
+pub const PIIX_IDETIM_CHANNEL_ENABLE: u32 = 0x8000_8000;
+
+impl PiixIdeController {
+    pub fn new() -> Self {
+        let mut cs = [0u8; 256];
+        cs[0..2].copy_from_slice(&0x8086u16.to_le_bytes()); // Intel
+        cs[2..4].copy_from_slice(&0x7010u16.to_le_bytes()); // PIIX3 IDE
+        // Command: I/O space enabled + bus master.
+        cs[0x04] = 0x05;
+        cs[0x08] = 0x00; // Revision
+        cs[0x09] = 0x80; // Prog IF: legacy-mode channels, bus master capable
+        cs[0x0A] = 0x01; // Sub-class: IDE
+        cs[0x0B] = 0x01; // Base class: mass storage
+        cs[0x0E] = 0x00; // Header type 0
+        // In legacy mode the channel BARs read as zero and the fixed ISA
+        // ports are used instead; only the bus-master BAR is meaningful.
+        cs[0x20..0x24].copy_from_slice(&0x0000_C001u32.to_le_bytes());
+        cs[0x3C] = 14; // Interrupt line: IRQ 14 (primary channel)
+        cs[0x3D] = 0x01; // Interrupt pin A
+        Self {
+            // 00:01.0 — function 0 of its own device. Enumeration only probes
+            // functions 1-7 when function 0 answers and marks itself
+            // multi-function, so a lone .1 function is never discovered.
+            bdf: 1 << 11,
+            config_space: cs,
+        }
+    }
+}
+
+impl Default for PiixIdeController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PciDevice for PiixIdeController {
+    fn config_read(&self, offset: u8) -> u32 {
+        let o = offset as usize;
+        if o + 4 <= self.config_space.len() {
+            u32::from_le_bytes([
+                self.config_space[o],
+                self.config_space[o + 1],
+                self.config_space[o + 2],
+                self.config_space[o + 3],
+            ])
+        } else {
+            0xFFFFFFFF
+        }
+    }
+
+    fn config_write(&mut self, offset: u8, val: u32) {
+        // Identity and class are read-only; the command register and the
+        // bus-master BAR are the only fields software may change.
+        let o = offset as usize;
+        match o {
+            0x04 => self.config_space[0x04] = (val & 0x07) as u8,
+            0x20 => self.config_space[0x20..0x24]
+                .copy_from_slice(&((val & 0xFFF0) | 1).to_le_bytes()),
+            // IDETIM0/IDETIM1 (channel enable plus PIO timing) and SIDETIM.
+            // The timing fields do not change how fast we answer, but the
+            // enable bits are read back by drivers, so they must persist.
+            0x40 | 0x44 => self.config_space[o..o + 4].copy_from_slice(&val.to_le_bytes()),
+            _ => {}
+        }
+    }
+
+    fn bdf(&self) -> u32 {
+        self.bdf
+    }
+
+    fn name(&self) -> &str {
+        "PIIX IDE controller"
+    }
+}
+
 impl PciDevice for IntelHostBridge {
     fn config_read(&self, offset: u8) -> u32 {
         let o = offset as usize;
@@ -344,9 +451,9 @@ mod tests {
 
         // Select bus=0, device=0, function=0, reg=0x00 (vendor/device ID)
         let addr = 0x8000_0000u32;
-        hb.pio_write(0xCF8, 4, addr as u64);
+        hb.pio_write(CONFIG_ADDRESS, 4, addr as u64);
 
-        let val = hb.pio_read(0xCFC, 4);
+        let val = hb.pio_read(CONFIG_DATA, 4);
         let vendor = val as u16;
         let device = (val >> 16) as u16;
         assert_eq!(vendor, 0x8086, "vendor should be Intel");
@@ -360,8 +467,8 @@ mod tests {
 
         // Read at offset 0x08: revision + class code
         let addr = 0x80000000u32 | 0x08;
-        hb.pio_write(0xCF8, 4, addr as u64);
-        let val = hb.pio_read(0xCFC, 4);
+        hb.pio_write(CONFIG_ADDRESS, 4, addr as u64);
+        let val = hb.pio_read(CONFIG_DATA, 4);
         let rev = (val & 0xFF) as u8;
         let class = (val >> 8) & 0xFFFFFF;
         assert_eq!(rev, 0x00);
@@ -375,8 +482,8 @@ mod tests {
 
         // Select device 5 (not present)
         let addr = 0x8000_A000u32;
-        hb.pio_write(0xCF8, 4, addr as u64);
-        let val = hb.pio_read(0xCFC, 4);
+        hb.pio_write(CONFIG_ADDRESS, 4, addr as u64);
+        let val = hb.pio_read(CONFIG_DATA, 4);
         assert_eq!(val, 0xFFFFFFFF, "unmapped BDF should return all-1s");
     }
 
@@ -386,8 +493,8 @@ mod tests {
         hb.register(Box::new(IntelHostBridge::new()));
 
         // Write address without enable bit
-        hb.pio_write(0xCF8, 4, 0x00000000);
-        let val = hb.pio_read(0xCFC, 4);
+        hb.pio_write(CONFIG_ADDRESS, 4, 0x00000000);
+        let val = hb.pio_read(CONFIG_DATA, 4);
         assert_eq!(val, 0xFFFFFFFF);
     }
 
@@ -398,9 +505,9 @@ mod tests {
 
         // Read vendor ID byte at offset 0xCFC (low byte = 0x86)
         let addr = 0x80000000u32;
-        hb.pio_write(0xCF8, 4, addr as u64);
-        let lo = hb.pio_read(0xCFC, 1);
-        let hi = hb.pio_read(0xCFD, 1);
+        hb.pio_write(CONFIG_ADDRESS, 4, addr as u64);
+        let lo = hb.pio_read(CONFIG_DATA, 1);
+        let hi = hb.pio_read(CONFIG_DATA + 1, 1);
         assert_eq!(lo, 0x86);
         assert_eq!(hi, 0x80);
     }
@@ -412,11 +519,11 @@ mod tests {
 
         // Write 0x12345678 to BAR0 (offset 0x10)
         let addr = 0x80000000u32 | 0x10;
-        hb.pio_write(0xCF8, 4, addr as u64);
-        hb.pio_write(0xCFC, 4, 0x12345678);
+        hb.pio_write(CONFIG_ADDRESS, 4, addr as u64);
+        hb.pio_write(CONFIG_DATA, 4, 0x12345678);
 
         // Read it back
-        let val = hb.pio_read(0xCFC, 4);
+        let val = hb.pio_read(CONFIG_DATA, 4);
         assert_eq!(val, 0x12345678);
     }
 
@@ -429,14 +536,77 @@ mod tests {
 
         // Read device 0
         let addr0 = 0x8000_0000u32;
-        hb.pio_write(0xCF8, 4, addr0 as u64);
-        let v0 = hb.pio_read(0xCFC, 4);
+        hb.pio_write(CONFIG_ADDRESS, 4, addr0 as u64);
+        let v0 = hb.pio_read(CONFIG_DATA, 4);
         assert_eq!(v0 as u16, 0x8086);
 
         // Read device 1
         let addr1 = 0x8000_0800u32;
-        hb.pio_write(0xCF8, 4, addr1 as u64);
-        let v1 = hb.pio_read(0xCFC, 4);
+        hb.pio_write(CONFIG_ADDRESS, 4, addr1 as u64);
+        let v1 = hb.pio_read(CONFIG_DATA, 4);
         assert_eq!(v1 as u16, 0x8086);
+    }
+}
+
+#[cfg(test)]
+mod bus_tests {
+    use super::*;
+    use beemu_mem::{PioBus, PioBusImpl};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// Reproduce Linux's `pci_check_type1()` through the real port bus: write
+    /// 0x01 to 0xCFB, save 0xCF8, write the enable bit, and read it back. If
+    /// the read-back differs the kernel concludes the machine has no PCI at
+    /// all ("No config space access function found") and never enumerates a
+    /// single device.
+    #[test]
+    fn linux_conf1_probe_sequence_round_trips() {
+        let mut hb = PciHostBridge::new();
+        hb.register(Box::new(IntelHostBridge::new()));
+        let hb = Rc::new(RefCell::new(hb));
+        let mut bus = PioBusImpl::new();
+        bus.register(0xCF8, 8, hb);
+
+        bus.pio_write8(0xCFB, 0x01);
+        let saved = bus.pio_read32(0xCF8);
+        bus.pio_write32(0xCF8, 0x8000_0000);
+        assert_eq!(
+            bus.pio_read32(0xCF8),
+            0x8000_0000,
+            "CONFIG_ADDRESS must read back what was written"
+        );
+        bus.pio_write32(0xCF8, saved);
+
+        // And a real config read: vendor/device of 00:00.0.
+        bus.pio_write32(0xCF8, 0x8000_0000);
+        let id = bus.pio_read32(0xCFC);
+        assert_eq!(id & 0xFFFF, 0x8086, "vendor ID must be readable through the bus");
+    }
+
+    /// The PIIX IDE driver decides whether a channel exists by reading bit 7
+    /// of config byte 0x41 (primary) and 0x43 (secondary) — the top bit of
+    /// each IDETIM word. A channel that reads back zero is skipped before any
+    /// port is touched, which looks exactly like a machine with no disk.
+    #[test]
+    fn piix_idetim_channel_enable_bits_are_byte_readable() {
+        let mut hb = PciHostBridge::new();
+        hb.register(Box::new(PiixIdeController::new()));
+        let hb = Rc::new(RefCell::new(hb));
+        let mut bus = PioBusImpl::new();
+        bus.register(0xCF8, 8, hb);
+
+        // 00:01.0, register 0x40. Byte 0x41 is data-port offset 1.
+        let addr = 0x8000_0000u32 | (1 << 11) | PIIX_IDETIM as u32;
+        bus.pio_write32(0xCF8, addr);
+        assert_eq!(bus.pio_read8(0xCFD) & 0x80, 0, "channels power up disabled");
+
+        bus.pio_write32(0xCF8, addr);
+        bus.pio_write32(0xCFC, PIIX_IDETIM_CHANNEL_ENABLE);
+
+        bus.pio_write32(0xCF8, addr);
+        assert_eq!(bus.pio_read8(0xCFD) & 0x80, 0x80, "primary channel enabled");
+        bus.pio_write32(0xCF8, addr);
+        assert_eq!(bus.pio_read8(0xCFF) & 0x80, 0x80, "secondary channel enabled");
     }
 }

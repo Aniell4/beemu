@@ -153,15 +153,74 @@ impl BiosHandler for BiosServices {
         _pio: &mut dyn PioBus,
         regs: &mut Regs,
     ) -> bool {
-        match n {
+        let handled = match n {
             0x10 => handle_int10(self, regs),
             0x11 => handle_int11(self, regs),
             0x12 => handle_int12(self, regs),
             0x13 => handle_int13(self, bus, regs),
             0x15 => handle_int15(self, bus, regs),
             0x16 => handle_int16(self, regs),
+            // Hardware vectors are only serviced from inside our ROM stubs
+            // (the `int n` the stub itself executes, cs=F000). A delivery or
+            // reflection anywhere else must vector through the guest's own
+            // IVT/IDT — the guest may have hooked the vector (ISOLINUX's PM
+            // IRQ reflectors), and in protected mode vector 8 isn't even
+            // IRQ0. Swallowing those here froze every guest-side clock.
+            _ if regs.seg.cs == 0xF000 && !regs.protected_mode() => {
+                return self.handle_hw_int(n, bus, regs)
+            }
+            _ => return false,
+        };
+        // Result-flag writeback for calls that arrive through the ROM stubs.
+        // A caller that simulates INT with pushf + far-call through the IVT
+        // (e.g. ISOLINUX's bounce thunks) lands on the stub's own `int n`
+        // instruction; the stub then ends with IRET, which pops the CALLER's
+        // pushed flags — losing the CF/ZF results the service just set. Real
+        // BIOSes patch the flags image inside the stack frame; do the same.
+        // Only status flags are copied — IF/TF must stay the caller's.
+        if handled && !regs.protected_mode() && regs.seg.cs == 0xF000
+            && regs.rip == (n as u64) * 4 + 2
+        {
+            const STATUS_FLAGS: u16 = 0x08D5; // CF|PF|AF|ZF|SF|OF
+            let frame_flags_addr = (regs.seg.ss as u64) * 16 + (regs.gpr16(4) as u64 + 4);
+            let old = bus.read8(frame_flags_addr) as u16
+                | ((bus.read8(frame_flags_addr + 1) as u16) << 8);
+            let new = (old & !STATUS_FLAGS) | (regs.rflags as u16 & STATUS_FLAGS);
+            bus.write8(frame_flags_addr, new as u8);
+            bus.write8(frame_flags_addr + 1, (new >> 8) as u8);
+        }
+        handled
+    }
+}
+
+impl BiosServices {
+    /// Hardware-interrupt vectors (PIC base 0x08 + IRQ). These restore the
+    /// interrupted context's flags on IRET, so no result-flag writeback.
+    fn handle_hw_int(&mut self, n: u8, bus: &mut dyn Bus, _regs: &mut Regs) -> bool {
+        match n {
             // Hardware interrupts (PIC vector base 0x08 + IRQ number).
             0x08 => {
+                // Timer tick (IRQ0). A real BIOS increments the 32-bit tick count
+                // in the BIOS data area at 0040:006C (physical 0x46C) ~18.2×/sec,
+                // rolling over after ~24h and bumping the overflow flag at 0x470.
+                // Boot code that spins on this counter for its delays (e.g.
+                // syslinux/ldlinux.c32) hangs forever if it never advances.
+                let tick = u32::from_le_bytes([
+                    bus.read8(0x46C),
+                    bus.read8(0x46D),
+                    bus.read8(0x46E),
+                    bus.read8(0x46F),
+                ])
+                .wrapping_add(1);
+                let (tick, rollover) = if tick >= 0x0018_00B0 { (0, true) } else { (tick, false) };
+                let b = tick.to_le_bytes();
+                bus.write8(0x46C, b[0]);
+                bus.write8(0x46D, b[1]);
+                bus.write8(0x46E, b[2]);
+                bus.write8(0x46F, b[3]);
+                if rollover {
+                    bus.write8(0x470, bus.read8(0x470).wrapping_add(1));
+                }
                 use beemu_devices::pic::PIC_EOI;
                 use beemu_mem::Pio;
                 self.pic.borrow_mut().pio_write(0, 1, PIC_EOI as u64);
@@ -239,7 +298,11 @@ fn handle_int10(svc: &BiosServices, regs: &mut Regs) -> bool {
 fn handle_int16(svc: &BiosServices, regs: &mut Regs) -> bool {
     let ah = regs.gpr8(4); // AH
     match ah {
-        0x00 => {
+        // 0x10 is the enhanced (101/102-key) read — same behavior as 0x00
+        // for our XT-scancode keyboard. Leaving it unimplemented is not an
+        // option: callers (e.g. syslinux's bios_getchar) interpret whatever
+        // is left in AX as a keystroke, producing phantom keys.
+        0x00 | 0x10 => {
             // Read keystroke (blocking). Pop a scancode from the KBC; if none
             // available, rewind IP by 2 (the size of `INT 0x16`) to retry.
             // The run loop will process host events between retries, eventually
@@ -261,7 +324,9 @@ fn handle_int16(svc: &BiosServices, regs: &mut Regs) -> bool {
             }
             true
         }
-        0x01 => {
+        // 0x11 is the enhanced check — same as 0x01 here. syslinux's
+        // bios_pollchar relies on ZF=1 meaning "no key pending".
+        0x01 | 0x11 => {
             // Check keystroke (non-blocking). If available, ZF=0 and AX=key
             // (not removed). If not, ZF=1.
             let kbc = svc.kbc.borrow();
@@ -283,6 +348,12 @@ fn handle_int16(svc: &BiosServices, regs: &mut Regs) -> bool {
                 use beemu_cpu::regs::ZF;
                 regs.set_flag(ZF, true);
             }
+            true
+        }
+        0x02 | 0x12 => {
+            // Get shift flags (0x12 = extended). No modifier keys are held.
+            // Must be explicit: junk in AH reads as Alt/Ctrl held down.
+            regs.set_gpr16(0, 0);
             true
         }
         _ => true, // Acknowledge unknown INT 16h functions.
@@ -710,5 +781,67 @@ fn handle_int13(svc: &BiosServices, bus: &mut dyn Bus, regs: &mut Regs) -> bool 
             regs.set_gpr8(4, 0x01); // invalid command
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use beemu_devices::kbc::Kbc8042;
+    use beemu_devices::pic::Pic;
+    use beemu_gpu::VgaText;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// A bounce caller (pushf + far call through the IVT) has an
+    /// [ip][cs][flags] frame on the stack when the ROM stub's `int 0x16` is
+    /// intercepted; the stub returns with IRET, which pops that frame's flags.
+    /// The ZF result of AH=0x11 ("no key pending") must therefore be patched
+    /// into the frame's flags word, or the caller reads its own stale ZF=0
+    /// ("key pending") and blocks forever in a keyboard read.
+    #[test]
+    fn stub_call_patches_result_flags_into_frame() {
+        let pic = Rc::new(RefCell::new(Pic::new()));
+        let kbc = Rc::new(RefCell::new(Kbc8042::new(pic.clone())));
+        let vga = Rc::new(RefCell::new(VgaText::new()));
+        let mut svc = BiosServices::new(vga, kbc, pic, 1 << 20);
+        let mut bus = beemu_mem::PhysBus::new(1 << 20);
+        let mut pio = beemu_mem::NopPioBus;
+        let mut regs = beemu_cpu::regs::Regs::default();
+        regs.seg.cs = 0xF000;
+        regs.rip = 0x16 * 4 + 2; // just past the stub's `int 0x16`
+        regs.seg.ss = 0;
+        regs.set_gpr16(4, 0x7000); // SP: frame = ip@0x7000 cs@0x7002 flags@0x7004
+        bus.write8(0x7004, 0x00); // caller's pushed flags: ZF clear
+        bus.write8(0x7005, 0x00);
+        regs.set_gpr8(4, 0x11); // AH = enhanced keystroke check, KBC empty
+
+        assert!(svc.handle_int(0x16, &mut bus, &mut pio, &mut regs));
+
+        let frame_flags = bus.read8(0x7004) as u16 | ((bus.read8(0x7005) as u16) << 8);
+        assert_ne!(frame_flags & 0x40, 0, "ZF must be patched into the stub frame");
+    }
+
+    /// A direct `int 0x16` from guest code is handled inline (no stub, no
+    /// frame) — memory outside the stub context must not be touched.
+    #[test]
+    fn direct_call_does_not_patch_memory() {
+        let pic = Rc::new(RefCell::new(Pic::new()));
+        let kbc = Rc::new(RefCell::new(Kbc8042::new(pic.clone())));
+        let vga = Rc::new(RefCell::new(VgaText::new()));
+        let mut svc = BiosServices::new(vga, kbc, pic, 1 << 20);
+        let mut bus = beemu_mem::PhysBus::new(1 << 20);
+        let mut pio = beemu_mem::NopPioBus;
+        let mut regs = beemu_cpu::regs::Regs::default();
+        regs.seg.cs = 0x1000; // ordinary caller, not the ROM stub
+        regs.rip = 0x2345;
+        regs.seg.ss = 0;
+        regs.set_gpr16(4, 0x7000);
+        regs.set_gpr8(4, 0x11);
+
+        assert!(svc.handle_int(0x16, &mut bus, &mut pio, &mut regs));
+
+        assert_eq!(bus.read8(0x7004), 0, "no frame patch for direct calls");
+        assert!(regs.get_flag(beemu_cpu::regs::ZF), "live ZF still set for direct calls");
     }
 }

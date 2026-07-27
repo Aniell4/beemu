@@ -58,6 +58,14 @@ pub const MSR_FS_BASE: u32 = 0xC0000100;
 pub const MSR_GS_BASE: u32 = 0xC0000101;
 pub const MSR_KERNEL_GS_BASE: u32 = 0xC0000102;
 pub const MSR_APIC_BASE: u32 = 0x1B;
+/// IA32_MISC_ENABLE. Bit 0 (Fast-String Enable) is set on every shipping
+/// Intel part; software reads it to decide whether `rep movs`/`rep stos` are
+/// the fast path. Reporting it clear makes Linux print "Disabled fast string
+/// operations" and fall back to an unrolled copy — slower, and a tell that
+/// the machine is not the CPU it claims to be.
+pub const MSR_IA32_MISC_ENABLE: u32 = 0x1A0;
+/// IA32_MISC_ENABLE.FAST_STRING.
+pub const MISC_ENABLE_FAST_STRING: u64 = 1 << 0;
 pub const MSR_SYSENTER_CS: u32 = 0x174;
 pub const MSR_SYSENTER_ESP: u32 = 0x175;
 pub const MSR_SYSENTER_EIP: u32 = 0x176;
@@ -139,6 +147,14 @@ pub struct SegCaches {
     pub gs: SegCache,
 }
 
+/// A rollback point for the general-purpose registers and flags. See
+/// [`Regs::snapshot`].
+#[derive(Clone, Copy, Default)]
+pub struct RegSnapshot {
+    gpr: [u64; 16],
+    rflags: u64,
+}
+
 /// The architectural register file.
 #[derive(Clone, Copy, Debug)]
 pub struct Regs {
@@ -177,6 +193,10 @@ pub struct Regs {
     pub idtr_limit: u16,
     pub ldtr: u16,
     pub tr: u16,
+    /// Linear base of the current Task State Segment (from the descriptor LTR
+    /// loaded). In long mode the TSS holds the privilege-level stacks (RSP0-2) the
+    /// CPU switches to when an interrupt raises the privilege level.
+    pub tr_base: u64,
     // Model-Specific Registers.
     pub efer: u64,
     pub star: u64,
@@ -185,6 +205,8 @@ pub struct Regs {
     pub fmask: u64,
     pub kernel_gs_base: u64,
     pub apic_base: u64,
+    /// IA32_MISC_ENABLE (0x1A0). See [`MSR_IA32_MISC_ENABLE`].
+    pub misc_enable: u64,
     pub sysenter_cs: u64,
     pub sysenter_esp: u64,
     pub sysenter_eip: u64,
@@ -195,6 +217,11 @@ pub struct Regs {
     /// A20 gate enabled flag. When false, real-mode addresses wrap at 1MB.
     /// Enabled by the guest via port 0x92 or 8042 commands.
     pub a20_enabled: bool,
+    /// SSE/SSE2 register file: 16 128-bit XMM registers (xmm0-xmm15). Stored as
+    /// `u128` in little-endian lane order (byte 0 = lane 0 = bits 7:0), matching
+    /// x86 memory layout. x86-64 mandates SSE2, and glibc/Windows use it
+    /// unconditionally in string/memory routines, so this is baseline CPU state.
+    pub xmm: [u128; 16],
 }
 
 impl Default for Regs {
@@ -211,13 +238,15 @@ impl Default for Regs {
             cr0: 0, cr2: 0, cr3: 0, cr4: 0, cr8: 0,
             gdtr_base: 0, gdtr_limit: 0,
             idtr_base: 0, idtr_limit: 0,
-            ldtr: 0, tr: 0,
+            ldtr: 0, tr: 0, tr_base: 0,
             efer: 0, star: 0, lstar: 0, cstar: 0, fmask: 0,
             kernel_gs_base: 0,
             apic_base: 0xFEE00000,
+            misc_enable: MISC_ENABLE_FAST_STRING,
             sysenter_cs: 0, sysenter_esp: 0, sysenter_eip: 0,
             fs_base: 0, gs_base: 0,
             a20_enabled: true, // BIOS enables A20 during POST
+            xmm: [0; 16],
         };
         r.set_flag(IF, true);
         r
@@ -235,6 +264,25 @@ impl Regs {
         } else {
             self.rflags &= !bit;
         }
+    }
+
+    // ---- XMM (SSE) register access (index 0..16) ----
+    /// Read XMM register `i` as a 128-bit little-endian value.
+    pub fn xmm(&self, i: u8) -> u128 {
+        self.xmm[(i & 0xF) as usize]
+    }
+    /// Write XMM register `i`.
+    pub fn set_xmm(&mut self, i: u8, v: u128) {
+        self.xmm[(i & 0xF) as usize] = v;
+    }
+    /// Low 64 bits of XMM register `i` (the scalar/qword lane 0).
+    pub fn xmm_lo64(&self, i: u8) -> u64 {
+        self.xmm[(i & 0xF) as usize] as u64
+    }
+    /// Write the low 64 bits of XMM register `i`, zeroing the high 64
+    /// (MOVQ-to-xmm semantics).
+    pub fn set_xmm_lo64_zx(&mut self, i: u8, v: u64) {
+        self.xmm[(i & 0xF) as usize] = v as u128;
     }
 
     // ---- 16-bit GPR access (index 0..8 = AX,CX,DX,BX,SP,BP,SI,DI) ----
@@ -501,6 +549,49 @@ impl Regs {
 
     // ---- 64-bit GPR access (index 0..15 = RAX,RCX,RDX,RBX,RSP,RBP,RSI,RDI,
     // R8,R9,R10,R11,R12,R13,R14,R15) ----
+    /// The register state an instruction may modify, captured so a fault can
+    /// roll it back.
+    ///
+    /// A faulting instruction has to leave no architectural trace: the kernel
+    /// maps the missing page and re-executes it from the top. An instruction
+    /// like `movsbl (%rsi),%esi` that has already written its destination
+    /// would then compute its address from the clobbered register — which is
+    /// how a routine demand-paged read turns into a segmentation fault at
+    /// address zero.
+    pub fn snapshot(&self) -> RegSnapshot {
+        RegSnapshot {
+            gpr: [
+                self.rax, self.rcx, self.rdx, self.rbx,
+                self.rsp, self.rbp, self.rsi, self.rdi,
+                self.r8, self.r9, self.r10, self.r11,
+                self.r12, self.r13, self.r14, self.r15,
+            ],
+            rflags: self.rflags,
+        }
+    }
+
+    /// Roll the registers back to a [`Regs::snapshot`].
+    pub fn restore(&mut self, s: &RegSnapshot) {
+        let g = &s.gpr;
+        self.rax = g[0];
+        self.rcx = g[1];
+        self.rdx = g[2];
+        self.rbx = g[3];
+        self.rsp = g[4];
+        self.rbp = g[5];
+        self.rsi = g[6];
+        self.rdi = g[7];
+        self.r8 = g[8];
+        self.r9 = g[9];
+        self.r10 = g[10];
+        self.r11 = g[11];
+        self.r12 = g[12];
+        self.r13 = g[13];
+        self.r14 = g[14];
+        self.r15 = g[15];
+        self.rflags = s.rflags;
+    }
+
     pub fn gpr64(&self, i: u8) -> u64 {
         match i & 0xF {
             0 => self.rax,
@@ -548,14 +639,12 @@ impl Regs {
     pub fn gpr64x(&self, i: u8, width: u8) -> u64 {
         match width {
             1 => {
-                // With REX prefix: no AH/CH/DH/BH; index 4-7 = SPL,BPL,SIL,DIL
-                if i < 4 {
-                    self.gpr64(i) & 0xFF
-                } else if i < 8 {
-                    (self.gpr64(i) >> 8) & 0xFF
-                } else {
-                    self.gpr64(i) & 0xFF
-                }
+                // REX-mode 8-bit read: index 4-7 are SPL/BPL/SIL/DIL (the low
+                // byte), NOT AH/CH/DH/BH. The AH/CH/DH/BH (bits 8-15) case only
+                // applies with no REX prefix and is handled by the caller
+                // (reg_read) before ever reaching here — so this is always the
+                // low byte, matching set_gpr64x.
+                self.gpr64(i) & 0xFF
             }
             2 => self.gpr64(i) & 0xFFFF,
             4 => self.gpr64(i) & 0xFFFFFFFF,
@@ -596,6 +685,7 @@ impl Regs {
             MSR_GS_BASE => self.gs_base,
             MSR_KERNEL_GS_BASE => self.kernel_gs_base,
             MSR_APIC_BASE => self.apic_base,
+            MSR_IA32_MISC_ENABLE => self.misc_enable,
             MSR_SYSENTER_CS => self.sysenter_cs,
             MSR_SYSENTER_ESP => self.sysenter_esp,
             MSR_SYSENTER_EIP => self.sysenter_eip,
@@ -620,6 +710,7 @@ impl Regs {
             MSR_GS_BASE => self.gs_base = val,
             MSR_KERNEL_GS_BASE => self.kernel_gs_base = val,
             MSR_APIC_BASE => self.apic_base = val,
+            MSR_IA32_MISC_ENABLE => self.misc_enable = val,
             MSR_SYSENTER_CS => self.sysenter_cs = val,
             MSR_SYSENTER_ESP => self.sysenter_esp = val,
             MSR_SYSENTER_EIP => self.sysenter_eip = val,

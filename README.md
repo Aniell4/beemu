@@ -35,12 +35,42 @@ See `docs/` for the full plan:
 
 ## Status
 
-Phase 3 — long mode / 64-bit: **in progress**. beemu now supports full x86-64
+Phase 3 — long mode / 64-bit: **in progress**. beemu supports full x86-64
 long mode: REX prefixes, 64-bit GPRs (RAX-R15), four-level paging (PML4→PDP→
 PD→PT with 4KB/2MB/1GB pages), RIP-relative addressing, SYSCALL/SYSRET,
-SWAPGS, LAPIC, IOAPIC, and HPET. A 64-bit kernel boots in long mode and
-prints to VGA and serial. The next step is booting a real Linux kernel. See
-[`docs/ROADMAP.md`](docs/ROADMAP.md) for the full plan.
+SWAPGS, SSE2, the x87 FPU, LAPIC, IOAPIC and HPET.
+
+**A real Linux distribution boots from an ISO to a login prompt.** Nothing in
+the path is borrowed: our own firmware reads the disc, parses the El Torito
+boot record, and hands control to the image's own bootloader.
+
+    cargo run --release -- alpine-virt-3.24.1-x86_64.iso
+
+That runs the whole chain — firmware → El Torito → ISOLINUX → the Alpine 6.18
+kernel → its initramfs → the ATAPI CD-ROM → package installation into a tmpfs
+root → `switch_root` → OpenRC → a getty on `/dev/tty1`:
+
+    Welcome to Alpine Linux 3.24
+    Kernel 6.18.35-0-virt on x86_64 (/dev/tty1)
+
+    localhost login:
+
+The machine stays OS-agnostic: it boots what the disc contains and knows
+nothing about Linux. An ISO is attached as an ATAPI CD-ROM and any other image
+as an ATA disk, so a guest sees the medium it expects.
+
+There is also an opt-in developer harness that loads a `bzImage` directly
+through our implementation of the Linux/x86 boot protocol
+(`crates/vmm/src/linux_boot.rs`), analogous to QEMU's `-kernel`. It skips the
+firmware and bootloader, which makes a bug in guest userspace far quicker to
+reproduce:
+
+    BEEMU_KERNEL=vmlinuz-virt BEEMU_INITRD=initramfs cargo run --release -- disk.iso
+
+See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the plan and the debug environment
+variables at the top of `crates/vmm/src/main.rs` (`BEEMU_TRACE`,
+`BEEMU_PROGRESS`, `BEEMU_DUMP`, `BEEMU_WATCH`, `BEEMU_SYSLOG`, `BEEMU_IDEDBG`,
+`BEEMU_KEYS`) for the tooling used to find the bugs along the way.
 
 ## Prerequisites
 

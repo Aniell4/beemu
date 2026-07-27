@@ -9,9 +9,13 @@
 //! Known limitations (documented for future phases):
 //! - Instruction fetches are not translated (code pages must be physically
 //!   contiguous). Data accesses only.
-//! - Accessed/dirty bits in PDEs/PTEs are not updated (common in emulators).
 //! - If a page fault occurs on a non-first memory access within a single
 //!   instruction, partial side effects are not rolled back. Rare in practice.
+//!
+//! Accessed/dirty bits ARE maintained (via the interpreter's deferred A/D
+//! queue): skipping them is common in emulators but breaks Linux, whose
+//! memory management trusts hardware-set D bits — a relocated (dirty) page
+//! that looks clean can be dropped and silently refaulted from the file.
 
 /// TLB size (must be a power of 2 for direct-mapped indexing).
 const TLB_SIZE: usize = 64;
@@ -28,17 +32,32 @@ struct TlbEntry {
     /// Page size in bytes (used to compute the frame mask for large pages).
     page_size: u64,
     writable: bool,
+    /// False when any level of the walk set the NX bit, i.e. instruction fetches
+    /// from this page must fault.
+    executable: bool,
+    /// Whether the leaf entry's Dirty bit is known set. A write hit on a
+    /// non-dirty entry must fall back to a full walk so D gets set — caching
+    /// the translation without this would leave pages clean forever.
+    dirty: bool,
 }
 
 /// Translation Lookaside Buffer: a direct-mapped cache of page translations.
 pub struct Tlb {
     entries: [TlbEntry; TLB_SIZE],
+    /// Lookups served from the cache, and lookups that needed a page walk.
+    /// A walk is four dependent guest-memory reads plus accessed/dirty
+    /// bookkeeping, so the hit rate is the number that says whether the cache
+    /// is worth enlarging. Reported by `BEEMU_TLBSTAT`.
+    hits: u64,
+    misses: u64,
 }
 
 impl Tlb {
     pub fn new() -> Self {
         Self {
             entries: [TlbEntry::default(); TLB_SIZE],
+            hits: 0,
+            misses: 0,
         }
     }
 
@@ -51,24 +70,53 @@ impl Tlb {
     /// `linear_page` is the linear address shifted right by 12 (the 4KB page
     /// number). For large pages (2MB/1GB), the caller must handle the offset
     /// within the large page separately.
-    pub fn lookup(&self, linear_page: u64, is_write: bool) -> Option<TlbHit> {
+    pub fn lookup(&mut self, linear_page: u64, is_write: bool, is_fetch: bool) -> Option<TlbHit> {
         let idx = Self::index(linear_page);
         let e = &self.entries[idx];
         if e.valid && e.linear_page == linear_page {
             if is_write && !e.writable {
+                self.misses += 1;
                 return None;
             }
-            Some(TlbHit {
+            // First write to a clean page: fall back to the walk to set the
+            // Dirty bit in the leaf entry.
+            if is_write && !e.dirty {
+                self.misses += 1;
+                return None;
+            }
+            // Fall back to a full walk so the permission fault is raised there.
+            if is_fetch && !e.executable {
+                self.misses += 1;
+                return None;
+            }
+            let hit = TlbHit {
                 phys_frame: e.phys_frame,
                 page_size: e.page_size,
-            })
+            };
+            self.hits += 1;
+            Some(hit)
         } else {
+            self.misses += 1;
             None
         }
     }
 
-    /// Insert a translation into the TLB.
-    pub fn insert(&mut self, linear_page: u64, phys_frame: u64, page_size: u64, writable: bool) {
+    /// Hits and misses since reset.
+    pub fn stats(&self) -> (u64, u64) {
+        (self.hits, self.misses)
+    }
+
+    /// Insert a translation into the TLB. `dirty` records whether this walk
+    /// set the leaf Dirty bit (i.e. it was a write walk).
+    pub fn insert(
+        &mut self,
+        linear_page: u64,
+        phys_frame: u64,
+        page_size: u64,
+        writable: bool,
+        executable: bool,
+        dirty: bool,
+    ) {
         let idx = Self::index(linear_page);
         self.entries[idx] = TlbEntry {
             valid: true,
@@ -76,6 +124,8 @@ impl Tlb {
             phys_frame,
             page_size,
             writable,
+            executable,
+            dirty,
         };
     }
 
@@ -86,11 +136,23 @@ impl Tlb {
         }
     }
 
-    /// Invalidate a single entry (called by INVLPG).
+    /// Invalidate the entry covering `linear_page` (called by INVLPG).
+    ///
+    /// A large-page translation is stored under the 4KB page number of the
+    /// address that produced it, so INVLPG on any *other* address inside that
+    /// 2MB/1GB page would miss it under a direct-mapped probe and leave a
+    /// stale mapping behind. Scan instead, comparing against each entry's
+    /// covered range — INVLPG is rare enough that 64 comparisons cost nothing.
     pub fn invalidate(&mut self, linear_page: u64) {
-        let idx = Self::index(linear_page);
-        if self.entries[idx].linear_page == linear_page {
-            self.entries[idx].valid = false;
+        let addr = linear_page << 12;
+        for e in &mut self.entries {
+            if !e.valid {
+                continue;
+            }
+            let base = (e.linear_page << 12) & !(e.page_size - 1);
+            if addr >= base && addr < base + e.page_size {
+                e.valid = false;
+            }
         }
     }
 }
@@ -116,6 +178,8 @@ pub const PF_P: u32 = 1 << 0;
 pub const PF_W: u32 = 1 << 1;
 pub const PF_U: u32 = 1 << 2;
 pub const PF_RSV: u32 = 1 << 3; // Reserved bit set in page table entry
+/// Fault was caused by an instruction fetch (requires EFER.NXE).
+pub const PF_I: u32 = 1 << 4;
 
 #[cfg(test)]
 mod tests {
@@ -124,9 +188,9 @@ mod tests {
     #[test]
     fn tlb_insert_and_lookup() {
         let mut tlb = Tlb::new();
-        assert!(tlb.lookup(0x100, false).is_none());
-        tlb.insert(0x100, 0x200_000, 4096, true);
-        let hit = tlb.lookup(0x100, false).unwrap();
+        assert!(tlb.lookup(0x100, false, false).is_none());
+        tlb.insert(0x100, 0x200_000, 4096, true, true, true);
+        let hit = tlb.lookup(0x100, false, false).unwrap();
         assert_eq!(hit.phys_frame, 0x200_000);
         assert_eq!(hit.page_size, 4096);
     }
@@ -134,27 +198,48 @@ mod tests {
     #[test]
     fn tlb_write_protected() {
         let mut tlb = Tlb::new();
-        tlb.insert(0x100, 0x200_000, 4096, false);
-        assert!(tlb.lookup(0x100, false).is_some());
-        assert!(tlb.lookup(0x100, true).is_none());
+        tlb.insert(0x100, 0x200_000, 4096, false, true, false);
+        assert!(tlb.lookup(0x100, false, false).is_some());
+        assert!(tlb.lookup(0x100, true, false).is_none());
     }
 
     #[test]
     fn tlb_flush() {
         let mut tlb = Tlb::new();
-        tlb.insert(0x100, 0x200_000, 4096, true);
-        tlb.insert(0x200, 0x300_000, 4096, true);
+        tlb.insert(0x100, 0x200_000, 4096, true, true, true);
+        tlb.insert(0x200, 0x300_000, 4096, true, true, true);
         tlb.flush();
-        assert!(tlb.lookup(0x100, false).is_none());
-        assert!(tlb.lookup(0x200, false).is_none());
+        assert!(tlb.lookup(0x100, false, false).is_none());
+        assert!(tlb.lookup(0x200, false, false).is_none());
     }
 
     #[test]
     fn tlb_invalidate() {
         let mut tlb = Tlb::new();
-        tlb.insert(0x100, 0x200_000, 4096, true);
+        tlb.insert(0x100, 0x200_000, 4096, true, true, true);
         tlb.invalidate(0x100);
-        assert!(tlb.lookup(0x100, false).is_none());
+        assert!(tlb.lookup(0x100, false, false).is_none());
+    }
+
+    #[test]
+    fn invlpg_reaches_large_page_from_any_address_inside_it() {
+        let mut tlb = Tlb::new();
+        // A 2MB translation is stored under the 4KB page number of whichever
+        // address produced it — here linear 0x2FF000, inside the 2MB page
+        // based at 0x200000. INVLPG on any other address in that page must
+        // still drop it, or the guest keeps using a mapping it just revoked.
+        let produced_by = 0x2FF;
+        tlb.insert(produced_by, 0x400_000, 2 * 1024 * 1024, true, true, true);
+        tlb.invalidate(0x201);
+        assert!(tlb.lookup(produced_by, false, false).is_none());
+    }
+
+    #[test]
+    fn invlpg_leaves_neighbouring_4k_pages_alone() {
+        let mut tlb = Tlb::new();
+        tlb.insert(0x100, 0x200_000, 4096, true, true, true);
+        tlb.invalidate(0x101);
+        assert!(tlb.lookup(0x100, false, false).is_some());
     }
 
     #[test]
@@ -162,10 +247,10 @@ mod tests {
         let mut tlb = Tlb::new();
         let page_a = 0x100;
         let page_b = page_a + TLB_SIZE as u64;
-        tlb.insert(page_a, 0xAAA_000, 4096, true);
-        tlb.insert(page_b, 0xBBB_000, 4096, true);
-        assert!(tlb.lookup(page_a, false).is_none());
-        assert!(tlb.lookup(page_b, false).is_some());
+        tlb.insert(page_a, 0xAAA_000, 4096, true, true, true);
+        tlb.insert(page_b, 0xBBB_000, 4096, true, true, true);
+        assert!(tlb.lookup(page_a, false, false).is_none());
+        assert!(tlb.lookup(page_b, false, false).is_some());
     }
 
     #[test]
@@ -175,8 +260,8 @@ mod tests {
         // for 4KB pages. For large pages, the caller stores the 2MB page
         // number as (linear >> 12) and sets page_size = 2MB. The caller
         // then masks with (page_size - 1) to get the offset.
-        tlb.insert(0x200, 0x400_000_000, 2_097_152, true); // 2MB page
-        let hit = tlb.lookup(0x200, false).unwrap();
+        tlb.insert(0x200, 0x400_000_000, 2_097_152, true, true, true); // 2MB page
+        let hit = tlb.lookup(0x200, false, false).unwrap();
         assert_eq!(hit.phys_frame, 0x400_000_000);
         assert_eq!(hit.page_size, 2_097_152);
     }

@@ -1,3 +1,9 @@
 //! beemu library: re-exports the BIOS services module for integration tests.
 
 pub mod bios;
+
+/// Optional developer bring-up harness: load a Linux `bzImage` directly via the
+/// x86 boot protocol (our own loader). This is a convenience for CPU validation,
+/// analogous to QEMU's `-kernel`; it is NOT the machine's boot architecture. The
+/// OS-agnostic path (our firmware booting whatever is on the disk) is unaffected.
+pub mod linux_boot;

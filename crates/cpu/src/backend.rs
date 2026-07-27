@@ -29,6 +29,11 @@ pub enum CpuError {
     Unimplemented { ip: u64, opcode: u16, note: &'static str },
     /// A real CPU exception (Phase 0 only surfaces #UD this way).
     Exception { vector: u8, ip: u64 },
+    /// A fault while delivering a double fault. Real hardware asserts its
+    /// shutdown signal here and the chipset resets the machine; there is no
+    /// way for the guest to recover, so the emulator stops and reports what
+    /// the two faults were.
+    TripleFault { first: u8, second: u8, ip: u64 },
     /// Some other fatal condition.
     Other(&'static str),
 }
@@ -42,6 +47,11 @@ impl std::fmt::Display for CpuError {
             CpuError::Exception { vector, ip } => {
                 write!(f, "exception #{vector:#x} @{ip:#06x}")
             }
+            CpuError::TripleFault { first, second, ip } => write!(
+                f,
+                "triple fault @{ip:#x}: #{second:#x} raised while delivering the \
+                 double fault caused by #{first:#x}"
+            ),
             CpuError::Other(s) => write!(f, "{s}"),
         }
     }

@@ -12,24 +12,41 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use beemu_devices::Device;
-use beemu_mem::Mmio;
+use beemu_mem::{Mmio, Pio};
 
-/// VGA text geometry.
+/// VGA text geometry (the visible window).
 pub const VGA_TEXT_COLS: usize = 80;
 pub const VGA_TEXT_ROWS: usize = 25;
 /// Physical address of the VGA text buffer.
 pub const VGA_TEXT_BASE: u64 = 0xB8000;
-/// Length of the VGA text buffer in bytes (char + attribute per cell).
-pub const VGA_TEXT_LEN: u64 = (VGA_TEXT_COLS * VGA_TEXT_ROWS * 2) as u64;
+/// Length of the mapped VGA text memory in bytes. The full 32 KiB text window
+/// (0xB8000-0xBFFFF) is backed, not just one 80x25 screen, so `vgacon`'s
+/// panning scroll and off-screen writes land in real memory instead of being
+/// dropped — otherwise scrolled output disappears.
+pub const VGA_TEXT_LEN: u64 = 0x8000;
+/// Number of character cells the text memory holds (a power of two, so address
+/// wrap is a mask).
+const VGA_TEXT_CELLS: usize = (VGA_TEXT_LEN as usize) / 2;
+/// I/O base of the colour CRTC register pair (index at 0x3D4, data at 0x3D5).
+pub const VGA_CRTC_BASE: u16 = 0x3D4;
 
-/// VGA text-mode device: 80x25 cells, each one character byte plus one
-/// attribute byte (bg high nibble, fg low nibble). Owns the cursor position
-/// for BIOS teletype services.
+/// VGA text-mode device: 80x25 visible cells over a 32 KiB text window, each
+/// cell one character byte plus one attribute byte (bg high nibble, fg low
+/// nibble). Tracks the CRTC display-start and cursor-location registers so the
+/// hardware cursor and `vgacon`'s scrolling render correctly, plus the BIOS
+/// teletype cursor for INT 10h.
 pub struct VgaText {
-    buf: [u8; VGA_TEXT_COLS * VGA_TEXT_ROWS * 2],
-    /// Cursor row (0-based).
+    buf: Box<[u8; VGA_TEXT_LEN as usize]>,
+    /// CRTC index register (port 0x3D4): selects which register 0x3D5 accesses.
+    crtc_index: u8,
+    /// Display start address in cells (CRTC 0x0C/0x0D) — the top-left visible
+    /// cell. `vgacon` advances this to scroll by panning.
+    start_addr: usize,
+    /// Hardware cursor address in cells (CRTC 0x0E/0x0F).
+    cursor_addr: usize,
+    /// Cursor row (0-based), for BIOS teletype.
     pub cursor_row: usize,
-    /// Cursor column (0-based).
+    /// Cursor column (0-based), for BIOS teletype.
     pub cursor_col: usize,
     /// Current attribute byte for teletype output.
     pub attr: u8,
@@ -38,7 +55,10 @@ pub struct VgaText {
 impl VgaText {
     pub fn new() -> Self {
         Self {
-            buf: [0; VGA_TEXT_COLS * VGA_TEXT_ROWS * 2],
+            buf: Box::new([0; VGA_TEXT_LEN as usize]),
+            crtc_index: 0,
+            start_addr: 0,
+            cursor_addr: 0,
             cursor_row: 0,
             cursor_col: 0,
             attr: 0x07, // light gray on black
@@ -53,7 +73,31 @@ impl VgaText {
 
     /// Snapshot of the raw text buffer (char/attr pairs), for the display.
     pub fn buffer(&self) -> &[u8] {
-        &self.buf
+        &self.buf[..]
+    }
+
+    /// Character + attribute of the visible cell at (row, col), honoring the
+    /// CRTC display-start address and wrapping within the text window.
+    pub fn visible_cell(&self, row: usize, col: usize) -> (u8, u8) {
+        let idx = (self.start_addr + row * VGA_TEXT_COLS + col) & (VGA_TEXT_CELLS - 1);
+        (self.buf[idx * 2], self.buf[idx * 2 + 1])
+    }
+
+    /// Hardware cursor position within the visible window, if on-screen.
+    pub fn cursor_pos(&self) -> Option<(usize, usize)> {
+        let rel = self.cursor_addr.wrapping_sub(self.start_addr) & (VGA_TEXT_CELLS - 1);
+        (rel < VGA_TEXT_COLS * VGA_TEXT_ROWS).then_some((rel / VGA_TEXT_COLS, rel % VGA_TEXT_COLS))
+    }
+
+    /// Apply a write to the currently-selected CRTC data register (port 0x3D5).
+    fn write_crtc(&mut self, v: u8) {
+        match self.crtc_index {
+            0x0C => self.start_addr = (self.start_addr & 0x00FF) | ((v as usize) << 8),
+            0x0D => self.start_addr = (self.start_addr & 0xFF00) | v as usize,
+            0x0E => self.cursor_addr = (self.cursor_addr & 0x00FF) | ((v as usize) << 8),
+            0x0F => self.cursor_addr = (self.cursor_addr & 0xFF00) | v as usize,
+            _ => {} // other CRTC registers (mode, timing) have no visible effect here
+        }
     }
 
     /// Write a character at a specific cell.
@@ -108,6 +152,9 @@ impl VgaText {
                 }
             }
         }
+        // Keep the hardware cursor in step so the display shows it in the right
+        // place during BIOS-era output (start address is 0 then).
+        self.cursor_addr = self.cursor_row * VGA_TEXT_COLS + self.cursor_col;
     }
 
     /// Scroll the screen up by one row. The top row is lost; the bottom row is
@@ -166,12 +213,49 @@ impl Mmio for VgaText {
     }
 }
 
+/// CRTC register access at ports 0x3D4 (index) / 0x3D5 (data). `vgacon` uses
+/// these to move the hardware cursor and to pan the display when scrolling; a
+/// 16-bit write to 0x3D4 carries index in the low byte and data in the high
+/// byte (the `outw` form the kernel uses). Registered relative to
+/// [`VGA_CRTC_BASE`], so port 0 is 0x3D4 and port 1 is 0x3D5.
+impl Pio for VgaText {
+    fn pio_read(&mut self, port: u16, _len: u8) -> u64 {
+        match port {
+            0 => self.crtc_index as u64,
+            1 => match self.crtc_index {
+                0x0C => ((self.start_addr >> 8) & 0xFF) as u64,
+                0x0D => (self.start_addr & 0xFF) as u64,
+                0x0E => ((self.cursor_addr >> 8) & 0xFF) as u64,
+                0x0F => (self.cursor_addr & 0xFF) as u64,
+                _ => 0,
+            },
+            _ => 0xFF,
+        }
+    }
+
+    fn pio_write(&mut self, port: u16, len: u8, val: u64) {
+        match port {
+            0 if len >= 2 => {
+                // outw index+data to 0x3D4.
+                self.crtc_index = val as u8;
+                self.write_crtc((val >> 8) as u8);
+            }
+            0 => self.crtc_index = val as u8,
+            1 => self.write_crtc(val as u8),
+            _ => {}
+        }
+    }
+}
+
 impl Device for VgaText {
     fn name(&self) -> &str {
         "VGA text"
     }
     fn reset(&mut self) {
         self.buf.fill(0);
+        self.crtc_index = 0;
+        self.start_addr = 0;
+        self.cursor_addr = 0;
         self.cursor_row = 0;
         self.cursor_col = 0;
         self.attr = 0x07;
@@ -251,5 +335,38 @@ mod tests {
         assert_eq!(vga.cursor_row, 0);
         assert_eq!(vga.cursor_col, 0);
         assert_eq!(vga.buf[0], b' ');
+    }
+
+    #[test]
+    fn crtc_start_address_pans_the_visible_window() {
+        let mut vga = VgaText::new();
+        vga.mmio_write(0, 1, b'A' as u64); // cell 0
+        vga.mmio_write(80 * 2, 1, b'B' as u64); // cell 80
+        assert_eq!(vga.visible_cell(0, 0).0, b'A');
+        // Pan the display start to cell 80 via CRTC 0x0C (high) / 0x0D (low).
+        vga.pio_write(0, 1, 0x0C);
+        vga.pio_write(1, 1, 0);
+        vga.pio_write(0, 1, 0x0D);
+        vga.pio_write(1, 1, 80);
+        assert_eq!(vga.visible_cell(0, 0).0, b'B', "start address should pan the view");
+    }
+
+    #[test]
+    fn crtc_cursor_registers_position_the_cursor() {
+        let mut vga = VgaText::new();
+        let cell = 2 * VGA_TEXT_COLS + 5; // row 2, col 5
+        vga.pio_write(0, 1, 0x0E);
+        vga.pio_write(1, 1, (cell >> 8) as u64);
+        vga.pio_write(0, 1, 0x0F);
+        vga.pio_write(1, 1, (cell & 0xFF) as u64);
+        assert_eq!(vga.cursor_pos(), Some((2, 5)));
+    }
+
+    #[test]
+    fn crtc_outw_carries_index_and_data() {
+        let mut vga = VgaText::new();
+        // outw to 0x3D4: index 0x0F in the low byte, data 42 in the high byte.
+        vga.pio_write(0, 2, 0x0F | (42 << 8));
+        assert_eq!(vga.cursor_pos(), Some((0, 42)));
     }
 }

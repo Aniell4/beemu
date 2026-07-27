@@ -95,16 +95,15 @@ impl Display {
         })
     }
 
-    /// Render the current VGA text buffer to the window.
+    /// Render the current VGA text buffer to the window. Reads the visible
+    /// window through the CRTC display-start address (so scrolling shows the
+    /// right lines) and draws the hardware cursor.
     pub fn present(&mut self, vga: &VgaText) {
-        let buf = vga.buffer();
         self.canvas.set_draw_color(sdl2::pixels::Color::BLACK);
         self.canvas.clear();
         for row in 0..VGA_TEXT_ROWS {
             for col in 0..VGA_TEXT_COLS {
-                let i = (row * VGA_TEXT_COLS + col) * 2;
-                let ch = buf[i];
-                let attr = buf[i + 1];
+                let (ch, attr) = vga.visible_cell(row, col);
                 let fg = VGA_PALETTE[(attr & 0x0F) as usize];
                 let bg = VGA_PALETTE[(attr >> 4) as usize];
                 let dst = sdl2::rect::Rect::new(
@@ -136,6 +135,20 @@ impl Display {
                     }
                 }
             }
+        }
+        // Hardware cursor: a light-gray underline on the bottom two scanlines.
+        if let Some((row, col)) = vga.cursor_pos() {
+            let (_, attr) = vga.visible_cell(row, col);
+            let fg = VGA_PALETTE[(attr & 0x0F) as usize];
+            self.canvas
+                .set_draw_color(sdl2::pixels::Color::RGB(fg.0, fg.1, fg.2));
+            let cur = sdl2::rect::Rect::new(
+                (col as u32 * CELL_W * SCALE) as i32,
+                ((row as u32 * CELL_H + CELL_H - 2) * SCALE) as i32,
+                CELL_W * SCALE,
+                2 * SCALE,
+            );
+            let _ = self.canvas.fill_rect(cur);
         }
         self.canvas.present();
     }
@@ -265,19 +278,17 @@ fn find_font() -> Result<Option<&'static str>, String> {
 /// Terminal fallback: dump the VGA text buffer to stdout. Used when SDL is
 /// unavailable or under `BEEMU_HEADLESS`.
 pub fn run_terminal(vga: &VgaText) {
-    let buf = vga.buffer();
     println!("--- beemu VGA text ({VGA_TEXT_COLS}x{VGA_TEXT_ROWS}) ---");
     for row in 0..VGA_TEXT_ROWS {
         let mut line = String::with_capacity(VGA_TEXT_COLS);
         for col in 0..VGA_TEXT_COLS {
-            let i = (row * VGA_TEXT_COLS + col) * 2;
-            let ch = buf[i];
+            let (ch, _) = vga.visible_cell(row, col);
             line.push(if ch.is_ascii_graphic() || ch == b' ' {
                 ch as char
             } else {
                 ' '
             });
         }
-        println!("{line}");
+        println!("{}", line.trim_end());
     }
 }

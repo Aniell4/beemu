@@ -7,6 +7,7 @@
 //!   BEEMU_HEADLESS=1 beemu    — headless mode (terminal output, no SDL window)
 
 use beemu::bios;
+use beemu::linux_boot;
 
 use std::cell::{Cell, RefCell};
 use std::env;
@@ -14,10 +15,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use beemu_cpu::{CpuBackend, CpuError, Interpreter, StopReason};
-use beemu_devices::{Hpet, IdeController, IntelHostBridge, IoApic, IrqController, Kbc8042, Lapic, PciHostBridge, Pic, Pit, Uart16550};
-use beemu_gpu::{VgaText, VGA_TEXT_BASE, VGA_TEXT_LEN};
+use beemu_devices::{Hpet, IdeController, IntelHostBridge, IoApic, IrqController, Kbc8042, Lapic, PciHostBridge, Pic, Pit, Port61, Uart16550};
+use beemu_gpu::{VgaText, VGA_CRTC_BASE, VGA_TEXT_BASE, VGA_TEXT_LEN};
 use beemu_host_ui::{run_terminal, Display, InputEvent};
-use beemu_mem::{PhysBus, Pio, PioBusImpl};
+use beemu_mem::{PhysBus, Pio, PioBus, PioBusImpl};
 use beemu_platform::MachineProfile;
 use beemu_timing::VirtualClock;
 
@@ -29,6 +30,9 @@ const PHASE3_MBR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/phase3.bin")
 /// Real-mode MBR load address.
 const MBR_LOAD: u64 = 0x7C00;
 
+/// Depth of the always-on crash-context ring buffer (instructions retained).
+const TRACE_RING: usize = 300_000;
+
 /// Safety cap per batch of instructions before yielding to the event loop.
 const BATCH_SIZE: u64 = 500_000;
 /// Safety cap so a runaway guest can't loop forever.
@@ -36,13 +40,102 @@ const MAX_INSTRUCTIONS: u64 = 10_000_000_000;
 /// Target frame rate for display updates.
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
+/// PCI mechanism-1 config address / data ports.
+const PCI_CONFIG_ADDRESS: u16 = 0xCF8;
+const PCI_CONFIG_DATA: u16 = 0xCFC;
+
 /// RAM size for disk-image boot (256 MB).
 const RAM_SIZE_DISK: usize = 256 * 1024 * 1024;
 /// RAM size for built-in kernel boot (4 MB — enough for page tables).
 const RAM_SIZE_BUILTIN: usize = 4 * 1024 * 1024;
+/// RAM size for direct kernel bring-up (512 MB — room to decompress + initrd).
+const RAM_SIZE_KERNEL: usize = 512 * 1024 * 1024;
+
+/// Whether an image is an ISO 9660 filesystem — the "CD001" identifier in the
+/// primary volume descriptor at sector 16 of a 2048-byte-sectored medium.
+fn is_iso9660(image: &[u8]) -> bool {
+    image.len() >= 0x8801 && &image[0x8001..0x8006] == b"CD001"
+}
+
+/// Set-1 scancode for a printable character, or `None` if it has no key.
+///
+/// Only the unshifted keys a login needs are covered — the point is to be able
+/// to drive a console session without a window, so a headless run can prove
+/// that a keystroke reaches a getty and comes back as an echoed character.
+fn scancode_for(c: char) -> Option<(u8, bool)> {
+    const ROWS: [(&str, u8); 4] = [
+        ("1234567890-=", 0x02),
+        ("qwertyuiop[]", 0x10),
+        ("asdfghjkl;'", 0x1E),
+        ("zxcvbnm,./", 0x2C),
+    ];
+    for (row, base) in ROWS {
+        if let Some(i) = row.find(c.to_ascii_lowercase()) {
+            return Some((base + i as u8, c.is_ascii_uppercase()));
+        }
+    }
+    match c {
+        '\n' => Some((0x1C, false)), // Enter
+        ' ' => Some((0x39, false)),
+        '\t' => Some((0x0F, false)),
+        '`' => Some((0x29, false)),
+        '\\' => Some((0x2B, false)),
+        _ => None,
+    }
+}
+
+/// Queue `text` as keystrokes in the keyboard controller: each character as a
+/// make/break pair, shifted where the character needs it.
+fn type_text(kbc: &Rc<RefCell<Kbc8042>>, text: &str) {
+    const LEFT_SHIFT: u8 = 0x2A;
+    let mut kbc = kbc.borrow_mut();
+    for c in text.chars() {
+        let Some((sc, shift)) = scancode_for(c) else {
+            continue;
+        };
+        if shift {
+            kbc.push_scancode(LEFT_SHIFT);
+        }
+        kbc.push_scancode(sc);
+        kbc.push_scancode(sc | 0x80);
+        if shift {
+            kbc.push_scancode(LEFT_SHIFT | 0x80);
+        }
+    }
+}
+
+/// Firmware POST for the onboard PCI functions.
+///
+/// A real BIOS configures the chipset before it hands control to a boot
+/// sector, and operating systems rely on finding that work already done.
+/// Talking to the config ports rather than the device objects keeps this
+/// honest: it is exactly the sequence firmware issues, and it stays correct
+/// for whatever guest boots afterwards.
+fn firmware_pci_post(pio: &mut PioBusImpl) {
+    // Enable both IDE channels on the PIIX function at 00:01.0. The part
+    // powers up with them disabled; drivers read the enable bits back and
+    // skip a channel that reports itself unwired, so the disk on the legacy
+    // ports would never be probed.
+    let addr = 0x8000_0000u32 | beemu_devices::pci::PIIX_IDETIM as u32 | (1 << 11);
+    pio.pio_write32(PCI_CONFIG_ADDRESS, addr);
+    pio.pio_write32(
+        PCI_CONFIG_DATA,
+        beemu_devices::pci::PIIX_IDETIM_CHANNEL_ENABLE,
+    );
+}
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+
+    // Developer bring-up path (opt-in): boot a Linux bzImage directly through
+    // our own boot-protocol loader. This does NOT hardcode Linux into the
+    // machine — it is a CPU-validation harness like QEMU's `-kernel`. The normal
+    // path (below) is OS-agnostic: our firmware boots whatever the disk holds.
+    let kernel_path = env::var("BEEMU_KERNEL").ok();
+    // A disk image given as the positional argument is attached either way:
+    // with a kernel it skips the firmware and bootloader, which turns a
+    // twenty-minute reproduction into a three-minute one when the bug being
+    // chased is in what the guest does *after* it has a disk.
     let disk_path = if args.len() >= 2 {
         Some(args[1].as_str())
     } else {
@@ -71,8 +164,15 @@ fn main() {
         Vec::new()
     };
 
+    let booting_kernel = kernel_path.is_some();
     let booting_disk = !disk_data.is_empty();
-    let ram_size = if booting_disk { RAM_SIZE_DISK } else { RAM_SIZE_BUILTIN };
+    let ram_size = if booting_kernel {
+        RAM_SIZE_KERNEL
+    } else if booting_disk {
+        RAM_SIZE_DISK
+    } else {
+        RAM_SIZE_BUILTIN
+    };
 
     // Physical address space (RAM).
     let mut bus = PhysBus::new(ram_size);
@@ -87,33 +187,122 @@ fn main() {
     // PIC (8259A interrupt controller).
     let pic: Rc<RefCell<Pic>> = Rc::new(RefCell::new(Pic::new()));
     pio.register(0x20, 2, pic.clone());
+    // Slave PIC (IRQ 8-15, cascaded onto the master's IRQ 2): the disk lives
+    // on IRQ 14, so without it storage interrupts never reach the guest.
+    pio.register(
+        0xA0,
+        2,
+        Rc::new(RefCell::new(beemu_devices::pic::PicSlavePort::new(pic.clone()))),
+    );
 
-    // UART (serial port COM1 at 0x3F8).
-    let uart: Rc<RefCell<Uart16550>> = Rc::new(RefCell::new(Uart16550::com1()));
+    // UART (serial port COM1 at 0x3F8, IRQ 4). BEEMU_STDIN pre-loads received
+    // bytes so a scripted session can be fed to a serial console/shell.
+    let uart: Rc<RefCell<Uart16550>> = Rc::new(RefCell::new(Uart16550::com1(pic.clone())));
+    if let Ok(input) = env::var("BEEMU_STDIN") {
+        // Interpret literal "\n" as newlines for convenience.
+        uart.borrow_mut().push_rx_str(&input.replace("\\n", "\n"));
+    }
     pio.register(0x3F8, 8, uart.clone());
 
     // PIT (8253 timer at 0x40).
     let pit: Rc<RefCell<Pit>> = Rc::new(RefCell::new(Pit::new(pic.clone())));
     pio.register(0x40, 4, pit.clone());
 
-    // KBC (8042 keyboard controller at 0x60-0x64).
+    // KBC (8042 keyboard controller). The real chip decodes only the data port
+    // (0x60) and the command/status port (0x64) — 0x61 belongs to System Control
+    // Port B, so it must not be swallowed by this range.
     let kbc: Rc<RefCell<Kbc8042>> = Rc::new(RefCell::new(Kbc8042::new(pic.clone())));
-    pio.register(0x60, 5, kbc.clone());
+    pio.register(0x60, 1, kbc.clone());
+    pio.register(
+        0x64,
+        1,
+        Rc::new(RefCell::new(beemu_devices::kbc::KbcCommandPort::new(kbc.clone()))),
+    );
+
+    // BEEMU_KEYS types a string on the keyboard once the guest has settled.
+    // "Settled" rather than a fixed instruction count because the console a
+    // getty puts on tty1 appears late in a boot and flushes its input queue
+    // when it opens the terminal — anything typed earlier is discarded. A
+    // guest sitting at a prompt is idle, so waiting for a stretch of idle
+    // outer-loop iterations lands the keystrokes where a person would type
+    // them. BEEMU_KEYS_AT sets an optional instruction floor as well.
+    let keys_text = env::var("BEEMU_KEYS").ok().map(|s| s.replace("\\n", "\n"));
+    let keys_at: u64 = env::var("BEEMU_KEYS_AT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    /// Consecutive halted outer-loop iterations (each ~1 ms) after which the
+    /// guest counts as waiting for input. A guest at a prompt still wakes for
+    /// every timer tick, so what distinguishes it is going straight back to
+    /// sleep each time.
+    const KEYS_IDLE_SETTLE: u32 = 3000;
+    /// How many times to retype. A boot has its own multi-second pauses, and a
+    /// terminal flushes anything typed before it was opened, so the text is
+    /// offered again on each new idle stretch until the attempts run out.
+    const KEYS_MAX_ATTEMPTS: u32 = 24;
+    let mut keys_idle: u32 = 0;
+    let mut keys_attempts: u32 = 0;
+    let keys_enabled = keys_text.is_some();
+
+    // System Control Port B (0x61): PIT channel 2 gate/OUT + refresh toggle.
+    // Linux polls this while calibrating the TSC against the PIT.
+    let port61: Rc<RefCell<Port61>> = Rc::new(RefCell::new(Port61::new(pit.clone())));
+    pio.register(Port61::PORT, 1, port61.clone());
+
+    // VGA CRTC registers (0x3D4 index / 0x3D5 data): the hardware cursor and
+    // `vgacon`'s scroll start-address. Same device as the 0xB8000 text memory.
+    pio.register(VGA_CRTC_BASE, 2, vga.clone());
 
     // PCI host bridge.
     let pci_hb: Rc<RefCell<PciHostBridge>> = Rc::new(RefCell::new(PciHostBridge::new()));
     pci_hb.borrow_mut().register(Box::new(IntelHostBridge::new()));
-    pio.register(0xCF8, 1, pci_hb.clone());
-    pio.register(0xCFC, 4, pci_hb.clone());
+    // Advertise the IDE controller so the kernel binds a storage
+    // driver to the legacy ports and enumerates the disk.
+    pci_hb.borrow_mut().register(Box::new(beemu_devices::PiixIdeController::new()));
+    // One region covering 0xCF8-0xCFF: the address register and the data
+    // register are two halves of the same device, and the bus hands the
+    // device an offset within the region.
+    pio.register(0xCF8, 8, pci_hb.clone());
 
     // IDE/ATA controller (primary, ports 0x1F0-0x1F7 + 0x3F6).
+    // The control/alt-status register sits at 0x3F6, far from the command
+    // block at 0x1F0, so it needs its own region presenting the offset the
+    // controller expects (the bus addresses devices by offset).
+    // An ISO is optical media, so it is attached as one: a guest that finds a
+    // CD-ROM uses its optical-media path (a read-only disc, a table of
+    // contents, 2048-byte blocks) instead of treating the image as a hard
+    // disk it could write to.
     let ide: Rc<RefCell<IdeController>> = if booting_disk {
-        Rc::new(RefCell::new(IdeController::primary(disk_data)))
+        let controller = if is_iso9660(&disk_data) {
+            println!("beemu: attaching the image as an ATAPI CD-ROM");
+            IdeController::cdrom(disk_data)
+        } else {
+            IdeController::primary(disk_data)
+        };
+        Rc::new(RefCell::new(controller.with_irq(pic.clone(), 14)))
     } else {
-        Rc::new(RefCell::new(IdeController::with_size(32768)))
+        Rc::new(RefCell::new(
+            IdeController::with_size(32768).with_irq(pic.clone(), 14),
+        ))
     };
     pio.register(0x1F0, 8, ide.clone());
-    pio.register(0x3F6, 1, ide.clone());
+    pio.register(
+        0x3F6,
+        1,
+        Rc::new(RefCell::new(beemu_devices::ide::IdeControlPort::new(ide.clone()))),
+    );
+    // Bus-master register block advertised by the controller's BAR 4. Both
+    // channels live here; unimplemented ports would read as all-ones and make
+    // the engine look permanently busy.
+    pio.register(
+        0xC000,
+        16,
+        Rc::new(RefCell::new(beemu_devices::ide::IdeBusMaster::new())),
+    );
+
+    // POST: bring the onboard chipset up the way firmware does before handing
+    // control to the boot sector.
+    firmware_pci_post(&mut pio);
 
     // A20 gate / System Control port A (port 0x92).
     // Uses shared Cell<bool> for A20 state and reset request.
@@ -137,12 +326,54 @@ fn main() {
     // Set up the CPU and load the boot sector.
     let mut cpu = Interpreter::new();
     let is_iso;
+    // If resuming from a snapshot, `instructions` starts here (skips the loader).
+    let mut snap_start_instr: u64 = 0;
 
-    if booting_disk {
+    if booting_kernel {
+        is_iso = false;
+        if let Ok(snapf) = env::var("BEEMU_SNAP_LOAD") {
+            // Resume a previously-captured state (e.g. right after the guest's
+            // self-decompression) instead of re-running the whole boot.
+            let (regs, ram, instr) = load_snapshot(&snapf);
+            cpu.regs = regs;
+            bus.restore_ram(&ram);
+            snap_start_instr = instr;
+            println!(
+                "beemu: resumed from snapshot {snapf} at instr {instr}, rip={:#018x} cr0={:#x}",
+                cpu.regs.rip, cpu.regs.cr0
+            );
+        } else {
+            let kpath = kernel_path.as_deref().unwrap();
+            let kernel = std::fs::read(kpath).unwrap_or_else(|e| {
+                eprintln!("beemu: failed to read kernel {kpath}: {e}");
+                std::process::exit(1);
+            });
+            let initrd = env::var("BEEMU_INITRD").ok().map(|p| {
+                std::fs::read(&p).unwrap_or_else(|e| {
+                    eprintln!("beemu: failed to read initrd {p}: {e}");
+                    std::process::exit(1);
+                })
+            }).unwrap_or_default();
+            let cmdline = env::var("BEEMU_CMDLINE").unwrap_or_else(|_| {
+                "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 console=tty0 nokaslr".to_string()
+            });
+            println!(
+                "beemu: loading Linux bzImage {kpath} ({} bytes), initrd {} bytes",
+                kernel.len(), initrd.len()
+            );
+            println!("beemu: cmdline = {cmdline:?}");
+            match linux_boot::load_bzimage(&mut cpu, &mut bus, &kernel, &initrd, &cmdline, ram_size) {
+                Ok(entry) => println!("beemu: kernel entry {entry:#x}, boot_params 0x10000"),
+                Err(e) => {
+                    eprintln!("beemu: bzImage load failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    } else if booting_disk {
         // Detect ISO 9660 images (El Torito boot) vs raw disk images.
         let disk_file = std::fs::read(disk_path.unwrap()).unwrap();
-        is_iso = disk_file.len() >= 0x8801
-            && &disk_file[0x8001..0x8006] == b"CD001";
+        is_iso = is_iso9660(&disk_file);
 
         let boot_code: Vec<u8> = if is_iso {
             println!("beemu: ISO 9660 image detected, parsing El Torito boot record");
@@ -221,9 +452,33 @@ fn main() {
             bus.load_ram(ivt_addr as u64, &ivt_entry);
             // Write the stub at 0xF000:stub_ip = physical 0xF0000 + stub_ip
             let stub_phys = 0xF0000u64 + stub_ip as u64;
-            let stub_code = [0xCD, vec as u8, 0xCF]; // INT n; IRET
+            // Vector 0x1C (user timer hook) defaults to a bare IRET: it is a
+            // guest-owned hook the BIOS *invokes*, not a BIOS service — an
+            // `INT 0x1C` stub would vector straight back to itself and recurse
+            // until the stack is destroyed.
+            let stub_code = if vec == 0x1C {
+                [0xCF, 0xCF, 0xCF] // IRET
+            } else {
+                [0xCD, vec as u8, 0xCF] // INT n; IRET
+            };
             bus.load_ram(stub_phys, &stub_code);
         }
+        // The timer tick (vector 8) needs a 5-byte handler — a real BIOS's
+        // INT 08h invokes the user timer hook INT 1Ch after updating the BDA
+        // tick, and guests chain their clocks off it (syslinux's __jiffies
+        // lives in an INT 1Ch handler). That doesn't fit the 4-byte stub
+        // grid, so it lives past the stub table and IVT[8] points there.
+        const INT08_STUB_IP: u16 = 0x0480;
+        bus.load_ram(8 * 4, &[
+            (INT08_STUB_IP & 0xFF) as u8,
+            (INT08_STUB_IP >> 8) as u8,
+            0x00,
+            0xF0,
+        ]);
+        bus.load_ram(
+            0xF0000 + INT08_STUB_IP as u64,
+            &[0xCD, 0x08, 0xCD, 0x1C, 0xCF], // INT 08h; INT 1Ch; IRET
+        );
 
         // Set real-mode entry state (BIOS standard).
         cpu.regs.seg.cs = 0;
@@ -261,9 +516,26 @@ fn main() {
     let mut bios = BiosServices::new(vga.clone(), kbc.clone(), pic.clone(), ram_size_for_bios);
     if booting_disk {
         let disk_copy = std::fs::read(disk_path.unwrap()).unwrap_or_default();
-        let disk_is_iso = disk_copy.len() >= 0x8801
-            && &disk_copy[0x8001..0x8006] == b"CD001";
+        let disk_is_iso = is_iso9660(&disk_copy);
         bios.set_disk(disk_copy, disk_is_iso);
+    }
+
+    // The direct-kernel path applies BEEMU_SNAP_LOAD before loading the
+    // bzImage; do the same for the disk/ISO path now that the firmware and
+    // BIOS disk state are in place. The snapshot replaces regs + RAM, so
+    // everything loaded above (MBR, IVT, ROM stubs) is superseded by the
+    // captured image; device state stays fresh.
+    if !booting_kernel {
+        if let Ok(snapf) = env::var("BEEMU_SNAP_LOAD") {
+            let (regs, ram, instr) = load_snapshot(&snapf);
+            cpu.regs = regs;
+            bus.restore_ram(&ram);
+            snap_start_instr = instr;
+            println!(
+                "beemu: resumed from snapshot {snapf} at instr {instr}, rip={:#018x} cr0={:#x}",
+                cpu.regs.rip, cpu.regs.cr0
+            );
+        }
     }
     cpu.set_bios_handler(Rc::new(RefCell::new(bios)));
 
@@ -279,13 +551,15 @@ fn main() {
         p.pio_write(1, 1, 0x00);
     }
 
-    // Program the PIT.
+    // Program the PIT for the default ~18.2 Hz tick, as firmware would:
+    // reload 0 = 65536 counts of the 1.193182 MHz input clock (54.9 ms).
+    // Offsets are relative to the region base (0x40), matching the Pio contract.
     {
-        use beemu_devices::pit::MODE_CMD;
+        use beemu_devices::pit::{CH0, MODE_CMD};
         let mut p = pit.borrow_mut();
-        p.pio_write(MODE_CMD, 1, 0x34u64);
-        p.pio_write(0x40, 1, 0x00);
-        p.pio_write(0x40, 1, 0x01);
+        p.pio_write(MODE_CMD, 1, 0x34u64); // ch0, lo/hi, mode 2, binary
+        p.pio_write(CH0, 1, 0x00);
+        p.pio_write(CH0, 1, 0x00);
     }
 
     // Display: try SDL, fall back to terminal.
@@ -303,17 +577,82 @@ fn main() {
     };
 
     // Interactive run loop.
-    let mut instructions: u64 = 0;
+    let mut instructions: u64 = snap_start_instr;
+    // Last RIP an idle HLT was logged at, so a guest idling in its HLT loop
+    // (e.g. a shell blocked on read) logs once instead of once per timer wake.
+    let mut last_hlt_rip: u64 = u64::MAX;
+    // Snapshot save trigger: dump regs+RAM to BEEMU_SNAP_SAVE when the instruction
+    // counter first reaches BEEMU_SNAP_AT (decimal), then keep running.
+    let snap_save = env::var("BEEMU_SNAP_SAVE").ok();
+    let snap_at: Option<u64> = env::var("BEEMU_SNAP_AT").ok().and_then(|s| s.parse().ok());
+    let mut snap_done = false;
+    let irq_dbg = env::var("BEEMU_IRQDBG").is_ok();
+    let mut irqs_delivered: u64 = 0;
     let mut halted = false;
     let mut errored = false;
     let mut last_frame = Instant::now();
     let mut last_tick = Instant::now();
+    let mut last_tick_instr: u64 = snap_start_instr;
+    let det_tsc = env::var("BEEMU_DET_TSC").is_ok();
     let mut last_terminal_print = Instant::now();
 
-    // Ring buffer for last N instructions before crash.
-    let trace_buf: Rc<RefCell<std::collections::VecDeque<String>>> =
-        Rc::new(RefCell::new(std::collections::VecDeque::with_capacity(2000)));
-    let mut prev_cs: u16 = 0;
+    // Lightweight always-on ring buffer of (instr#, cs, rip, op0, op1) for crash
+    // context — cheap to push, formatted only on a fault. Verbose per-instruction
+    // logging is opt-in via BEEMU_TRACE.
+    let mut trace_buf: std::collections::VecDeque<(u64, u16, u64, u8, u8)> =
+        std::collections::VecDeque::with_capacity(TRACE_RING);
+    let trace_on = env::var("BEEMU_TRACE").is_ok();
+    let progress_on = trace_on || env::var("BEEMU_PROGRESS").is_ok();
+    let rsp_trap = env::var("BEEMU_RSPTRAP").is_ok();
+    let parse_hex = |k: &str, dflt: u64| -> u64 {
+        env::var(k).ok().and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(dflt)
+    };
+    let trace_lo = parse_hex("BEEMU_TRACE_LO", 0);
+    let trace_hi = parse_hex("BEEMU_TRACE_HI", u64::MAX);
+    let valtrap = env::var("BEEMU_VALTRAP").ok()
+        .or_else(|| env::var("BEEMU_VALANY").ok())
+        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok());
+    let valtrap_any = env::var("BEEMU_VALANY").is_ok();
+    let rip_trap: Option<u64> = env::var("BEEMU_RIPTRAP").ok()
+        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok());
+    // BEEMU_RIPTRAP_AFTER=<decimal instr count>: only arm the RIPTRAP past this
+    // many instructions, so a trap on an address hit in early setup can instead
+    // catch a *later* (e.g. stuck-loop) occurrence.
+    let riptrap_after: u64 = env::var("BEEMU_RIPTRAP_AFTER").ok()
+        .and_then(|s| s.parse().ok()).unwrap_or(0);
+    // BEEMU_STACKTRAP: trip the first time user code (CPL 3) tries to execute
+    // from the high user-address range (the stack / anonymous mappings). A
+    // non-PIE static binary only ever runs from its fixed low text, so reaching
+    // 0x7000_0000_0000+ means a corrupted return address or function pointer —
+    // the trace ring buffer then shows the control transfer that got there.
+    let stack_trap = env::var("BEEMU_STACKTRAP").is_ok();
+    let trunc_at: Option<u64> = env::var("BEEMU_TRUNCAT").ok()
+        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok());
+    let mut valtrap_hit = false;
+    // BEEMU_CR3LOG: log the first time each distinct address-space PGD is loaded
+    // into CR3 (deduped across the PTI kernel/user pair by masking bit 12), with
+    // the instruction count, rip and cs. Traces address-space creation across
+    // fork/exec — if a fork never produces a NEW PGD, the child shares the
+    // parent's mm. BEEMU_CR3LOG_AT (decimal) starts logging only past that
+    // instruction count, to skip the boot's setup churn and focus on the fork.
+    let cr3log = env::var("BEEMU_CR3LOG").is_ok();
+    let cr3log_at: u64 = env::var("BEEMU_CR3LOG_AT").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let mut seen_pgd: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    // Consecutive PGD-base tracking: past cr3log_at, log every time the running
+    // address space changes (PTI kernel/user pairs collapsed via bit 12), marking
+    // whether that PGD was seen before — so a fork's parent<->child switching is
+    // visible even when the child reuses a recycled PGD.
+    let mut prev_pgd: u64 = u64::MAX;
+    // BEEMU_FAST: skip the always-on crash-context ring buffer + runaway detector
+    // (2 paged mem reads + a VecDeque op per instruction) for long boot runs.
+    // Debug traps (trace/valtrap/rsptrap) still work but lose the ring-buffer
+    // history dump. Auto-disabled if any of those traps are requested.
+    let fast = env::var("BEEMU_FAST").is_ok()
+        && !trace_on && valtrap.is_none() && !rsp_trap && trunc_at.is_none() && !stack_trap;
+    let mut next_progress: u64 = 20_000_000;
+    // Runaway detector: a run of `add [rax],al` (0x0000) means we jumped into a
+    // zero page. Trip early so the ring buffer still holds the offending branch.
+    let mut zero_run: u32 = 0;
 
     loop {
         // 0. If errored, stop everything.
@@ -323,9 +662,20 @@ fn main() {
 
         // 1. Deliver pending interrupts (only if not errored).
         if !errored && cpu.regs.get_flag(beemu_cpu::regs::IF) {
-            let vec = lapic.borrow_mut().ack_interrupt()
-                .or_else(|| pic.borrow_mut().ack_interrupt());
+            let lapic_vec = lapic.borrow_mut().ack_interrupt();
+            let (vec, src) = match lapic_vec {
+                Some(v) => (Some(v), "lapic"),
+                None => (pic.borrow_mut().ack_interrupt(), "pic"),
+            };
             if let Some(vec) = vec {
+                if irq_dbg && irqs_delivered < 12 {
+                    let (irr, imr, isr) = pic.borrow().debug_state();
+                    eprintln!(
+                        "beemu: IRQ vector={vec:#04x} src={src} pic(irr={irr:#04x},imr={imr:#04x},isr={isr:#04x}) at instr={instructions} rip={:#018x}",
+                        cpu.regs().rip
+                    );
+                }
+                irqs_delivered += 1;
                 let cs_before_int = cpu.regs().seg.cs;
                 let rip_before_int = cpu.regs().rip;
                 if let Err(e) = cpu.interrupt(&mut bus, &mut pio, vec) {
@@ -333,9 +683,9 @@ fn main() {
                     break;
                 }
                 let cs_after_int = cpu.regs().seg.cs;
-                if cs_after_int != cs_before_int {
-                    eprintln!("### INT CS CHANGED: {cs_before_int:#06x}->{cs_after_int:#06x} ### vec={:#04x} instr={instructions} rip_before={rip_before_int:#018x} rip_after={:#018x} cr0={:#010x}",
-                        vec, cpu.regs().rip, cpu.regs().cr0);
+                if irq_dbg && cs_after_int != cs_before_int {
+                    eprintln!("beemu: INT vec={:#04x} cs {cs_before_int:#06x}->{cs_after_int:#06x} rip_before={rip_before_int:#018x} rip_after={:#018x}",
+                        vec, cpu.regs().rip);
                 }
                 halted = false;
             }
@@ -345,100 +695,260 @@ fn main() {
         // Sync A20 state from the shared Cell to the CPU.
         cpu.regs.a20_enabled = a20_state.get();
         if !halted {
-            for _ in 0..BATCH_SIZE {
+            for batch_pos in 0..BATCH_SIZE {
+                // Interrupts are delivered by the outer loop, so a full batch
+                // between checks would leave a raised line waiting hundreds of
+                // thousands of instructions. Devices driven one byte per
+                // interrupt — a 16450-style UART, the keyboard — then make no
+                // progress at all: the serial driver times out and re-arms
+                // forever, and the guest's console output never goes out.
+                // Leave the batch as soon as something is pending so delivery
+                // stays close to when the device asserted the line.
+                if batch_pos & 0xFF == 0
+                    && batch_pos != 0
+                    && cpu.regs.get_flag(beemu_cpu::regs::IF)
+                    && (pic.borrow().pending_irqs()
+                        || lapic.borrow().pending_vector.is_some())
+                {
+                    break;
+                }
+                if !snap_done {
+                    if let (Some(ref f), Some(at)) = (&snap_save, snap_at) {
+                        if instructions >= at {
+                            save_snapshot(f, cpu.regs(), bus.ram(), instructions);
+                            snap_done = true;
+                        }
+                    }
+                }
                 if instructions >= MAX_INSTRUCTIONS {
                     eprintln!("beemu: instruction cap reached ({MAX_INSTRUCTIONS})");
                     halted = true;
                     break;
                 }
 
-                // Ring-buffer trace: always capture last 2000 instructions.
-                // Also force-log when CS changes (to catch mode transitions).
-                {
-                    let rip = cpu.regs().rip;
-                    let cs = cpu.regs().seg.cs;
-                    let cs_changed = cs != prev_cs;
-                    if cs_changed {
-                        // Log a separator for the transition
-                        let entry = format!(
-                            "=== CS CHANGE: {}->{:#06x} === {instructions}: rip={rip:#018x} cr0={:#010x} flags={:#06x} ax={:#06x} bx={:#06x} sp={:#06x}",
-                            prev_cs, cs, cpu.regs().cr0, cpu.regs().rflags & 0xFFFF,
-                            cpu.regs().gpr16(0), cpu.regs().gpr16(3), cpu.regs().gpr16(4),
-                        );
-                        let mut buf = trace_buf.borrow_mut();
-                        if buf.len() >= 2000 { buf.pop_front(); }
-                        buf.push_back(entry);
-                    }
-                    prev_cs = cs;
-
-                    let cs_base: u64 = if cpu.regs().protected_mode() {
-                        cpu.regs().seg_cache.cs.base as u64
-                    } else {
-                        (cpu.regs().seg.cs as u64) << 4
-                    };
-                    let phys = cs_base + rip;
-                    let b0 = beemu_mem::Bus::read8(&bus, phys);
-                    let b1 = beemu_mem::Bus::read8(&bus, phys + 1);
-                    let entry = format!(
-                        "{instructions}: rip={rip:#018x} phys={phys:#010x} op={b0:02x}{b1:02x} cs={:#06x} ds={:#06x} es={:#06x} ss={:#06x} ax={:#06x} bx={:#06x} cx={:#06x} dx={:#06x} si={:#06x} di={:#06x} bp={:#06x} sp={:#06x} flags={:#06x} cr0={:#010x}",
-                        cpu.regs().seg.cs, cpu.regs().seg.ds, cpu.regs().seg.es, cpu.regs().seg.ss,
-                        cpu.regs().gpr16(0), cpu.regs().gpr16(3), cpu.regs().gpr16(1), cpu.regs().gpr16(2),
-                        cpu.regs().gpr16(6), cpu.regs().gpr16(7), cpu.regs().gpr16(5), cpu.regs().gpr16(4),
-                        cpu.regs().rflags & 0xFFFF, cpu.regs().cr0,
-                    );
-                    let mut buf = trace_buf.borrow_mut();
-                    if buf.len() >= 2000 { buf.pop_front(); }
-                    buf.push_back(entry);
-                }
-
-                // Verbose trace when BEEMU_TRACE is set.
-                if std::env::var("BEEMU_TRACE").is_ok() {
-                    let rip = cpu.regs().rip;
-                    let b0 = beemu_mem::Bus::read8(&bus, rip);
-                    let b1 = beemu_mem::Bus::read8(&bus, rip + 1);
-                    eprintln!("TRACE {instructions}: rip={rip:#018x} op={b0:02x}{b1:02x} cs={:#06x} ax={:#06x} bx={:#06x} cx={:#06x} dx={:#06x} sp={:#010x} flags={:#06x}",
-                        cpu.regs().seg.cs, cpu.regs().gpr16(0), cpu.regs().gpr16(3),
-                        cpu.regs().gpr16(1), cpu.regs().gpr16(2), cpu.regs().rsp,
-                        cpu.regs().rflags & 0xFFFF);
-                }
-
                 let cs_before = cpu.regs().seg.cs;
                 let rip_before = cpu.regs().rip;
-                // Detect reboot: RIP=0x7C00 and CS=0x0000 means ISOLINUX restarted
-                if rip_before == 0x7C00 && cs_before == 0x0000 && instructions > 100000 {
-                    eprintln!("=== REBOOT at instruction {instructions} (natural reset) ===");
+
+                // BEEMU_CR3LOG: trace address-space (PGD) activity. Before the
+                // cr3log_at threshold, only log each PGD the first time it runs
+                // (a cheap boot-wide overview). Past the threshold, log every
+                // consecutive change of the running PGD (the fork window), so the
+                // parent<->child switching pattern is visible.
+                if cr3log {
+                    let pgd = (cpu.regs().cr3 & 0x000F_FFFF_FFFF_F000) & !0x1000;
+                    let first = seen_pgd.insert(pgd);
+                    if instructions >= cr3log_at {
+                        if pgd != prev_pgd {
+                            prev_pgd = pgd;
+                            eprintln!(
+                                "[CR3] instr={instructions} PGD={pgd:#x}{} raw_cr3={:#x} rip={rip_before:#x} cs={cs_before:#x}",
+                                if first { " NEW" } else { "" },
+                                cpu.regs().cr3
+                            );
+                        }
+                    } else if first {
+                        eprintln!(
+                            "[CR3] instr={instructions} PGD={pgd:#x} NEW raw_cr3={:#x} rip={rip_before:#x} cs={cs_before:#x}",
+                            cpu.regs().cr3
+                        );
+                    }
+                }
+
+                // Cheap always-on ring buffer for crash context (skipped in FAST).
+                let mut cur_b0 = 0u8;
+                if !fast {
+                    // The ring buffer reads code bytes at the *linear* address. Once
+                    // the guest turns on paging (long mode / the kernel's own tables)
+                    // that is not the physical location of the code, so the bytes are
+                    // meaningless and the runaway check would misfire — gate it off
+                    // when paging is enabled (still record RIP history).
+                    let paging_on = cpu.regs().cr0 & (1u64 << 31) != 0;
+                    let (b0, b1) = if paging_on {
+                        // With paging on the opcode bytes are read back at dump
+                        // time instead. Reading them here cost two page walks
+                        // per instruction — on a whole distribution boot, most
+                        // of the time spent — for context that is only ever
+                        // looked at once, after a fault.
+                        (0, 0)
+                    } else {
+                        let cs_base: u64 = if cpu.regs().protected_mode() {
+                            cpu.regs().seg_cache.cs.base as u64
+                        } else {
+                            (cs_before as u64) << 4
+                        };
+                        let phys = cs_base.wrapping_add(rip_before);
+                        (beemu_mem::Bus::read8(&bus, phys), beemu_mem::Bus::read8(&bus, phys.wrapping_add(1)))
+                    };
+                    cur_b0 = b0;
+                    if trace_buf.len() >= TRACE_RING { trace_buf.pop_front(); }
+                    trace_buf.push_back((instructions, cs_before, rip_before, b0, b1));
+                    // Runaway = plowing through uniform data (0x0000, 0xa7a7, …)
+                    // one byte at a time: same opcode byte in both positions. Only
+                    // meaningful without paging (see above).
+                    if !paging_on && b0 == b1 { zero_run += 1; } else { zero_run = 0; }
+                    if zero_run == 16 {
+                        eprintln!("beemu: RUNAWAY — executing uniform data @ rip={rip_before:#018x} op={b0:02x} (bad branch). Trace below shows the offending branch:");
+                        if let Ok(spec) = env::var("BEEMU_DUMP") {
+                            let parts: Vec<&str> = spec.split(':').collect();
+                            let addr = u64::from_str_radix(parts[0].trim_start_matches("0x"), 16).unwrap_or(0);
+                            let len = parts.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(64);
+                            let mut out = Vec::with_capacity(len as usize);
+                            for i in 0..len { out.push(beemu_mem::Bus::read8(&bus, addr + i)); }
+                            let _ = std::fs::write("/tmp/beemu_dump.bin", &out);
+                            eprintln!("beemu: dumped {len} bytes @ {addr:#x}");
+                        }
+                        dump_trace_paged(&trace_buf, &mut cpu, &bus);
+                        errored = true;
+                        break;
+                    }
+                }
+
+                // Verbose trace (opt-in). BEEMU_TRACE_LO/HI restrict tracing to a
+                // RIP window (hex), keeping it fast enough to reach deep code.
+                if trace_on && rip_before >= trace_lo && rip_before < trace_hi {
+                    let r = cpu.regs();
+                    eprintln!(
+                        "TRACE {instructions}: rip={rip_before:#018x} rax={:#x} rcx={:#x} rdx={:#x} rbx={:#x} rbp={:#x} rsp={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
+                        r.rax, r.rcx, r.rdx, r.rbx, r.rbp, r.rsp, r.rsi, r.rdi, r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15
+                    );
+                }
+
+                // ISO-boot-only heuristic: a third-party bootloader jumping back
+                // to 0x0000:0x7C00 after POST means it self-reset (retry loop).
+                if is_iso && rip_before == 0x7C00 && cs_before == 0 && instructions > 100_000 {
+                    eprintln!("=== ISO bootloader self-reset at instruction {instructions} ===");
                     errored = true;
                     break;
-                }
-                // Trace the checksum comparison at 0x85DF (ES: CMP EAX, [0x3ADC])
-                if rip_before == 0x85DF && cs_before == 0x0000 {
-                    let es_base: u64 = if cpu.regs().protected_mode() { cpu.regs().seg_cache.es.base as u64 } else { (cpu.regs().seg.es as u64) << 4 };
-                    let cmp_addr = es_base + 0x3ADC;
-                    let expected = beemu_mem::Bus::read32(&bus, cmp_addr);
-                    let actual = cpu.regs().gpr32(0);
-                    eprintln!("CHECKSUM CMP: EAX={actual:#010x} vs [ES:0x3ADC]={expected:#010x} (phys={cmp_addr:#010x}) CX={}", cpu.regs().gpr16(1));
                 }
 
                 match cpu.step(&mut bus, &mut pio, &mut clock) {
                     Ok(StopReason::Done) => {
-                        // Check if CS changed during this step
-                        let cs_after = cpu.regs().seg.cs;
-                        if cs_after != cs_before {
-                        let entry = format!(
-                            "### CS CHANGED: {cs_before:#06x}->{cs_after:#06x} ### instr={instructions} rip_before={rip_before:#018x} rip_after={:#018x} cr0={:#010x} sp={:#06x} ds={:#06x} es={:#06x} ss={:#06x} flags={:#06x}",
-                            cpu.regs().rip, cpu.regs().cr0, cpu.regs().gpr16(4),
-                            cpu.regs().seg.ds, cpu.regs().seg.es, cpu.regs().seg.ss,
-                            cpu.regs().rflags & 0xFFFF,
-                        );
-                        let mut buf = trace_buf.borrow_mut();
-                        if buf.len() >= 2000 { buf.pop_front(); }
-                        buf.push_back(entry.clone());
-                        // Also print to stderr immediately so we get ALL CS changes
-                        eprintln!("{entry}");
-                    }
+                        // RSP-sanity trap: during early boot the stack lives in
+                        // low RAM; a wild RSP means an instruction corrupted it.
+                        if rsp_trap && (cpu.regs.rsp < 0x1000 || (cpu.regs.rsp >= ram_size as u64 && cpu.regs.rsp < 0xFFFF_0000_0000_0000)) {
+                            eprintln!(
+                                "beemu: RSP went wild ({:#x}) at instr @ cs={cs_before:#06x} rip={rip_before:#018x}",
+                                cpu.regs.rsp
+                            );
+                            dump_trace_paged(&trace_buf, &mut cpu, &bus);
+                            errored = true;
+                            break;
+                        }
+                        // Value trap: catch the instruction that first sets a GPR
+                        // to BEEMU_VALTRAP (e.g. a specific error code) — pinpoints
+                        // where a computed value first goes wrong.
+                        // BEEMU_VALTRAP: fire when a RET returns the value (error
+                        // propagation). BEEMU_VALANY: fire when it first appears in
+                        // any low GPR (find where a value is computed).
+                        // BEEMU_TRUNCTRAP: catch the instruction that truncates a
+                        // 64-bit kernel pointer to 32 bits. In long mode a pointer
+                        // register holding 0x8xxxxxxx with a zero upper half is
+                        // almost always a sign-extension/width bug, so stop there
+                        // and dump the trace.
+                        // BEEMU_TRUNCAT=<hex rip>: when execution reaches that RIP
+                        // with a pointer register holding a truncated kernel address
+                        // (upper half zero, bit 31 set), stop and dump the trace so
+                        // the ring buffer shows which caller produced it.
+                        // BEEMU_RIPTRAP=<hex rip>: stop the first time execution
+                        // reaches this address and dump the ring buffer, which shows
+                        // the control transfer that got us there.
+                        if let Some(at) = rip_trap {
+                            if !valtrap_hit && cpu.regs().rip == at && instructions >= riptrap_after {
+                                valtrap_hit = true;
+                                let r = cpu.regs();
+                                eprintln!("beemu: RIPTRAP reached {at:#018x} (instr {instructions})");
+                                eprintln!("  rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x}",
+                                    r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.rsp);
+                                eprintln!("  r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
+                                    r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15);
+                                let (phys, faulted) = cpu.debug_translate(&bus, at);
+                                eprintln!("  cr3={:#x} translate(rip)={phys:#x} faulted={faulted}", cpu.regs().cr3);
+                                dump_watch_state(&mut cpu, &bus);
+                                dump_pointer_windows(&mut cpu, &bus);
+                                dump_guest_memory(&mut cpu, &bus);
+                                dump_trace_paged(&trace_buf, &mut cpu, &bus);
+                                errored = true;
+                                break;
+                            }
+                        }
+                        if stack_trap && !valtrap_hit
+                            && cpu.regs().seg.cs & 3 == 3
+                            && cpu.regs().rip >= 0x7000_0000_0000
+                            && cpu.regs().rip < 0x0000_8000_0000_0000
+                        {
+                            valtrap_hit = true;
+                            eprintln!(
+                                "beemu: STACKTRAP user code executing at {:#018x} (instr {instructions}) rsp={:#x} cr3={:#x} — corrupted return address/pointer (slot ~= rsp-8)",
+                                cpu.regs().rip, cpu.regs().rsp, cpu.regs().cr3
+                            );
+                            dump_trace_paged(&trace_buf, &mut cpu, &bus);
+                            errored = true;
+                            break;
+                        }
+                        if let Some(at) = trunc_at {
+                            if !valtrap_hit && cpu.regs().rip == at {
+                                let r = cpu.regs();
+                                for (name, v) in
+                                    [("rdi", r.rdi), ("rsi", r.rsi), ("rdx", r.rdx), ("rcx", r.rcx)]
+                                {
+                                    if v >> 32 == 0 && v & 0x8000_0000 != 0 {
+                                        valtrap_hit = true;
+                                        eprintln!(
+                                            "beemu: TRUNCAT {name}={v:#x} entering {at:#018x} (instr {instructions})"
+                                        );
+                                        dump_trace_paged(&trace_buf, &mut cpu, &bus);
+                                        errored = true;
+                                        break;
+                                    }
+                                }
+                                if errored { break; }
+                            }
+                        }
+                        if let Some(v) = valtrap {
+                            let r = cpu.regs();
+                            let hit = if valtrap_any {
+                                r.rax == v || r.rcx == v || r.rdx == v || r.rbx == v
+                                    || r.rsi == v || r.rdi == v || r.r8 == v || r.r9 == v
+                                    || r.r10 == v || r.r11 == v
+                            } else {
+                                cur_b0 == 0xC3 && r.rax == v
+                            };
+                            if hit && !valtrap_hit {
+                                valtrap_hit = true;
+                                eprintln!("beemu: VALTRAP {v:#x} @ rip={rip_before:#018x} (instr {instructions})");
+                                dump_trace_paged(&trace_buf, &mut cpu, &bus);
+                                errored = true;
+                                break;
+                            }
+                        }
+                        if bus.take_watch_hit() {
+                            eprintln!("WATCH: written by instr {instructions} rip={rip_before:#018x}");
+                        }
                         instructions += 1;
                     }
                     Ok(StopReason::Hlt) => {
+                        if !halted && rip_before != last_hlt_rip {
+                            last_hlt_rip = rip_before;
+                            eprintln!(
+                                "beemu: HLT @ cs={cs_before:#06x} rip={rip_before:#018x} IF={} instr={instructions}",
+                                cpu.regs().get_flag(beemu_cpu::regs::IF)
+                            );
+                            if let Ok(spec) = env::var("BEEMU_DUMP") {
+                                // spec = "addr:len" hex; dump raw bytes to a file for disasm.
+                                let parts: Vec<&str> = spec.split(':').collect();
+                                let addr = u64::from_str_radix(parts[0].trim_start_matches("0x"), 16).unwrap_or(0);
+                                let len = parts.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(64);
+                                let mut out = Vec::with_capacity(len as usize);
+                                for i in 0..len {
+                                    out.push(beemu_mem::Bus::read8(&bus, addr + i));
+                                }
+                                let _ = std::fs::write("/tmp/beemu_dump.bin", &out);
+                                eprintln!("beemu: dumped {len} bytes @ {addr:#x} to /tmp/beemu_dump.bin");
+                            }
+                            if env::var("BEEMU_HLTTRACE").is_ok() {
+                                dump_trace_paged(&trace_buf, &mut cpu, &bus);
+                            }
+                        }
                         halted = true;
                         break;
                     }
@@ -446,22 +956,58 @@ fn main() {
                         eprintln!(
                             "beemu: unimplemented @{ip:#018x}: opcode {opcode:#06x} ({note})"
                         );
-                        eprintln!("=== LAST 200 INSTRUCTIONS BEFORE CRASH ===");
-                        for line in trace_buf.borrow().iter() {
-                            eprintln!("  {line}");
-                        }
-                        eprintln!("=== END TRACE ===");
+                        dump_guest_memory(&mut cpu, &bus);
+                        dump_trace_paged(&trace_buf, &mut cpu, &bus);
+                        errored = true;
+                        break;
+                    }
+                    Err(CpuError::TripleFault { first, second, ip }) => {
+                        // Real hardware asserts shutdown here and the chipset
+                        // resets. Stopping instead is the useful behaviour for
+                        // an emulator: a reset loop would bury the guest state
+                        // that explains why the machine died.
+                        eprintln!(
+                            "beemu: TRIPLE FAULT @{ip:#018x} — #{second:#04x} raised while \
+                             delivering the double fault caused by #{first:#04x}"
+                        );
+                        eprintln!(
+                            "  the guest's #DF handler could not be entered: check its IDT gate, \
+                             its IST stack in the TSS, and cr3={:#x}",
+                            cpu.regs().cr3
+                        );
+                        dump_guest_memory(&mut cpu, &bus);
+                        dump_trace_paged(&trace_buf, &mut cpu, &bus);
                         errored = true;
                         break;
                     }
                     Err(e) => {
                         eprintln!("beemu: CPU error: {e}");
+                        dump_trace_paged(&trace_buf, &mut cpu, &bus);
                         halted = true;
                         break;
                     }
                 }
             }
         }
+
+        // Periodic progress heartbeat (opt-in) — shows the guest is advancing
+        // through code rather than spinning, without gigabytes of trace.
+        if progress_on
+            && instructions >= next_progress {
+                eprintln!(
+                    "beemu: progress {}M instrs, cs={:#06x} rip={:#018x} cr0={:#010x}",
+                    instructions / 1_000_000, cpu.regs().seg.cs, cpu.regs().rip, cpu.regs().cr0
+                );
+                if irq_dbg {
+                    let (irr, imr, isr) = pic.borrow().debug_state();
+                    let (prog, reload, counter, mode) = pit.borrow().debug_channel0();
+                    eprintln!(
+                        "  IF={} pic irr={irr:#04x} imr={imr:#04x} isr={isr:#04x} | pit ch0 programmed={prog} reload={reload} counter={counter} mode={mode} | irqs={irqs_delivered}",
+                        cpu.regs().get_flag(beemu_cpu::regs::IF)
+                    );
+                }
+                next_progress = instructions + 20_000_000;
+            }
 
         // 2b. Handle fast reset via port 0x92.
         if reset_requested.get() {
@@ -503,14 +1049,44 @@ fn main() {
             }
         }
 
-        // 3. Tick timers.
+        // 3. Tick timers. In deterministic mode (BEEMU_DET_TSC) the elapsed time
+        // is derived from the retired-instruction count instead of wall-clock, so
+        // interrupt timing — and thus the whole boot — replays identically. The
+        // rate below is a plausible ~1 GHz-equivalent (1 ns per instruction) which
+        // keeps timer ticks frequent enough without swamping the guest.
         let now = Instant::now();
-        let elapsed = now.duration_since(last_tick);
-        last_tick = now;
-        let elapsed_nanos = elapsed.as_nanos() as u64;
+        let elapsed_nanos = if det_tsc {
+            let d = instructions.saturating_sub(last_tick_instr);
+            last_tick_instr = instructions;
+            d
+        } else {
+            let elapsed = now.duration_since(last_tick);
+            last_tick = now;
+            elapsed.as_nanos() as u64
+        };
         pit.borrow_mut().tick(elapsed_nanos);
         lapic.borrow_mut().tick(elapsed_nanos);
         hpet.borrow_mut().tick(elapsed_nanos);
+
+        // 3b. Deliver any scripted keystrokes once the guest has gone quiet.
+        if keys_enabled && keys_attempts < KEYS_MAX_ATTEMPTS && instructions >= keys_at {
+            if halted {
+                keys_idle += 1;
+            } else {
+                keys_idle = 0;
+            }
+            if keys_idle >= KEYS_IDLE_SETTLE {
+                if let Some(text) = &keys_text {
+                    keys_attempts += 1;
+                    println!(
+                        "beemu: guest idle at {instructions} instructions — typing {} keystrokes (attempt {keys_attempts})",
+                        text.chars().count()
+                    );
+                    type_text(&kbc, text);
+                }
+                keys_idle = 0;
+            }
+        }
 
         // 4. Poll host events.
         let mut should_quit = false;
@@ -544,10 +1120,34 @@ fn main() {
             break;
         }
 
-        // 6. Sleep if halted with no pending interrupts.
+        // 6. A HLT with interrupts disabled can only be woken by NMI/SMI, which
+        // we don't deliver — treat it as a terminal dead halt (guest errored or
+        // finished) and stop immediately rather than busy-looping.
+        if halted && !cpu.regs.get_flag(beemu_cpu::regs::IF) {
+            eprintln!("beemu: dead halt (HLT with IF=0) @ rip={:#018x} — stopping", cpu.regs().rip);
+            let r = cpu.regs();
+            eprintln!("  rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x}",
+                r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.rsp);
+            eprintln!("  r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
+                r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15);
+            dump_trace_paged(&trace_buf, &mut cpu, &bus);
+            break;
+        }
+        // Otherwise, if halted with nothing pending, idle until an interrupt.
         if halted && !pic.borrow().pending_irqs() && lapic.borrow().pending_vector.is_none() {
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    // Translation statistics: the TLB hit rate says whether page walks are
+    // where the time goes before any effort is spent making them cheaper.
+    if env::var("BEEMU_TLBSTAT").is_ok() {
+        let (hits, misses) = cpu.tlb.stats();
+        let total = hits + misses;
+        let rate = if total == 0 { 0.0 } else { hits as f64 * 100.0 / total as f64 };
+        eprintln!(
+            "beemu: TLB {hits} hits, {misses} misses ({rate:.2}% hit rate) over {instructions} instructions"
+        );
     }
 
     // Final screen dump.
@@ -560,6 +1160,210 @@ fn main() {
         clock.tsc(),
         cpu.regs().rip
     );
+}
+
+/// Report the full mapping state of the `BEEMU_WATCH` address: which leaf
+/// page-table entry maps it, that entry's value, the physical address it
+/// resolves to, and the bytes stored there. Printed at a RIPTRAP hit so a
+/// value that "reverted" can be traced to either the data being overwritten
+/// or the page being remapped — including remaps that install an entirely
+/// new page-table page, which a watch on the old entry cannot see.
+fn dump_watch_state(cpu: &mut Interpreter, bus: &beemu_mem::PhysBus) {
+    let Some(w) = env::var("BEEMU_WATCH")
+        .ok()
+        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+    else {
+        return;
+    };
+    let pte_addr = cpu.debug_leaf_pte_addr(bus, w);
+    let pte_val = pte_addr.map(|p| {
+        beemu_mem::Bus::read32(bus, p) as u64 | ((beemu_mem::Bus::read32(bus, p + 4) as u64) << 32)
+    });
+    let (phys, faulted) = cpu.debug_translate(bus, w);
+    let mut bytes = [0u8; 8];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = cpu.debug_read_linear(bus, w + i as u64);
+    }
+    eprintln!(
+        "  [watch {w:#x}] pte@{pte_addr:x?} = {pte_val:x?} phys={phys:#x} faulted={faulted} bytes={}",
+        bytes.iter().map(|b| format!("{b:02x} ")).collect::<String>()
+    );
+    // The reads above translate through the TLB, so they show what the guest
+    // *would* see. Re-read straight from the frame named by the page tables:
+    // a mismatch means the TLB is serving a mapping the tables no longer have.
+    if let Some(pte) = pte_val {
+        let true_phys = (pte & 0x000F_FFFF_FFFF_F000) | (w & 0xFFF);
+        let raw: String = (0..8)
+            .map(|i| format!("{:02x} ", beemu_mem::Bus::read8(bus, true_phys + i)))
+            .collect();
+        eprintln!("  [watch {w:#x}] page-table frame phys={true_phys:#x} bytes={raw}");
+    }
+}
+
+/// On a RIPTRAP hit, hexdump a small window at every GPR that looks like a
+/// pointer. Chasing pointer arguments (e.g. a string passed on the stack or
+/// return addresses in a stack frame) otherwise costs one extra
+/// deterministic re-run per hop. With paging enabled the values are treated
+/// as linear addresses and read through the guest's page tables.
+fn dump_pointer_windows(cpu: &mut Interpreter, bus: &beemu_mem::PhysBus) {
+    let paging = cpu.regs().cr0 & (1 << 31) != 0;
+    let r = *cpu.regs();
+    let ram = bus.ram_size() as u64;
+    let named = [
+        ("rax", r.rax), ("rbx", r.rbx), ("rcx", r.rcx), ("rdx", r.rdx),
+        ("rsi", r.rsi), ("rdi", r.rdi), ("rbp", r.rbp), ("rsp", r.rsp),
+        ("r8", r.r8), ("r9", r.r9), ("r10", r.r10), ("r11", r.r11),
+        ("r12", r.r12), ("r13", r.r13), ("r14", r.r14), ("r15", r.r15),
+    ];
+    for (name, v) in named {
+        if v == 0 || (!paging && v + 64 > ram) {
+            continue;
+        }
+        let mut bytes = [0u8; 64];
+        let mut readable = true;
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = if paging {
+                cpu.debug_read_linear(bus, v + i as u64)
+            } else {
+                beemu_mem::Bus::read8(bus, v + i as u64)
+            };
+        }
+        // With paging, an unmapped pointer reads as all one value — skip it.
+        if paging && (bytes.iter().all(|&b| b == 0) || bytes.iter().all(|&b| b == 0xFF)) {
+            readable = false;
+        }
+        if !readable {
+            continue;
+        }
+        let hex: String = bytes.iter().map(|b| format!("{b:02x} ")).collect();
+        let ascii: String = bytes
+            .iter()
+            .map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' })
+            .collect();
+        eprintln!("  [{name}] {v:#010x}: {hex}");
+        eprintln!("  [{name}] ascii: {ascii}");
+    }
+    // Chase the return address at the top of the stack into a code window:
+    // after a wild jump/call the bytes just BEFORE the return address are the
+    // call site — dumping them here avoids a re-run, which matters once
+    // interrupt-timing entropy makes userspace layout differ between runs.
+    if paging {
+        let mut ret = 0u64;
+        for i in 0..8 {
+            ret |= (cpu.debug_read_linear(bus, r.rsp + i) as u64) << (i * 8);
+        }
+        if ret > 0x1000 {
+            let start = ret - 32;
+            let mut bytes = [0u8; 48];
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = cpu.debug_read_linear(bus, start + i as u64);
+            }
+            let hex: String = bytes.iter().map(|b| format!("{b:02x} ")).collect();
+            eprintln!("  [callsite] {start:#010x} (ret-32): {hex}");
+        }
+    }
+}
+
+/// Dump windows of guest memory to `/tmp/beemu_dump_<addr>.bin` for disassembly.
+///
+/// `BEEMU_DUMP=addr:len[,addr:len...]`  — `addr` is a *physical* address
+/// (hex, decimal `len`).
+/// `BEEMU_DUMPV=addr:len[,addr:len...]` — `addr` is a *linear/virtual*
+/// address, read through the guest's current page tables. Once the guest
+/// installs its own page tables the kernel's virtual addresses no longer map
+/// at a fixed offset from physical, so this is the only way to see the code
+/// actually being executed (including anything the guest has self-patched,
+/// such as alternatives and static calls).
+fn dump_guest_memory(cpu: &mut Interpreter, bus: &beemu_mem::PhysBus) {
+    let (specs, virt) = match (env::var("BEEMU_DUMPV"), env::var("BEEMU_DUMP")) {
+        (Ok(s), _) => (s, true),
+        (_, Ok(s)) => (s, false),
+        _ => return,
+    };
+    for spec in specs.split(',') {
+        let parts: Vec<&str> = spec.split(':').collect();
+        let addr = u64::from_str_radix(parts[0].trim_start_matches("0x"), 16).unwrap_or(0);
+        let len = parts.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(64);
+        let mut out = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            out.push(if virt {
+                cpu.debug_read_linear(bus, addr.wrapping_add(i))
+            } else {
+                beemu_mem::Bus::read8(bus, addr.wrapping_add(i))
+            });
+        }
+        let path = format!("/tmp/beemu_dump_{addr:x}.bin");
+        let _ = std::fs::write(&path, &out);
+        let kind = if virt { "linear" } else { "physical" };
+        eprintln!("beemu: dumped {len} bytes @ {kind} {addr:#x} to {path}");
+    }
+}
+
+/// Snapshot magic: format v1 = magic, instr#, regs (raw POD bytes), RAM.
+const SNAP_MAGIC: &[u8; 8] = b"BEEMUSN1";
+
+/// Serialize CPU registers + RAM to a file so a long boot (e.g. the ~1B-instr
+/// self-decompression) can be resumed instantly. `Regs` is `#[derive(Copy)]` POD,
+/// so a raw byte view round-trips within the same build. Device state is left
+/// fresh — at the snapshot point (kernel entry) the guest re-initializes devices.
+fn save_snapshot(path: &str, regs: &beemu_cpu::regs::Regs, ram: &[u8], instrs: u64) {
+    let rb = unsafe {
+        std::slice::from_raw_parts(
+            regs as *const beemu_cpu::regs::Regs as *const u8,
+            std::mem::size_of::<beemu_cpu::regs::Regs>(),
+        )
+    };
+    let mut buf = Vec::with_capacity(ram.len() + rb.len() + 32);
+    buf.extend_from_slice(SNAP_MAGIC);
+    buf.extend_from_slice(&instrs.to_le_bytes());
+    buf.extend_from_slice(&(rb.len() as u64).to_le_bytes());
+    buf.extend_from_slice(rb);
+    buf.extend_from_slice(&(ram.len() as u64).to_le_bytes());
+    buf.extend_from_slice(ram);
+    match std::fs::write(path, &buf) {
+        Ok(_) => eprintln!("beemu: snapshot saved to {path} ({} bytes) at instr {instrs}", buf.len()),
+        Err(e) => eprintln!("beemu: snapshot save failed: {e}"),
+    }
+}
+
+/// Load a snapshot written by [`save_snapshot`]. Returns (regs, ram, instr#).
+fn load_snapshot(path: &str) -> (beemu_cpu::regs::Regs, Vec<u8>, u64) {
+    let buf = std::fs::read(path).expect("read snapshot");
+    assert_eq!(&buf[0..8], SNAP_MAGIC, "bad snapshot magic");
+    let instrs = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+    let regs_len = u64::from_le_bytes(buf[16..24].try_into().unwrap()) as usize;
+    assert_eq!(regs_len, std::mem::size_of::<beemu_cpu::regs::Regs>(), "snapshot regs size mismatch (rebuilt?)");
+    let mut regs = beemu_cpu::regs::Regs::default();
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            buf[24..24 + regs_len].as_ptr(),
+            &mut regs as *mut beemu_cpu::regs::Regs as *mut u8,
+            regs_len,
+        );
+    }
+    let ram_off = 24 + regs_len;
+    let ram_len = u64::from_le_bytes(buf[ram_off..ram_off + 8].try_into().unwrap()) as usize;
+    let ram = buf[ram_off + 8..ram_off + 8 + ram_len].to_vec();
+    (regs, ram, instrs)
+}
+
+/// Print the last instructions leading up to a fault (ring-buffer contents).
+/// Dump the instruction ring buffer, reading each recorded RIP's opcode bytes
+/// through the guest's current page tables. Recording the bytes as the guest
+/// ran would cost two page walks per instruction; the addresses are enough,
+/// and the code they point at is still there when a fault stops the machine.
+fn dump_trace_paged(
+    buf: &std::collections::VecDeque<(u64, u16, u64, u8, u8)>,
+    cpu: &mut Interpreter,
+    bus: &dyn beemu_mem::Bus,
+) {
+    eprintln!("=== last {} instructions before fault ===", buf.len());
+    for (n, cs, rip, _, _) in buf.iter() {
+        let b0 = cpu.debug_read_linear(bus, *rip);
+        let b1 = cpu.debug_read_linear(bus, rip.wrapping_add(1));
+        eprintln!("  {n}: cs={cs:#06x} rip={rip:#018x} op={b0:02x}{b1:02x}");
+    }
+    eprintln!("=== end trace ===");
 }
 
 /// System Control port A (port 0x92): A20 gate control + fast reset.
@@ -594,5 +1398,25 @@ impl beemu_mem::Pio for A20Port {
             self.reset_requested.set(true);
             eprintln!("A20: RESET requested (port 0x92 = {:#04x})", v);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The scancode table has to agree with set 1, or a scripted keystroke
+    /// arrives as a different character than the one asked for.
+    #[test]
+    fn scancodes_match_set_one() {
+        assert_eq!(scancode_for('q'), Some((0x10, false)));
+        assert_eq!(scancode_for('a'), Some((0x1E, false)));
+        assert_eq!(scancode_for('z'), Some((0x2C, false)));
+        assert_eq!(scancode_for('1'), Some((0x02, false)));
+        assert_eq!(scancode_for('0'), Some((0x0B, false)));
+        assert_eq!(scancode_for('R'), Some((0x13, true)), "shifted");
+        assert_eq!(scancode_for('\n'), Some((0x1C, false)));
+        assert_eq!(scancode_for(' '), Some((0x39, false)));
+        assert_eq!(scancode_for('\u{1}'), None);
     }
 }
