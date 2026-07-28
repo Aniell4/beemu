@@ -119,7 +119,7 @@ impl Kvm {
         };
 
         Ok(Vm {
-            fd,
+            fd: std::rc::Rc::new(fd),
             vcpu_mmap_size: self.vcpu_mmap_size,
             slots: 0,
         })
@@ -128,9 +128,35 @@ impl Kvm {
 
 /// A virtual machine: its memory map and its vCPUs.
 pub struct Vm {
-    fd: OwnedFd,
+    fd: std::rc::Rc<OwnedFd>,
     vcpu_mmap_size: usize,
     slots: u32,
+}
+
+/// A handle that can raise interrupt lines on this machine's in-kernel
+/// controller, shareable with the device models that need to.
+///
+/// beemu's devices raise interrupts through beemu's own PIC. Under hardware
+/// virtualisation the kernel owns the controller — the guest's reads and
+/// writes of ports 0x20 and 0xA0 never reach userspace at all — so a raise
+/// has to be forwarded to it instead. This is what does the forwarding.
+#[derive(Clone)]
+pub struct IrqHandle(std::rc::Rc<OwnedFd>);
+
+impl IrqHandle {
+    /// Pulse a legacy interrupt line: up, then down.
+    ///
+    /// The devices that use this model edge-triggered interrupts — a raise is
+    /// an event, not a level they later clear — so the line is lowered
+    /// immediately, which is what the kernel's controller expects for one.
+    pub fn pulse(&self, irq: u32) -> io::Result<()> {
+        for level in [1u32, 0] {
+            let l = KvmIrqLevel { irq, level };
+            // SAFETY: the request takes a pointer to this structure.
+            unsafe { ioctl(self.0.as_raw_fd(), KVM_IRQ_LINE, &l as *const _ as u64)? };
+        }
+        Ok(())
+    }
 }
 
 impl Vm {
@@ -203,6 +229,11 @@ impl Vm {
         // SAFETY: the request takes a pointer to this structure.
         unsafe { ioctl(self.fd.as_raw_fd(), KVM_IRQ_LINE, &l as *const _ as u64)? };
         Ok(())
+    }
+
+    /// A handle for raising interrupt lines, shareable with device models.
+    pub fn irq_handle(&self) -> IrqHandle {
+        IrqHandle(self.fd.clone())
     }
 
     /// Create a virtual CPU.

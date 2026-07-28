@@ -399,120 +399,59 @@ fn main() {
         let disk_file = std::fs::read(disk_path.unwrap()).unwrap();
         is_iso = is_iso9660(&disk_file);
 
-        let boot_code: Vec<u8> = if is_iso {
+        // Resolve where the boot image lives — but do not load it. Reading it
+        // in is the firmware's job, through the disk controller, exactly as
+        // it would be on a machine that had no emulator underneath it. The
+        // VMM only answers the question firmware cannot: which sector.
+        let (boot_image_sector, boot_sector_count) = if is_iso {
             println!("beemu: ISO 9660 image detected, parsing El Torito boot record");
-            // Read the El Torito Boot Record Volume Descriptor at sector 17 (offset 0x8800).
-            // The boot catalog sector is at offset 0x47 in the boot record.
+            // The Boot Record Volume Descriptor is at sector 17 (0x8800), and
+            // names the boot catalogue; the initial entry is 0x20 into that.
             let boot_catalog_sector =
                 u32::from_le_bytes(disk_file[0x8800 + 0x47..0x8800 + 0x4B].try_into().unwrap());
-            let cat_off = boot_catalog_sector as usize * 0x800;
-            // The initial/default boot entry is at offset 0x20 in the boot catalog.
-            let init_off = cat_off + 0x20;
-            let boot_image_sector =
+            let init_off = boot_catalog_sector as usize * 0x800 + 0x20;
+            let sector =
                 u32::from_le_bytes(disk_file[init_off + 0x08..init_off + 0x0C].try_into().unwrap());
-            let boot_image_sectors =
+            // The count is in 512-byte virtual sectors; the medium's own
+            // sectors are 2048, which is what the firmware reads.
+            let virtual_sectors =
                 u16::from_le_bytes(disk_file[init_off + 0x06..init_off + 0x08].try_into().unwrap());
-            // The size is in 512-byte sectors. For ISO, the boot image data
-            // starts at the given ISO sector (2048 bytes each).
-            let bi_off = boot_image_sector as usize * 0x800;
-            // Load enough sectors to cover the boot image. For isolinux,
-            // the BIOS loads the specified number of 512-byte sectors.
-            let load_size = (boot_image_sectors as usize * 512).min(0x8000); // cap at 32KB
-            // But the data in the ISO is in 2048-byte sectors. We need to
-            // read from the ISO's 2048-byte sectors and extract 512-byte
-            // virtual sectors.
-            let mut boot_data = Vec::with_capacity(load_size);
-            let mut remaining = load_size;
-            let mut iso_offset = bi_off;
-            while remaining > 0 && iso_offset < disk_file.len() {
-                let chunk_end = (iso_offset + 0x800).min(disk_file.len());
-                let chunk = &disk_file[iso_offset..chunk_end];
-                let take = chunk.len().min(remaining);
-                boot_data.extend_from_slice(&chunk[..take]);
-                remaining -= take;
-                iso_offset += 0x800;
-            }
+            let iso_sectors = (virtual_sectors as u32 * 512).div_ceil(0x800).max(1) as u16;
             println!(
-                "beemu: El Torito boot image at ISO sector {}, {} bytes loaded",
-                boot_image_sector, boot_data.len()
+                "beemu: El Torito boot image at ISO sector {sector}, \
+                 {iso_sectors} sectors for the firmware to load"
             );
-            boot_data
+            (sector, iso_sectors)
         } else {
-            // Raw disk image: load the first 512 bytes (MBR).
-            println!("beemu: raw disk image, loading MBR from sector 0");
-            disk_file[..512.min(disk_file.len())].to_vec()
+            println!("beemu: raw disk image, the firmware will load its MBR");
+            (0, 1)
         };
 
-        if boot_code.len() < 512 {
-            eprintln!("beemu: boot code too small ({} bytes)", boot_code.len());
-            std::process::exit(1);
-        }
-
-        // Load the boot code into memory at 0x7C00.
-        let load_len = boot_code.len().min(0x8000); // cap at 32KB
-        bus.load_ram(MBR_LOAD, &boot_code[..load_len]);
-
-        // Populate the real-mode IVT with BIOS handler stubs.
-        // ISOLINUX's bounce code reads the IVT to find BIOS handler addresses,
-        // then jumps to them directly (not via INT). We need real handler
-        // code at those addresses that executes the corresponding INT and IRETs.
-        // Our BiosHandler intercepts the INT and handles it in Rust.
-        //
-        // We place the stubs at 0xF000:0x0000 + (vector * 4). Each stub is:
-        //   INT n    ; 2 bytes (CD xx)
-        //   IRET     ; 1 byte (CF)
-        //   Total: 3 bytes per stub.
-        // The IVT entry for vector N points to 0xF000:(N * 4).
-        for vec in 0..256u32 {
-            let stub_ip = (vec * 4) as u16;
-            let ivt_addr = vec * 4;
-            // Write IVT entry: IP=stub_ip, CS=0xF000
-            let ivt_entry = [
-                (stub_ip & 0xFF) as u8,
-                (stub_ip >> 8) as u8,
-                0x00, // CS low = 0x00
-                0xF0, // CS high = 0xF0
-            ];
-            bus.load_ram(ivt_addr as u64, &ivt_entry);
-            // Write the stub at 0xF000:stub_ip = physical 0xF0000 + stub_ip
-            let stub_phys = 0xF0000u64 + stub_ip as u64;
-            // Vector 0x1C (user timer hook) defaults to a bare IRET: it is a
-            // guest-owned hook the BIOS *invokes*, not a BIOS service — an
-            // `INT 0x1C` stub would vector straight back to itself and recurse
-            // until the stack is destroyed.
-            let stub_code = if vec == 0x1C {
-                [0xCF, 0xCF, 0xCF] // IRET
-            } else {
-                [0xCD, vec as u8, 0xCF] // INT n; IRET
-            };
-            bus.load_ram(stub_phys, &stub_code);
-        }
-        // The timer tick (vector 8) needs a 5-byte handler — a real BIOS's
-        // INT 08h invokes the user timer hook INT 1Ch after updating the BDA
-        // tick, and guests chain their clocks off it (syslinux's __jiffies
-        // lives in an INT 1Ch handler). That doesn't fit the 4-byte stub
-        // grid, so it lives past the stub table and IVT[8] points there.
-        const INT08_STUB_IP: u16 = 0x0480;
-        bus.load_ram(8 * 4, &[
-            (INT08_STUB_IP & 0xFF) as u8,
-            (INT08_STUB_IP >> 8) as u8,
-            0x00,
-            0xF0,
-        ]);
-        bus.load_ram(
-            0xF0000 + INT08_STUB_IP as u64,
-            &[0xCD, 0x08, 0xCD, 0x1C, 0xCF], // INT 08h; INT 1Ch; IRET
+        // Install the firmware and tell it about the machine. It builds the
+        // IVT, the BIOS data area and the video state itself, then loads the
+        // boot image through the disk controller — all as guest code, which
+        // is what lets the same firmware serve the interpreter, the JIT and
+        // hardware virtualisation without any of them intercepting anything.
+        beemu::firmware::install(
+            &mut bus,
+            ram_size as u64,
+            Some(beemu::firmware::BootImage {
+                lba: boot_image_sector,
+                sectors: boot_sector_count,
+                drive: if is_iso { 0xE0 } else { 0x80 },
+            }),
         );
 
-        // Set real-mode entry state (BIOS standard).
-        cpu.regs.seg.cs = 0;
-        cpu.regs.rip = MBR_LOAD;
+        // Power-on state: the reset vector, exactly where the silicon starts.
+        // Selector 0xF000 gives a real-mode base of 0xF0000, so the reset
+        // vector is at 0xFFFF0 — the last sixteen bytes of the ROM, which is
+        // where the far jump into the firmware sits.
+        cpu.regs.seg.cs = 0xF000;
+        cpu.regs.rip = 0xFFF0;
         cpu.regs.seg.ds = 0;
         cpu.regs.seg.es = 0;
         cpu.regs.seg.ss = 0;
-        cpu.regs.set_gpr16(4, 0x7C00); // SP
-        // DL = boot drive number (0x80 for first disk, 0xE0 for CD).
-        cpu.regs.set_gpr8(2, if is_iso { 0xE0 } else { 0x80 });
+        cpu.regs.set_gpr16(4, 0x7000);
     } else {
         is_iso = false;
         // Boot the built-in Phase 3 kernel.

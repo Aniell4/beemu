@@ -66,9 +66,15 @@ init:
     call install_ivt
     call init_bda
     call vga_init
+    call init_pic
 
     mov si, msg_banner
     call print_string
+
+    ; Interrupts on before anything is handed control. A loader that waits at
+    ; a prompt does so with `hlt`, which never returns if the timer and the
+    ; keyboard cannot reach the CPU.
+    sti
 
     ; Hand control to the boot device.
     int 0x19
@@ -117,8 +123,159 @@ install_ivt:
     mov di, 0x19 * 4
     mov word [es:di], int19
     mov word [es:di + 2], ROM_SEG
+
+    ; The hardware interrupts. Every one of these must acknowledge the
+    ; controller before returning: an unacknowledged interrupt leaves the PIC
+    ; refusing everything below it, which stops the timer as surely as the
+    ; line that raised it.
+    mov di, 0x08 * 4
+    mov word [es:di], irq0_timer
+    mov word [es:di + 2], ROM_SEG
+    mov di, 0x09 * 4
+    mov word [es:di], irq1_keyboard
+    mov word [es:di + 2], ROM_SEG
+    mov cx, 6                   ; IRQs 2-7
+    mov di, 0x0A * 4
+.irq_master:
+    mov word [es:di], irq_master_ack
+    mov word [es:di + 2], ROM_SEG
+    add di, 4
+    loop .irq_master
+    mov cx, 8                   ; IRQs 8-15
+    mov di, 0x70 * 4
+.irq_slave:
+    mov word [es:di], irq_slave_ack
+    mov word [es:di + 2], ROM_SEG
+    add di, 4
+    loop .irq_slave
+
+    ; INT 1Ch is the guest's own hook, invoked by the timer handler. It
+    ; defaults to a bare IRET — pointing it at anything that raises INT 1Ch
+    ; would recurse until the stack was gone.
+    mov di, 0x1C * 4
+    mov word [es:di], int_ignore
+    mov word [es:di + 2], ROM_SEG
     pop es
     pop ds
+    ret
+
+; ---------------------------------------------------------------------------
+; IRQ 0 — the timer. Advance the tick the BDA publishes, give the guest its
+; hook, then acknowledge.
+; ---------------------------------------------------------------------------
+irq0_timer:
+    push ax
+    push ds
+    push bx
+    mov ax, BDA_SEG
+    mov ds, ax
+    ; The 32-bit tick count at 0x6C, wrapping once a day at 0x1800B0.
+    add word [0x6C], 1
+    adc word [0x6E], 0
+    cmp word [0x6E], 0x18
+    jb .no_wrap
+    cmp word [0x6C], 0x00B0
+    jb .no_wrap
+    mov word [0x6C], 0
+    mov word [0x6E], 0
+    mov byte [0x70], 1          ; the rollover flag
+.no_wrap:
+    pop bx
+    pop ds
+    pop ax
+    int 0x1C                    ; the guest's hook, as a real BIOS does
+    push ax
+    mov al, 0x20
+    out 0x20, al                ; end of interrupt
+    pop ax
+    iret
+
+; ---------------------------------------------------------------------------
+; IRQ 1 — the keyboard. Take the byte from the controller and put it in the
+; ring buffer the BDA publishes, which is where INT 16h reads from.
+; ---------------------------------------------------------------------------
+irq1_keyboard:
+    push ax
+    push bx
+    push ds
+    mov ax, BDA_SEG
+    mov ds, ax
+
+    in al, 0x60
+    call scan_to_ascii          ; AL = ascii, AH = scan code
+    or al, al
+    jz .done                    ; a release, or a key with no character
+
+    mov bx, [0x1C]              ; tail
+    push bx
+    add bx, 2
+    cmp bx, 0x3E                ; past the end of the buffer?
+    jb .no_wrap
+    mov bx, 0x1E
+.no_wrap:
+    cmp bx, [0x1A]              ; would it meet the head? then it is full
+    je .full
+    mov [0x1C], bx
+    pop bx
+    mov [bx], ax                ; ascii in the low byte, scan code above
+    jmp .done
+.full:
+    pop bx
+.done:
+    mov al, 0x20
+    out 0x20, al
+    pop ds
+    pop bx
+    pop ax
+    iret
+
+; Acknowledge and return: a line nothing has claimed yet.
+irq_master_ack:
+    push ax
+    mov al, 0x20
+    out 0x20, al
+    pop ax
+    iret
+
+irq_slave_ack:
+    push ax
+    mov al, 0x20
+    out 0xA0, al                ; the slave first, then the master
+    out 0x20, al
+    pop ax
+    iret
+
+; ---------------------------------------------------------------------------
+; Put the interrupt controllers where a PC has them: the master's eight lines
+; at vectors 0x08-0x0F, the slave's at 0x70-0x77. The processor's own
+; exceptions occupy 0x00-0x1F, so the master overlaps them — that collision is
+; part of the architecture, and every operating system remaps it later.
+; ---------------------------------------------------------------------------
+init_pic:
+    mov al, 0x11                ; ICW1: begin initialisation, ICW4 to follow
+    out 0x20, al
+    out 0xA0, al
+
+    mov al, 0x08                ; ICW2: master vector base
+    out 0x21, al
+    mov al, 0x70                ; ICW2: slave vector base
+    out 0xA1, al
+
+    mov al, 0x04                ; ICW3: a slave is attached to line 2
+    out 0x21, al
+    mov al, 0x02                ; ICW3: this slave is on line 2
+    out 0xA1, al
+
+    mov al, 0x01                ; ICW4: 8086 mode
+    out 0x21, al
+    out 0xA1, al
+
+    ; Unmask the timer, the keyboard and the cascade; leave the rest masked
+    ; until something claims them.
+    mov al, 0xF8                ; master: lines 0, 1, 2 enabled
+    out 0x21, al
+    mov al, 0xFF
+    out 0xA1, al
     ret
 
 ; ---------------------------------------------------------------------------
@@ -152,7 +309,143 @@ int10:
     je .write_char_attr
     cmp ah, 0x13
     je .write_string
+    cmp ah, 0x06
+    je .scroll
+    cmp ah, 0x07
+    je .scroll
+    cmp ah, 0x0F
+    je .get_mode
     iret
+
+.get_mode:
+    push ds
+    push bx
+    mov bx, BDA_SEG
+    mov ds, bx
+    mov al, [BDA_VIDEO_MODE]
+    mov ah, [BDA_VIDEO_COLS]
+    pop bx
+    pop ds
+    xor bh, bh                  ; page zero
+    iret
+
+; Scroll or blank a window — the call that clears the screen, and the one
+; whose absence left ISOLINUX drawing over whatever was already there.
+;   AH = 6 up, 7 down.  AL = lines, or 0 to blank the whole window.
+;   BH = attribute for the blanked lines.
+;   CH, CL = top-left row and column.  DH, DL = bottom-right.
+.scroll:
+    push bp
+    mov bp, sp
+    sub sp, 16                  ; locals, addressed below
+    push es
+    push ds
+    pusha
+
+    ; Clamp to the screen: callers do ask for row 25.
+    cmp dh, 24
+    jbe .row_ok
+    mov dh, 24
+.row_ok:
+    cmp dl, 79
+    jbe .col_ok
+    mov dl, 79
+.col_ok:
+    cmp ch, dh
+    ja .scroll_done
+    cmp cl, dl
+    ja .scroll_done
+
+    mov [bp - 2], bh            ; attribute
+    movzx bx, ch
+    mov [bp - 4], bx            ; top row
+    movzx bx, cl
+    mov [bp - 6], bx            ; left column
+    movzx bx, dh
+    sub bx, [bp - 4]
+    inc bx
+    mov [bp - 8], bx            ; rows in the window
+    movzx bx, dl
+    sub bx, [bp - 6]
+    inc bx
+    mov [bp - 10], bx           ; columns in the window
+
+    movzx bx, al                ; lines requested
+    or bx, bx
+    jz .whole
+    cmp bx, [bp - 8]
+    jb .have_lines
+.whole:
+    mov bx, [bp - 8]            ; zero, or too many, means the whole window
+.have_lines:
+    mov [bp - 12], bx
+
+    mov ax, VGA_TEXT_SEG
+    mov es, ax
+    mov ds, ax
+
+    ; Move the rows that survive, from the top down.
+    mov word [bp - 14], 0
+.move:
+    mov cx, [bp - 8]
+    sub cx, [bp - 12]
+    cmp [bp - 14], cx
+    jae .blank
+    mov ax, [bp - 4]
+    add ax, [bp - 14]
+    call .row_addr
+    mov di, ax                  ; destination
+    mov ax, [bp - 4]
+    add ax, [bp - 14]
+    add ax, [bp - 12]
+    call .row_addr
+    mov si, ax                  ; source, `lines` further down
+    mov cx, [bp - 10]
+    rep movsw
+    inc word [bp - 14]
+    jmp .move
+
+    ; Blank the rows that were vacated.
+.blank:
+    mov word [bp - 14], 0
+.blank_row:
+    mov cx, [bp - 12]
+    cmp [bp - 14], cx
+    jae .scroll_done
+    mov ax, [bp - 4]
+    add ax, [bp - 8]
+    sub ax, [bp - 12]
+    add ax, [bp - 14]
+    call .row_addr
+    mov di, ax
+    mov cx, [bp - 10]
+    mov ah, [bp - 2]
+    mov al, ' '
+    rep stosw
+    inc word [bp - 14]
+    jmp .blank_row
+
+.scroll_done:
+    popa
+    pop ds
+    pop es
+    mov sp, bp
+    pop bp
+    iret
+
+; AX = absolute row in, AX = byte offset of its first in-window cell out.
+; The window's left column comes from the caller's frame. Local to INT 10h so
+; that it does not close the scope the handlers below it are named in.
+.row_addr:
+    push bx
+    push dx
+    mov bx, 80
+    mul bx                      ; DX:AX = row * 80
+    add ax, [bp - 6]
+    shl ax, 1                   ; two bytes a cell
+    pop dx
+    pop bx
+    ret
 
 .set_mode:
     push ds
@@ -371,54 +664,65 @@ int16:
     xor ax, ax
     iret
 
+; Take the next key, waiting for one. Reads the ring buffer IRQ 1 fills.
 .getkey:
-    push dx
+    push ds
+    push bx
+    push ax
+    mov ax, BDA_SEG
+    mov ds, ax
+    pop ax
 .wait:
-    mov dx, 0x64
-    in al, dx
-    test al, 1
-    jnz .have
-    hlt                         ; nothing yet: idle until an interrupt
+    mov bx, [0x1A]              ; head
+    cmp bx, [0x1C]              ; tail
+    jne .have
+    ; `INT` cleared IF on the way in, so without this the halt below would
+    ; wait for an interrupt that can never be delivered. IRET restores the
+    ; caller's flags, so enabling them here is not visible to the caller.
+    sti
+    hlt
     jmp .wait
 .have:
-    mov dx, 0x60
-    in al, dx
-    pop dx
-    call scan_to_ascii
+    mov ax, [bx]                ; AL = ascii, AH = scan code
+    add bx, 2
+    cmp bx, 0x3E
+    jb .stored
+    mov bx, 0x1E
+.stored:
+    mov [0x1A], bx
+    pop bx
+    pop ds
     iret
 
+; Is one waiting? ZF clear means yes, and the key stays in the buffer.
 .peek:
-    push dx
-    mov dx, 0x64
-    in al, dx
-    test al, 1
-    jz .empty
-    mov dx, 0x60
-    in al, dx
-    pop dx
-    call scan_to_ascii
-    ; ZF clear means a key is available.
+    push ds
+    push bx
     push ax
+    mov ax, BDA_SEG
+    mov ds, ax
     pop ax
-    or al, al
-    jz .peek_zero
-    clc
-    and byte [cs:zf_clear], 0xFF
-    iret
-.peek_zero:
-    clc
-    iret
+    mov bx, [0x1A]
+    cmp bx, [0x1C]
+    je .empty
+    mov ax, [bx]
+    pop bx
+    pop ds
+    ; Return with ZF clear. `or` on a non-zero word does that, and every
+    ; entry in the buffer has a non-zero character by construction.
+    or ax, ax
+    retf 2                      ; drop the caller's flags: ZF is the answer
 .empty:
-    pop dx
+    pop bx
+    pop ds
     xor ax, ax
-    stc                         ; and ZF set, meaning nothing waiting
-    iret
+    ; ZF set, meaning nothing is waiting.
+    cmp ax, ax
+    retf 2
 
 .shift_flags:
     xor ax, ax
     iret
-
-zf_clear: db 0
 
 ; AL = scan code in; AL = ASCII, AH = scan code out.
 scan_to_ascii:
