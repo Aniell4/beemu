@@ -892,6 +892,47 @@ fn translate_one(
                     let reg = m.reg | ((l.rex & 0x04) << 1);
                     let is_load = l.opcode == 0x8B;
                     let is_store = l.opcode == 0x89;
+                    // MOVZX and MOVSX from memory: the largest single
+                    // fallback a boot executes, at 47.8 million, and the
+                    // reason the memory path was worth extending at all.
+                    // The source is memory, so the AH/CH/DH/BH trap that
+                    // the register form has to avoid cannot arise here.
+                    let ext_from = match l.opcode {
+                        0x0FB6 | 0x0FBE => Some(1u8),
+                        0x0FB7 | 0x0FBF => Some(2u8),
+                        _ => None,
+                    };
+                    if let Some(src) = ext_from {
+                        let signed = matches!(l.opcode, 0x0FBE | 0x0FBF);
+                        emit_addr(e, state, &m);
+                        // Probed as four bytes though only one or two are
+                        // read: the load below is a 32-bit one, and this
+                        // keeps it inside the page the probe checked. The
+                        // cost is a fallback for an operand within three
+                        // bytes of a page end, and nothing else.
+                        let slow = emit_probe(e, tlb, ram, false, 4);
+                        e.mov_r_mem_w(Reg::Rax, Reg::Rsi, 0, false);
+                        e.movx_r_r(Reg::Rax, Reg::Rax, src, signed);
+                        if !wide {
+                            e.alu_r_imm32_w(AluOp::And, Reg::Rax, -1, false);
+                        }
+                        e.mov_mem_r(state, gpr_at(reg), Reg::Rax);
+                        let done = e.jmp_rel32();
+                        for sp in slow {
+                            e.patch_to_here(sp);
+                        }
+                        emit_addr(e, state, &m);
+                        e.mov_r_r(Reg::Rdx, Reg::Rax);
+                        call_mem_read(e, ctx, m.seg, src, leaves);
+                        e.movx_r_r(Reg::Rax, Reg::Rax, src, signed);
+                        if !wide {
+                            e.alu_r_imm32_w(AluOp::And, Reg::Rax, -1, false);
+                        }
+                        e.mov_mem_r(state, gpr_at(reg), Reg::Rax);
+                        e.patch_to_here(done);
+                        advance_rip(e, state, l.len);
+                        return Some((How::Native, l.len));
+                    }
                     if is_load || is_store {
                         let size: u8 = if wide { 8 } else { 4 };
                         emit_addr(e, state, &m);
