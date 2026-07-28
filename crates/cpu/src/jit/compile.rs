@@ -778,6 +778,41 @@ fn translate_one(
                     _ => {}
                 }
 
+                // Group 3 on a byte: TEST against an immediate, NOT and
+                // NEG. The largest remaining fallback a boot executes, at
+                // 17.4 million. The multiplies and divides in the same group
+                // write register pairs and stay with the interpreter.
+                if l.opcode == 0xF6 && !class_off(b'f') {
+                    let ext = (modrm >> 3) & 7;
+                    match ext {
+                        0 | 1 => {
+                            if let Some((imm_at, _)) = l.imm_at {
+                                let imm = read(at + imm_at as u32);
+                                e.mov_r8_mem(Reg::Rax, state, rb);
+                                // TEST is the 0xF6 /0 immediate form, which
+                                // has no ALU opcode of its own; AND against a
+                                // copy sets the same flags and stores nothing.
+                                e.alu_r8_imm8(4, Reg::Rax, imm);
+                                e.merge_flags(state, Reg::Rcx, Reg::Rdx);
+                                advance_rip(e, state, l.len);
+                                return Some((How::Native, l.len));
+                            }
+                        }
+                        2 | 3 => {
+                            e.mov_r8_mem(Reg::Rax, state, rb);
+                            e.unary_r8(ext, Reg::Rax);
+                            e.mov_mem_r8(state, rb, Reg::Rax);
+                            if ext == 3 {
+                                // NOT sets no flags; NEG sets them all.
+                                e.merge_flags(state, Reg::Rcx, Reg::Rdx);
+                            }
+                            advance_rip(e, state, l.len);
+                            return Some((How::Native, l.len));
+                        }
+                        _ => {}
+                    }
+                }
+
                 // ALU r/m8, imm8. ADC and SBB among them read the carry, so
                 // the guest's flags go into the host's first.
                 if l.opcode == 0x80 {

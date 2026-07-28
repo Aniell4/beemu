@@ -195,6 +195,13 @@ impl Emitter {
         self.mem_disp32(src, base, disp);
     }
 
+    /// `not r8` (ext 2) or `neg r8` (ext 3).
+    pub fn unary_r8(&mut self, ext: u8, dst: Reg) {
+        self.rex(false, false, false, dst.ext());
+        self.byte(0xF6);
+        self.modrm(0b11, ext, dst.low3());
+    }
+
     /// `test r8, r8`
     pub fn test_r8_r8(&mut self, a: Reg, b: Reg) {
         self.rex(false, b.ext(), false, a.ext());
