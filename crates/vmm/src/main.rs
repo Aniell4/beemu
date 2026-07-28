@@ -574,6 +574,9 @@ fn main() {
     // how many instructions it is amortised over. Blocks end at control flow,
     // so a JIT that returns here per block pays it far more often.
     let mut loop_iters: u64 = 0;
+    let phases_on = env::var("BEEMU_PHASES").is_ok();
+    let mut next_phase: u64 = 1_000_000_000;
+    let phase_t0 = Instant::now();
 
     // Initialize the PIC.
     {
@@ -1118,6 +1121,18 @@ fn main() {
         }
 
         loop_iters += 1;
+        // Where a boot's wall time goes, phase by phase (BEEMU_PHASES): one
+        // line per billion instructions with the wall clock beside it, so a
+        // gap against another build can be placed in decompression, kernel or
+        // userspace instead of argued about.
+        if phases_on && instructions >= next_phase {
+            next_phase += 1_000_000_000;
+            eprintln!(
+                "PHASE {}G instrs at {:.0}s wall",
+                instructions / 1_000_000_000,
+                phase_t0.elapsed().as_secs_f64()
+            );
+        }
         // 3. Tick timers. In deterministic mode (BEEMU_DET_TSC) the elapsed time
         // is derived from the retired-instruction count instead of wall-clock, so
         // interrupt timing — and thus the whole boot — replays identically. The

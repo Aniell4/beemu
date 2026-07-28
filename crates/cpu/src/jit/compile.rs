@@ -31,11 +31,12 @@ pub const MAX_BLOCK_INSTRS: u32 = 64;
 
 /// A block must earn its translation: compiling costs far more than
 /// interpreting once, so only code that repeats is worth it.
-/// Ninety-six, from a six-point sweep at the enlarged buffer: patience wins.
+/// From repeated sweeps at the enlarged buffer: patience wins, and the
+/// frontier is flat from 128 to 768 with the peak at 128.
 /// Eager thresholds compile marginal blocks that evict the genuinely hot ones
 /// from the direct-mapped table — at eight, two billion instructions took
 /// 108s with 40.7% reaching a block; at ninety-six, 47s with 84.2%.
-pub const HOT_THRESHOLD: u32 = 96;
+pub const HOT_THRESHOLD: u32 = 128;
 
 /// Fewest guest instructions worth entering a block for.
 ///
@@ -151,6 +152,23 @@ pub fn paranoid() -> bool {
 /// (hex). A bisection handle: halving the window per run names the one branch
 /// whose translation disagrees with the interpreter, without reading every
 /// branch in the guest.
+/// The same bisection handle for the memory-operand path
+/// (`BEEMU_JIT_MLO`/`BEEMU_JIT_MHI`, hex).
+pub fn mem_window(rip: u64) -> bool {
+    use std::sync::OnceLock;
+    static W: OnceLock<(u64, u64)> = OnceLock::new();
+    let (lo, hi) = *W.get_or_init(|| {
+        let g = |n: &str, d: u64| {
+            std::env::var(n)
+                .ok()
+                .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+                .unwrap_or(d)
+        };
+        (g("BEEMU_JIT_MLO", 0), g("BEEMU_JIT_MHI", u64::MAX))
+    });
+    rip >= lo && rip < hi
+}
+
 pub fn branch_window(rip: u64) -> bool {
     use std::sync::OnceLock;
     static W: OnceLock<(u64, u64)> = OnceLock::new();
@@ -956,6 +974,12 @@ fn translate_one(
                 .wrapping_add(l.len as u64)
                 .wrapping_add(disp as u64);
             let c = cond_of((l.opcode & 0xF) as u8);
+            // A rel32 within 15 bytes of i32::MAX would overflow the relative
+            // add below; no real code branches that far, and the interpreter
+            // handles whatever does.
+            if (l.len as i64 + disp).abs() > i32::MAX as i64 {
+                return fallback_one(e, ctx, l.len);
+            }
 
             load_guest_flags(e, state);
             let taken = e.jcc_rel32(c);
@@ -964,7 +988,17 @@ fn translate_one(
             let carry_on = e.jmp_rel32();
             // Taken: land RIP on the target and leave the block.
             e.patch_to_here(taken);
-            e.mov_r_imm64(Reg::Rax, target);
+            // The target is stored *relatively* — current RIP plus the
+            // branch's own length and displacement — never as the absolute
+            // address it resolved to at translation time. Blocks are keyed
+            // by physical page precisely so that a page mapped into many
+            // address spaces shares one translation; libc's pages are the
+            // canonical case, mapped at a different base in every process.
+            // An absolute target would send every process but the first to
+            // the address the block was compiled in, which is a wild jump
+            // into someone else's address space.
+            e.mov_r_mem(Reg::Rax, state, RIP_OFF);
+            e.alu_r_imm32(AluOp::Add, Reg::Rax, l.len as i32 + disp as i32);
             e.mov_mem_r(state, RIP_OFF, Reg::Rax);
             // Accumulated, not stored: a block that loops in place passes
             // this point once per iteration, and each pass adds what that
@@ -1103,7 +1137,11 @@ fn translate_one(
     // zeroed, which is what the same host instruction without REX.W does, and
     // a 32-bit store writes four bytes. Restricting this to REX.W left most of
     // what runs going through the interpreter.
-    if translatable && regs.long_mode_active() && !class_off(b'm') {
+    if translatable
+        && regs.long_mode_active()
+        && !class_off(b'm')
+        && mem_window(regs.rip.wrapping_add(at as u64))
+    {
         if let Some(modrm_at) = l.modrm_at {
             let modrm = read(at + modrm_at as u32);
             if modrm >> 6 != 3 && l.seg_override.is_none() {
