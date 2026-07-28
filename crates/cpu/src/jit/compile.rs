@@ -1341,12 +1341,25 @@ pub fn compile_min(
         if start_page_off + at >= 0x1000 {
             break;
         }
+        // Marks for rolling the instruction back out if it cannot stay.
+        let code_mark = e.code.len();
+        let leaves_mark = leaves.len();
         let Some((how, len)) =
             translate_one(&mut e, regs, read, at, ctx, state, tlb, ram, &mut leaves, native, body_at)
         else {
             break;
         };
         if start_page_off + at + len as u32 > 0x1000 {
+            // The instruction straddles the page boundary, and a block's
+            // identity — and its invalidation — is its start page alone, so
+            // it cannot stay. Its code is already emitted, though, and
+            // breaking with it in place made the block *execute* it while
+            // counting everything but it: one uncounted instruction per
+            // page-edge block, a count that drifted from the interpreter's,
+            // and under deterministic time a TSC that drifted with it. Roll
+            // the emission back so the block truly ends at the boundary.
+            e.code.truncate(code_mark);
+            leaves.truncate(leaves_mark);
             break;
         }
         if how == How::Native {

@@ -142,6 +142,13 @@ pub struct Interpreter {
     state_hash_every: u64,
     /// Instruction count the next fingerprint is due at.
     next_state_hash: u64,
+    /// Per-step RIP tracing inside an instruction-count window
+    /// (`BEEMU_STEPN_LO`/`BEEMU_STEPN_HI`, decimal). Unlike fingerprint
+    /// sampling this does not gate block entry, so the JIT's behaviour is
+    /// undisturbed — fallbacks print here and block entries print themselves,
+    /// which brackets the natively run instructions.
+    stepn_lo: u64,
+    stepn_hi: u64,
     /// Watch for a third-party bootloader jumping back to 0000:7C00, which
     /// means it gave up and reset itself. Only meaningful when booting a disc.
     pub watch_iso_reset: bool,
@@ -296,6 +303,14 @@ impl Interpreter {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or_else(crate::diff::interval_from_env),
+            stepn_lo: std::env::var("BEEMU_STEPN_LO")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(u64::MAX),
+            stepn_hi: std::env::var("BEEMU_STEPN_HI")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
             watch_iso_reset: false,
             iso_reset: false,
             fpu: crate::x87::Fpu::new(),
@@ -522,6 +537,9 @@ impl Interpreter {
                 return (0, None);
             }
             self.jit.entered += 1;
+            let dbg_entry = self.instr_count.wrapping_add(1) >= self.stepn_lo
+                && self.instr_count < self.stepn_hi;
+            let entry_rip = self.regs.rip;
             // SAFETY: `entry` is the sealed entry point of a block compiled by
             // `jit::compile`, whose calling convention is
             // `extern "C" fn(*mut JitCtx) -> u64`. The context is built here
@@ -570,6 +588,12 @@ impl Interpreter {
             // different number of retired instructions depending on whether it
             // translated — which is not just bad bookkeeping, it moves the
             // sampling points the differential check compares.
+            if dbg_entry {
+                eprintln!(
+                    "BLK {} rip={:x}->{:x} n={} r={} fl={:x}",
+                    self.instr_count, entry_rip, self.regs.rip, native, retired, self.regs.rflags
+                );
+            }
             // Not `instrs - retired`: a block can leave before its last
             // instruction, so its length is not what it ran. Compiled code
             // reports the real figure on the way out.
@@ -2676,6 +2700,9 @@ impl CpuBackend for Interpreter {
         self.instr_count = self.instr_count.wrapping_add(1);
         if self.tracing {
             self.note_retired(bus, instr_start);
+        }
+        if self.instr_count >= self.stepn_lo && self.instr_count < self.stepn_hi {
+            eprintln!("STEP {} rip={:x} fl={:x}", self.instr_count, instr_start, self.regs.rflags);
         }
         if self.state_hash_every != 0 && self.instr_count >= self.next_state_hash {
             self.next_state_hash = self.instr_count + self.state_hash_every;
