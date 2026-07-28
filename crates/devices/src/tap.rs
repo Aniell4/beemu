@@ -1,0 +1,223 @@
+//! A TAP interface: the guest's link to the real network.
+//!
+//! A TAP device is an Ethernet interface on the host whose other end is this
+//! process. Frames the guest transmits are written to it and appear on the
+//! host's network; frames arriving for the guest are read back out. The guest
+//! is a genuine layer-two peer with its own MAC address and its own lease
+//! from whatever hands them out — not a NAT translation of one, which is what
+//! a user-mode stack would give.
+//!
+//! Creating the interface needs privileges the emulator does not have and
+//! should not want. It is created once and then owned by the user, so this
+//! tries to set it up on first run and, failing that, says exactly what to
+//! type rather than failing quietly and leaving a machine with no network and
+//! no explanation.
+
+use std::io;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::process::Command;
+
+/// `TUNSETIFF`, from `linux/if_tun.h`.
+const TUNSETIFF: libc::c_ulong = 0x4004_54CA;
+const IFF_TAP: i16 = 0x0002;
+/// No four-byte packet-information header: the guest's frames are the whole
+/// of what is written and read.
+const IFF_NO_PI: i16 = 0x1000;
+
+/// The kernel's `ifreq`, of which only the name and flags are used here.
+#[repr(C)]
+struct IfReq {
+    name: [u8; 16],
+    flags: i16,
+    _pad: [u8; 22],
+}
+
+pub struct Tap {
+    fd: OwnedFd,
+    name: String,
+}
+
+impl Tap {
+    /// Attach to `name`, creating it first if it is not there.
+    pub fn open(name: &str) -> io::Result<Self> {
+        match Self::attach(name) {
+            Ok(t) => Ok(t),
+            // Not there yet: make it, then attach. Anything else is a real
+            // error and is reported as it is.
+            Err(e) if e.kind() == io::ErrorKind::NotFound || is_no_device(&e) => {
+                create(name)?;
+                Self::attach(name)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn attach(name: &str) -> io::Result<Self> {
+        if name.len() >= 16 {
+            return Err(io::Error::other("interface name is too long"));
+        }
+        // SAFETY: a plain open of a character device.
+        let fd = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a fresh, owned descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+
+        let mut req = IfReq {
+            name: [0; 16],
+            flags: IFF_TAP | IFF_NO_PI,
+            _pad: [0; 22],
+        };
+        req.name[..name.len()].copy_from_slice(name.as_bytes());
+
+        // SAFETY: the request takes a pointer to an `ifreq`, which this is.
+        let r = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF, &mut req as *mut IfReq) };
+        if r < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        // Reads must not block the thread that services the guest.
+        // SAFETY: the descriptor is ours and open.
+        unsafe {
+            let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+            libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+
+        Ok(Self {
+            fd,
+            name: name.to_string(),
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Send a frame the guest transmitted.
+    pub fn send(&self, frame: &[u8]) -> io::Result<usize> {
+        // SAFETY: writing `frame.len()` bytes from a slice we hold.
+        let n = unsafe {
+            libc::write(
+                self.fd.as_raw_fd(),
+                frame.as_ptr() as *const libc::c_void,
+                frame.len(),
+            )
+        };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    }
+
+    /// Take a frame for the guest, if one is waiting.
+    ///
+    /// `Ok(None)` means nothing is queued, which is the common case and not
+    /// an error.
+    pub fn recv(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        // SAFETY: reading into a slice we hold, at most its length.
+        let n = unsafe {
+            libc::read(
+                self.fd.as_raw_fd(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+            )
+        };
+        if n >= 0 {
+            return Ok(Some(n as usize));
+        }
+        let e = io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::EAGAIN) | Some(libc::EINTR) => Ok(None),
+            _ => Err(e),
+        }
+    }
+
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+}
+
+fn is_no_device(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ENODEV) | Some(libc::ENOENT))
+}
+
+/// Create the interface, handing it to the user running this so that no
+/// privilege is needed again.
+///
+/// Two things are attempted, in order: doing it directly, which works if this
+/// process already has `CAP_NET_ADMIN`, and doing it through `sudo` without a
+/// password prompt. A prompt is deliberately not raised — a VM starting up is
+/// not the moment to block on one — so if neither works the caller is told
+/// exactly what to run.
+fn create(name: &str) -> io::Result<()> {
+    let user = std::env::var("USER").unwrap_or_default();
+    let args = ["tuntap", "add", "dev", name, "mode", "tap", "user", &user];
+
+    if run("ip", &args, false) {
+        let _ = run("ip", &["link", "set", name, "up"], false);
+        println!("beemu: created network interface {name}");
+        return Ok(());
+    }
+    if run("ip", &args, true) {
+        let _ = run("ip", &["link", "set", name, "up"], true);
+        println!("beemu: created network interface {name} (via sudo)");
+        return Ok(());
+    }
+
+    Err(io::Error::other(format!(
+        "the network interface {name} does not exist and could not be created \
+         without a password.\n\
+         \n\
+         beemu: THE GUEST WILL HAVE NO NETWORK.\n\
+         \n\
+         To fix it, once, run:\n\
+         \x20   sudo ip tuntap add dev {name} mode tap user {user}\n\
+         \x20   sudo ip link set {name} up\n\
+         \n\
+         Then give it a route to the outside — bridge it to your own \
+         interface, or give it an address and enable forwarding:\n\
+         \x20   sudo ip addr add 172.20.0.1/24 dev {name}\n\
+         \x20   sudo sysctl -w net.ipv4.ip_forward=1"
+    )))
+}
+
+/// Run a command, quietly, and say whether it succeeded. With `sudo`, only
+/// non-interactively: `-n` fails rather than asking for a password.
+fn run(program: &str, args: &[&str], with_sudo: bool) -> bool {
+    let mut cmd = if with_sudo {
+        let mut c = Command::new("sudo");
+        c.arg("-n").arg(program);
+        c
+    } else {
+        Command::new(program)
+    };
+    cmd.args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The kernel's structure, whose layout the ioctl depends on.
+    #[test]
+    fn ifreq_is_the_size_the_kernel_expects() {
+        assert_eq!(std::mem::size_of::<IfReq>(), 40);
+    }
+
+    /// A name that does not fit the field is refused rather than truncated
+    /// into a different interface's name.
+    #[test]
+    fn an_overlong_name_is_refused() {
+        let Err(err) = Tap::attach("aninterfacenamethatistoolong") else {
+            panic!("an overlong name must be refused");
+        };
+        assert!(err.to_string().contains("too long"));
+    }
+}

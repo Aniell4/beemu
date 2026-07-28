@@ -9,6 +9,7 @@ description = "Device trait, IRQ controller, and chipset devices (UART, PIC, PIT
 [dependencies]
 beemu-mem.workspace = true
 beemu-timing.workspace = true
+libc = "0.2"
 
 [lib]
 name = "beemu_devices"

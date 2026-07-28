@@ -39,6 +39,10 @@ pub mod hpet;
 pub mod port61;
 pub mod rtc;
 
+/// The host side of the guest's network: a TAP interface, which puts the
+/// guest on the real network as a layer-two peer of its own.
+pub mod tap;
+
 pub use pic::Pic;
 pub use pit::Pit;
 pub use uart::Uart16550;
