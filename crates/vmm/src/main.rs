@@ -1560,12 +1560,17 @@ fn run_on_hardware(
     let mut idle_rounds: u32 = 0;
     let mut exits_seen: u64 = 0;
     let mut keys_sent = 0u32;
-    // A round ends when the guest stops touching devices or the periodic
-    // wakeup fires, so this is a wait of a few hundred milliseconds rather
-    // than the several seconds a larger count used to cost — most of the
-    // difference between "reached a login prompt" and "answered a command".
-    const KEYS_IDLE_ROUNDS: u32 = 4;
-    const KEYS_MAX: u32 = 8;
+    // How long the guest must go without touching a device before scripted
+    // keystrokes are sent. A round ends at the periodic wakeup, a tenth of a
+    // second, so this is about three seconds.
+    //
+    // It has to be longer than any pause the boot legitimately makes, and the
+    // boot makes one: the loader waits about a second at its own prompt.
+    // Typing into that prompt sends "root" as a boot label, which does not
+    // exist, and the machine never reaches a kernel at all — so a threshold
+    // chosen to make the measurement finish sooner stopped it finishing.
+    const KEYS_IDLE_ROUNDS: u32 = 30;
+    const KEYS_MAX: u32 = 3;
 
     loop {
         if dbg && rounds.is_multiple_of(16) {
