@@ -12,6 +12,44 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use beemu_devices::Device;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Where a display controller's CRTC state is published for a renderer that
+/// runs on another thread: the start of the visible window, and the cursor.
+///
+/// Two integers, written the moment the guest changes them and read whenever
+/// a frame is drawn. Small enough that neither side ever waits.
+#[derive(Default)]
+pub struct CrtcShare {
+    /// Display start address, in cells.
+    start: AtomicU32,
+    /// Cursor as `(row << 16) | col`, or `u32::MAX` when it is off screen.
+    cursor: AtomicU32,
+}
+
+impl CrtcShare {
+    pub fn store(&self, start: usize, cursor: Option<(usize, usize)>) {
+        self.start.store(start as u32, Ordering::Relaxed);
+        self.cursor.store(
+            match cursor {
+                Some((r, c)) => ((r as u32) << 16) | c as u32,
+                None => u32::MAX,
+            },
+            Ordering::Relaxed,
+        );
+    }
+
+    pub fn display_start(&self) -> usize {
+        self.start.load(Ordering::Relaxed) as usize
+    }
+
+    pub fn cursor(&self) -> Option<(usize, usize)> {
+        match self.cursor.load(Ordering::Relaxed) {
+            u32::MAX => None,
+            v => Some(((v >> 16) as usize, (v & 0xFFFF) as usize)),
+        }
+    }
+}
 use beemu_mem::{Mmio, Pio};
 
 /// VGA text geometry (the visible window).
@@ -36,6 +74,8 @@ pub const VGA_CRTC_BASE: u16 = 0x3D4;
 /// hardware cursor and `vgacon`'s scrolling render correctly, plus the BIOS
 /// teletype cursor for INT 10h.
 pub struct VgaText {
+    /// Where CRTC changes are published for a renderer on another thread.
+    share: Option<std::sync::Arc<CrtcShare>>,
     buf: Box<[u8; VGA_TEXT_LEN as usize]>,
     /// CRTC index register (port 0x3D4): selects which register 0x3D5 accesses.
     crtc_index: u8,
@@ -55,6 +95,7 @@ pub struct VgaText {
 impl VgaText {
     pub fn new() -> Self {
         Self {
+            share: None,
             buf: Box::new([0; VGA_TEXT_LEN as usize]),
             crtc_index: 0,
             start_addr: 0,
@@ -74,6 +115,36 @@ impl VgaText {
     /// Snapshot of the raw text buffer (char/attr pairs), for the display.
     pub fn buffer(&self) -> &[u8] {
         &self.buf[..]
+    }
+
+    /// Publish this device's CRTC state here whenever it changes.
+    ///
+    /// A renderer on another thread cannot hold the device, and polling it
+    /// from the machine's loop makes the cursor move at whatever rate the
+    /// guest happens to return control — about ten times a second when it is
+    /// idle at a prompt, which is visible as the cursor trailing behind the
+    /// character just typed. The pixels do not lag, because they are memory
+    /// the renderer reads directly; this gives the cursor the same immediacy.
+    pub fn publish_to(&mut self, share: std::sync::Arc<CrtcShare>) {
+        share.store(self.start_addr, self.cursor_pos());
+        self.share = Some(share);
+    }
+
+    fn publish(&self) {
+        if let Some(s) = &self.share {
+            s.store(self.start_addr, self.cursor_pos());
+        }
+    }
+
+    /// Set where the visible window starts, for a renderer that was given the
+    /// CRTC state rather than the device.
+    pub fn set_display_start(&mut self, start: usize) {
+        self.start_addr = start;
+    }
+
+    /// Where the visible window starts, in cells.
+    pub fn display_start(&self) -> usize {
+        self.start_addr
     }
 
     /// Character and attribute of a visible cell, read out of the guest's own
@@ -122,6 +193,8 @@ impl VgaText {
             0x0F => self.cursor_addr = (self.cursor_addr & 0xFF00) | v as usize,
             _ => {} // other CRTC registers (mode, timing) have no visible effect here
         }
+        // The moment it changes, not the next time the machine's loop looks.
+        self.publish();
     }
 
     /// Write a character at a specific cell.

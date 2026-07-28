@@ -584,7 +584,9 @@ fn main() {
 
     // Display: try SDL, fall back to terminal.
     let headless = env::var("BEEMU_HEADLESS").is_ok();
-    let mut display = if headless {
+    // Under hardware virtualisation the window is opened by its own thread,
+    // beside the guest rather than inside its loop, so none is made here.
+    let mut display = if headless || kvm_requested {
         None
     } else {
         match Display::new() {
@@ -708,6 +710,8 @@ fn main() {
             &mut clock,
             vga.clone(),
             headless,
+            kbc.clone(),
+            keys_text.clone(),
         );
         return;
     }
@@ -1467,6 +1471,8 @@ fn run_on_hardware(
     clock: &mut VirtualClock,
     vga: Rc<RefCell<VgaText>>,
     headless: bool,
+    kbc: Rc<RefCell<Kbc8042>>,
+    keys_text: Option<String>,
 ) {
     use beemu_kvm::machine::{reset_vcpu, Stop};
 
@@ -1503,11 +1509,33 @@ fn run_on_hardware(
         let _ = irq.pulse(line as u32);
     }));
 
-    // Take the CPU back periodically, so a guest that halts — or simply never
-    // touches a device — cannot lock the machine out of its own run loop.
+    // The window runs beside the guest, not inside its loop. What crosses is
+    // guest video memory (read directly, as a display controller reads it),
+    // two integers of CRTC state, and keystrokes coming back — the device
+    // models stay here, owned by this thread and unshared.
+    let (key_tx, key_rx) = std::sync::mpsc::channel::<u8>();
+    // SAFETY: the framebuffer is inside the mapping, which outlives both
+    // threads: this function owns it and does not return while the window is
+    // up.
+    let crtc = std::sync::Arc::new(beemu_gpu::CrtcShare::default());
+    vga.borrow_mut().publish_to(crtc.clone());
+    let screen = std::sync::Arc::new(unsafe {
+        beemu::screen::Screen::new(mem.as_ptr().add(VGA_TEXT_BASE as usize), crtc)
+    });
+    let ui = if headless {
+        None
+    } else {
+        let s = screen.clone();
+        Some(std::thread::spawn(move || {
+            beemu::screen::run(s, key_tx, FRAME_INTERVAL);
+        }))
+    };
+
+    // Still needed, but only so a halted guest cannot hold the thread for
+    // ever — the window no longer depends on it.
     // SAFETY: called once, before any vCPU runs.
     unsafe {
-        beemu_kvm::interrupt_periodically(20_000).expect("periodic wakeup");
+        beemu_kvm::interrupt_periodically(100_000).expect("periodic wakeup");
     }
 
     let vcpu = vm.create_vcpu(0).expect("create vcpu");
@@ -1526,6 +1554,18 @@ fn run_on_hardware(
     let dbg = env::var("BEEMU_KVMDBG").is_ok();
     let mut rounds: u64 = 0;
     let mut last_draw = Instant::now();
+    // Scripted keystrokes go in once the guest has settled — which on
+    // hardware means it has halted for a stretch rather than retired a
+    // number of instructions, because nothing here counts instructions.
+    let mut idle_rounds: u32 = 0;
+    let mut exits_seen: u64 = 0;
+    let mut keys_sent = 0u32;
+    // A round ends when the guest stops touching devices or the periodic
+    // wakeup fires, so this is a wait of a few hundred milliseconds rather
+    // than the several seconds a larger count used to cost — most of the
+    // difference between "reached a login prompt" and "answered a command".
+    const KEYS_IDLE_ROUNDS: u32 = 4;
+    const KEYS_MAX: u32 = 8;
 
     loop {
         if dbg && rounds.is_multiple_of(16) {
@@ -1580,8 +1620,36 @@ fn run_on_hardware(
         }
         clock.advance_instructions(4096);
 
-        // Draw from the guest's own video memory — the same source the
-        // software backends read, with no copy kept anywhere.
+        // "Settled" means the guest has stopped touching devices, not that it
+        // stopped for any particular reason. The periodic wakeup makes every
+        // round end the same way whether the guest is busy or idle, so the
+        // stop reason says nothing; the exit count does.
+        let exits_now = machine.pio_exits + machine.mmio_exits;
+        if exits_now == exits_seen {
+            idle_rounds += 1;
+        } else {
+            idle_rounds = 0;
+            exits_seen = exits_now;
+        }
+
+        if let Some(text) = &keys_text {
+            if idle_rounds >= KEYS_IDLE_ROUNDS && keys_sent < KEYS_MAX {
+                keys_sent += 1;
+                println!("beemu: guest idle — typing {} keystrokes", text.chars().count());
+                type_text(&kbc, text);
+                idle_rounds = 0;
+            }
+        }
+
+        // The display state needs no handing over: the device writes it the
+        // moment the guest changes it. Only keystrokes come back this way,
+        // because the keyboard controller is the machine's and only this
+        // thread may touch it.
+        beemu::screen::deliver_keys(&key_rx, &kbc);
+        if screen.quit.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+
         if headless && last_draw.elapsed() >= Duration::from_secs(5) {
             run_terminal(
                 &vga.borrow(),
@@ -1589,6 +1657,13 @@ fn run_on_hardware(
             );
             last_draw = Instant::now();
         }
+    }
+
+    // Tell the window to close, and wait for it: it borrows guest memory,
+    // which is dropped when this returns.
+    screen.quit.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(h) = ui {
+        let _ = h.join();
     }
 
     let secs = start.elapsed().as_secs_f64();

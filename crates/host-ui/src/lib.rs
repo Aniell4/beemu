@@ -140,6 +140,18 @@ impl Display {
     /// that says how to read it; it does not hold a copy of the pixels.
     pub fn present(&mut self, vga: &VgaText, fb: &[u8]) {
         let cursor = vga.cursor_pos();
+        self.present_with_cursor(vga, fb, cursor)
+    }
+
+    /// As [`Self::present`], with the cursor supplied separately — for a
+    /// renderer on another thread, which is given the CRTC state as values
+    /// rather than holding the device that produced them.
+    pub fn present_with_cursor(
+        &mut self,
+        vga: &VgaText,
+        fb: &[u8],
+        cursor: Option<(usize, usize)>,
+    ) {
         let mut changed = self.first || cursor != self.last_cursor;
         for row in 0..VGA_TEXT_ROWS {
             for col in 0..VGA_TEXT_COLS {

@@ -6,6 +6,10 @@ pub mod bios;
 /// machine description the VMM hands it.
 pub mod firmware;
 
+/// The window, on a thread of its own, so that drawing and executing do not
+/// wait on each other.
+pub mod screen;
+
 /// Optional developer bring-up harness: load a Linux `bzImage` directly via the
 /// x86 boot protocol (our own loader). This is a convenience for CPU validation,
 /// analogous to QEMU's `-kernel`; it is NOT the machine's boot architecture. The

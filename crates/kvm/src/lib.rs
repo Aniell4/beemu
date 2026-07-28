@@ -26,12 +26,21 @@ use ioctl::*;
 use std::io;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
-/// Guest physical address of the TSS KVM needs for real-mode emulation on
-/// Intel parts without unrestricted guest mode. Three pages, placed in the
-/// hole below the VGA window where no guest RAM lives.
-const TSS_ADDR: u64 = 0x0009_0000;
-/// One page for KVM's identity map, adjacent to the TSS.
-const IDENTITY_MAP_ADDR: u64 = 0x0009_3000;
+/// Guest physical addresses KVM needs for structures of its own: a task state
+/// segment and an identity-mapped page table, both used to emulate real mode
+/// on Intel parts without unrestricted guest support.
+///
+/// These are not the guest's memory and must not overlap any region given to
+/// it. They were once placed at 0x90000 — inside conventional memory, which
+/// the memory map declares usable — so the kernel allocated there while KVM
+/// wrote its own structures over the top. The guest reached early process
+/// creation and then failed to allocate anything, which is what corrupted low
+/// memory looks like from inside.
+///
+/// They sit above any RAM the machine has and below 4 GiB, which is where
+/// every VMM puts them for the same reason.
+const TSS_ADDR: u64 = 0xFFFB_D000;
+const IDENTITY_MAP_ADDR: u64 = 0xFEFF_C000;
 
 /// A thin `ioctl` wrapper that turns the kernel's -1 into an `io::Error`.
 ///

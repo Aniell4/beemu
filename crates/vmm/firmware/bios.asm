@@ -558,6 +558,27 @@ int12:
 ; ===========================================================================
 ; INT 15h — miscellaneous system services.
 ; ===========================================================================
+; Return from INT 15h with the carry flag as the result.
+;
+; IRET restores the caller's flags from the stack, so `clc` or `stc` before it
+; changes nothing at all: the caller sees the flags it arrived with. The
+; result has to be written into the saved flags themselves. Linux ends its
+; memory-map walk when the carry is set, so a stale one stops it after the
+; first entry — the machine then has 640 KB and cannot finish booting.
+int15_ok:
+    push bp
+    mov bp, sp
+    and word [bp + 6], 0xFFFE
+    pop bp
+    iret
+
+int15_err:
+    push bp
+    mov bp, sp
+    or word [bp + 6], 0x0001
+    pop bp
+    iret
+
 int15:
     cmp ax, 0xE820
     je e820
@@ -568,17 +589,15 @@ int15:
     cmp ah, 0x24
     je .a20
     ; Anything else: report unsupported, as a real BIOS does.
-    stc
     mov ah, 0x86
-    iret
+    jmp int15_err
 
 .ext_mem:
     ; Legacy: extended memory above 1MB, in KB, in sixteen bits. That
     ; interface cannot express more than 64MB whatever the machine has, so it
     ; reports saturated; anything that needs the real size uses E820.
     mov ax, 0xFC00
-    clc
-    iret
+    jmp int15_ok
 
 .a20:
     ; A20 gate support: report it enabled, which it is — we never gate it.
@@ -586,14 +605,12 @@ int15:
     jne .a20_done
     mov bx, 0x0003
 .a20_done:
-    clc
     mov ah, 0
-    iret
+    jmp int15_ok
 
 .unsupported:
-    stc
     mov ah, 0x86
-    iret
+    jmp int15_err
 
 ; --- INT 15h AX=E820: the memory map ---------------------------------------
 ; EBX is the continuation index, ES:DI the 20-byte buffer, EDX 'SMAP'.
@@ -646,8 +663,7 @@ e820:
     jb .more
     xor ebx, ebx                ; the last entry reports EBX = 0
 .more:
-    clc
-    iret
+    jmp int15_ok
 
 .end_of_map:
     pop di
@@ -655,12 +671,10 @@ e820:
     pop cx
     pop si
     xor ebx, ebx
-    stc
-    iret
+    jmp int15_err
 .fail:
-    stc
     mov ah, 0x86
-    iret
+    jmp int15_err
 
 %define E820_MAX 64
 
