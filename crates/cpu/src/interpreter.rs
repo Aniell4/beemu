@@ -496,7 +496,7 @@ impl Interpreter {
         // still gets code compiled, just a little later.
         if !self.jit.page_holds_code(phys) {
             self.jit_warm = self.jit_warm.wrapping_add(1);
-            if self.jit_warm & 0x3F != 0 {
+            if self.jit_warm & self.jit.warm_mask != 0 {
                 return (0, None);
             }
         }

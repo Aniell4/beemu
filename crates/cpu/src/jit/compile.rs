@@ -470,7 +470,18 @@ fn translate_one(
         return Some((How::Native, l.len));
     }
 
-    if translatable {
+    // Only where the default operand size is 32 bits. Every non-REX.W form
+    // below is emitted as a 32-bit host operation, which is right in long mode
+    // and in protected mode (whose code segments the interpreter models as
+    // D=1, the same rule `decode::layout` uses) — and wrong in real and vm86
+    // mode, where the default is 16 bits and `add bx, cx` translated as a
+    // 32-bit add clobbers the upper half of the register. The memory and
+    // push/pop paths were always gated; this branch was not, and at an eager
+    // hotness threshold it translated ISOLINUX's real-mode loops and sent the
+    // guest into the interrupt vector table.
+    let size32 = regs.long_mode_active()
+        || (regs.protected_mode() && regs.rflags & crate::regs::VM == 0);
+    if translatable && size32 {
         if let Some(modrm_at) = l.modrm_at {
             let modrm = read(at + modrm_at as u32);
             // Register-to-register only for now: a memory operand has to go
@@ -856,8 +867,11 @@ fn translate_one(
     // The condition is the *guest's*, so its flags have to be in the host's
     // flags register first. That is the same requirement that keeps ADC and
     // SBB out, paid here because a branch is worth it.
+    // Gated like the register forms: in 16-bit code the rel32 forms carry a
+    // rel16 and IP wraps at 64K, neither of which this target arithmetic does.
     if ((0x70..=0x7F).contains(&l.opcode) || (0x0F80..=0x0F8F).contains(&l.opcode))
         && !class_off(b'b')
+        && size32
     {
         if let Some((imm_at, imm_w)) = l.imm_at {
             let mut d: i64 = 0;
@@ -960,7 +974,9 @@ fn translate_one(
 
     // LEA: the address arithmetic without the access. Pure register work, and
     // the translator already knows how to emit it.
-    if l.opcode == 0x8D && !class_off(b'l') {
+    // Gated for the same reason as the register forms: in 16-bit code the
+    // address arithmetic is 16-bit ModRM with different encodings entirely.
+    if l.opcode == 0x8D && !class_off(b'l') && size32 {
         if let Some(modrm_at) = l.modrm_at {
             let modrm = read(at + modrm_at as u32);
             if modrm >> 6 != 3 {

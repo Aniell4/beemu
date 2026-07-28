@@ -60,6 +60,14 @@ pub struct JitCache {
     /// ratio of these to `entered` shows whether that is happening.
     pub ran_native: u64,
     pub ran_fallback: u64,
+    /// Mask for the cold-page sampling gate: on a page holding no code, only
+    /// every `warm_mask + 1`th instruction counts toward hotness. The gate
+    /// keeps the lookup off the interpreter's back on pages that never get
+    /// code, but it also multiplies the time to reach the hotness threshold
+    /// by its width — at 63, an address needs about `64 * threshold`
+    /// executions before it is even considered. Swept via `BEEMU_JIT_WARM`
+    /// (a power of two; anything else is rounded up).
+    pub warm_mask: u32,
 }
 
 /// Entries in the block table.
@@ -107,6 +115,13 @@ impl JitCache {
             invalidations: 0,
             ran_native: 0,
             ran_fallback: 0,
+            warm_mask: std::env::var("BEEMU_JIT_WARM")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(64)
+                .max(1)
+                .next_power_of_two()
+                - 1,
         }
     }
 
