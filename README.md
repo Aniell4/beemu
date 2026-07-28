@@ -2,6 +2,9 @@
 
 **beemu** (bee emulator) is a from-scratch, full-system x86-64 virtual machine written in Rust.
 
+The name is a homage to [Beemo](https://beemo.gg/), the Discord bot by
+[ayubun](https://github.com/ayubun).
+
 ## Goals
 
 - **Full x86-64 emulation** — real mode → protected mode → long mode, capable of booting Linux and ultimately Windows.
