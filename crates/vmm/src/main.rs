@@ -173,11 +173,39 @@ fn main() {
     };
 
     // Physical address space (RAM).
-    let mut bus = PhysBus::new(ram_size);
+    //
+    // Under hardware virtualisation the guest writes RAM directly, with no
+    // dispatch through us, so the bytes must live in the mapping handed to
+    // the kernel — and firmware, device transfers and debug reads all have to
+    // see that same memory. Everything downstream of here is identical either
+    // way: the same devices, the same firmware, the same boot path.
+    let kvm_requested = env::var("BEEMU_KVM").is_ok();
+    let guest_mem = if kvm_requested {
+        match beemu_kvm::GuestMemory::new(ram_size) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                eprintln!("beemu: cannot allocate guest memory for KVM: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+    let mut bus = match &guest_mem {
+        // SAFETY: the mapping is owned by `guest_mem`, which outlives the bus
+        // and the machine built on it.
+        Some(m) => unsafe { PhysBus::with_external_ram(m.as_ptr(), m.len()) },
+        None => PhysBus::new(ram_size),
+    };
 
     // VGA text device at 0xB8000.
     let vga: Rc<RefCell<VgaText>> = VgaText::shared();
-    bus.register_mmio(VGA_TEXT_BASE, VGA_TEXT_LEN, vga.clone());
+    // Video memory is left as plain RAM rather than trapped as MMIO. The
+    // processor writes a framebuffer at full speed on real hardware, and
+    // trapping it costs a round trip per byte — a single `rep movsw`
+    // scrolling one line becomes thousands of them. The device keeps the CRTC
+    // state that says how to read that memory; the display reads the memory.
+    let _ = VGA_TEXT_LEN;
 
     // Port I/O bus with all devices.
     let mut pio = PioBusImpl::new();
@@ -647,6 +675,26 @@ fn main() {
     // of keeping every disc boot — the case that matters most — stepping one
     // instruction at a time through the run loop.
     cpu.watch_iso_reset = is_iso;
+
+    // Hardware virtualisation runs the guest on the real CPU. Everything
+    // above this point is shared — the same devices, the same firmware, the
+    // same boot image — because the only thing that changes is what executes
+    // instructions. The software engines remain the reference: they are
+    // reproducible, and the deterministic differential can be run against
+    // them, neither of which is true of silicon.
+    if let Some(mem) = guest_mem {
+        run_on_hardware(
+            mem,
+            &mut bus,
+            &mut pio,
+            ram_size as u64,
+            pic.clone(),
+            &mut clock,
+            vga.clone(),
+            headless,
+        );
+        return;
+    }
 
     loop {
         // 0. If errored, stop everything.
@@ -1144,12 +1192,12 @@ fn main() {
         // 5. Render.
         if let Some(d) = &mut display {
             if now.duration_since(last_frame) >= FRAME_INTERVAL {
-                d.present(&vga.borrow());
+                d.present(&vga.borrow(), bus.ram_view(VGA_TEXT_BASE, VGA_TEXT_LEN as usize));
                 last_frame = now;
             }
         } else if headless
             && now.duration_since(last_terminal_print) >= Duration::from_secs(5) {
-                run_terminal(&vga.borrow());
+                run_terminal(&vga.borrow(), bus.ram_view(VGA_TEXT_BASE, VGA_TEXT_LEN as usize));
                 last_terminal_print = now;
             }
         // Charged the moment it is incurred, not at the next tick: the TSC is
@@ -1259,7 +1307,7 @@ fn main() {
 
     // Final screen dump.
     if headless {
-        run_terminal(&vga.borrow());
+        run_terminal(&vga.borrow(), bus.ram_view(VGA_TEXT_BASE, VGA_TEXT_LEN as usize));
     }
 
     println!(
@@ -1381,6 +1429,145 @@ fn dump_pointer_windows(cpu: &mut Interpreter, bus: &beemu_mem::PhysBus) {
 /// at a fixed offset from physical, so this is the only way to see the code
 /// actually being executed (including anything the guest has self-patched,
 /// such as alternatives and static calls).
+/// Run the guest on the physical CPU.
+///
+/// The machine is already built: devices registered, firmware installed, boot
+/// image located. This gives that machine's memory to the kernel, starts a
+/// vCPU at the reset vector, and answers every exit out of the guest with the
+/// same bus and port map the interpreter uses.
+///
+/// The interrupt controllers and the timer are the kernel's, not beemu's.
+/// That is the single reason this is fast: a timer tick and its
+/// acknowledgement cost no exit to userspace at all, where beemu's own models
+/// would cost several. It is also the one place the machine is visibly not
+/// ours, which is why the software backends stay the reference.
+#[allow(clippy::too_many_arguments)]
+fn run_on_hardware(
+    mem: beemu_kvm::GuestMemory,
+    bus: &mut beemu_mem::PhysBus,
+    pio: &mut PioBusImpl,
+    ram_size: u64,
+    pic: Rc<RefCell<beemu_devices::Pic>>,
+    clock: &mut VirtualClock,
+    vga: Rc<RefCell<VgaText>>,
+    headless: bool,
+) {
+    use beemu_kvm::machine::{reset_vcpu, Stop};
+
+    let kvm = match beemu_kvm::Kvm::open() {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("beemu: /dev/kvm unavailable: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut vm = kvm.create_vm().expect("create vm");
+    vm.create_irqchip().expect("in-kernel irqchip");
+    vm.create_pit().expect("in-kernel timer");
+
+    // All of it is memory, including the video window and the ROM area.
+    //
+    // Leaving the framebuffer unmapped so writes trapped out to the VGA model
+    // was the obvious thing and it was badly wrong: every character cost a
+    // round trip out of the guest, and a single `rep movsw` scrolling one
+    // line — which is how software scrolls — cost 3,840 of them, a read and a
+    // write per word. Video memory is memory on real hardware, so it is
+    // memory here; the display is drawn by copying it out before a frame.
+    // SAFETY: `mem` outlives the VM — both are dropped when this returns, and
+    // the vCPU cannot run after that.
+    unsafe {
+        vm.set_user_memory_region(0, ram_size, mem.as_ptr())
+            .expect("map guest memory");
+    }
+
+    // Devices still raise interrupts through beemu's PIC; forward them to the
+    // controller that is actually live.
+    let irq = vm.irq_handle();
+    pic.borrow_mut().set_line_sink(Box::new(move |line| {
+        let _ = irq.pulse(line as u32);
+    }));
+
+    let vcpu = vm.create_vcpu(0).expect("create vcpu");
+    reset_vcpu(&vcpu).expect("reset state");
+    let mut machine = beemu_kvm::machine::Machine::new(vcpu);
+
+    println!("beemu: running on hardware (KVM), {} MiB", ram_size >> 20);
+    let start = Instant::now();
+    let dbg = env::var("BEEMU_KVMDBG").is_ok();
+    let mut rounds: u64 = 0;
+    let mut last_draw = Instant::now();
+
+    loop {
+        if dbg && rounds.is_multiple_of(16) {
+            let t = start.elapsed().as_secs_f64();
+            let ex = machine.pio_exits + machine.mmio_exits;
+            eprintln!(
+                "beemu: kvm {t:.1}s {ex} exits ({:.0}/s)",
+                ex as f64 / t.max(1e-9)
+            );
+        }
+        if dbg && (rounds < 8 || rounds.is_multiple_of(64)) {
+            if let (Ok(r), Ok(s)) = (machine.vcpu.regs(), machine.vcpu.sregs()) {
+                eprintln!(
+                    "beemu: kvm round {rounds} {} cs={:#06x}:{:#x} (base {:#x}) \
+                     ax={:#x} sp={:#x} cr0={:#x} pio={} mmio={} hlt={}",
+                    beemu_kvm::machine::mode_of(&s),
+                    s.cs.selector,
+                    r.rip,
+                    s.cs.base,
+                    r.rax,
+                    r.rsp,
+                    s.cr0,
+                    machine.pio_exits,
+                    machine.mmio_exits,
+                    machine.halts
+                );
+            }
+        }
+        rounds += 1;
+        // A budget rather than an unbounded run: the host still has a screen
+        // to draw and keys to deliver, and a guest that touches no device
+        // would otherwise never come back.
+        match machine.run(bus, pio, 4096) {
+            Ok(Stop::Halted) => {
+                // Halted with interrupts enabled: the guest is idle until a
+                // timer tick, which the kernel's PIT will deliver. Nothing to
+                // do but re-enter, which blocks in the kernel until then.
+            }
+            Ok(Stop::Budget) => {}
+            Ok(Stop::Shutdown) => {
+                println!("beemu: guest shut down");
+                break;
+            }
+            Ok(Stop::Failed(why)) => {
+                eprintln!("beemu: {why}");
+                break;
+            }
+            Err(e) => {
+                eprintln!("beemu: KVM error: {e}");
+                break;
+            }
+        }
+        clock.advance_instructions(4096);
+
+        // Draw from the guest's own video memory — the same source the
+        // software backends read, with no copy kept anywhere.
+        if headless && last_draw.elapsed() >= Duration::from_secs(5) {
+            run_terminal(
+                &vga.borrow(),
+                bus.ram_view(VGA_TEXT_BASE, VGA_TEXT_LEN as usize),
+            );
+            last_draw = Instant::now();
+        }
+    }
+
+    let secs = start.elapsed().as_secs_f64();
+    println!(
+        "beemu: hardware run ended after {secs:.1}s, {} port exits, {} MMIO exits, {} halts",
+        machine.pio_exits, machine.mmio_exits, machine.halts
+    );
+}
+
 fn dump_guest_memory(cpu: &mut Interpreter, bus: &beemu_mem::PhysBus) {
     let (specs, virt) = match (env::var("BEEMU_DUMPV"), env::var("BEEMU_DUMP")) {
         (Ok(s), _) => (s, true),

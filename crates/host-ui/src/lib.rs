@@ -136,12 +136,14 @@ impl Display {
     /// The frame is composed in memory from pre-rasterised glyph coverage and
     /// uploaded as one texture. Nothing is allocated per cell, and a screen
     /// that has not changed is not redrawn at all.
-    pub fn present(&mut self, vga: &VgaText) {
+    /// `fb` is the guest's video memory. The device supplies the CRTC state
+    /// that says how to read it; it does not hold a copy of the pixels.
+    pub fn present(&mut self, vga: &VgaText, fb: &[u8]) {
         let cursor = vga.cursor_pos();
         let mut changed = self.first || cursor != self.last_cursor;
         for row in 0..VGA_TEXT_ROWS {
             for col in 0..VGA_TEXT_COLS {
-                let cell = vga.visible_cell(row, col);
+                let cell = vga.visible_cell_in(fb, row, col);
                 let slot = &mut self.last_cells[row * VGA_TEXT_COLS + col];
                 if *slot != cell {
                     *slot = cell;
@@ -397,12 +399,12 @@ fn find_font() -> Result<Option<&'static str>, String> {
 
 /// Terminal fallback: dump the VGA text buffer to stdout. Used when SDL is
 /// unavailable or under `BEEMU_HEADLESS`.
-pub fn run_terminal(vga: &VgaText) {
+pub fn run_terminal(vga: &VgaText, fb: &[u8]) {
     println!("--- beemu VGA text ({VGA_TEXT_COLS}x{VGA_TEXT_ROWS}) ---");
     for row in 0..VGA_TEXT_ROWS {
         let mut line = String::with_capacity(VGA_TEXT_COLS);
         for col in 0..VGA_TEXT_COLS {
-            let (ch, _) = vga.visible_cell(row, col);
+            let (ch, _) = vga.visible_cell_in(fb, row, col);
             line.push(if ch.is_ascii_graphic() || ch == b' ' {
                 ch as char
             } else {

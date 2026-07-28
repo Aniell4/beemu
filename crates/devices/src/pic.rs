@@ -30,6 +30,9 @@ pub const ICW4_8086: u8 = 0x01;
 
 /// 8259A PIC (master, IRQ 0-7).
 pub struct Pic {
+    /// Where a raised line goes when this model is not the live controller.
+    /// See [`Pic::set_line_sink`].
+    line_sink: Option<Box<dyn Fn(u8)>>,
     /// Interrupt Request Register: bits set by devices calling `raise`.
     pub(crate) irr: u8,
     /// In-Service Register: bits set when an IRQ is acknowledged.
@@ -69,6 +72,7 @@ const CASCADE_IRQ: u8 = 2;
 impl Pic {
     pub fn new() -> Self {
         Self {
+            line_sink: None,
             irr: 0,
             isr: 0,
             imr: 0,
@@ -90,11 +94,26 @@ impl Pic {
         }
     }
 
+    /// Send raised lines somewhere else instead of latching them here.
+    ///
+    /// Under hardware virtualisation the kernel owns the real controller: the
+    /// guest's accesses to ports 0x20 and 0xA0 are answered inside the kernel
+    /// and never reach this model at all. A device that raises a line still
+    /// calls `raise`, so that is where the forwarding belongs — the devices
+    /// themselves stay unaware of which controller is live.
+    pub fn set_line_sink(&mut self, sink: Box<dyn Fn(u8)>) {
+        self.line_sink = Some(sink);
+    }
+
     /// Signal an IRQ (set the corresponding IRR bit). Called by devices.
     ///
     /// Lines 8-15 belong to the slave, whose output drives the master's
     /// cascade input, so raising one of them also asserts IRQ 2.
     pub fn raise(&mut self, irq: u8) {
+        if let Some(sink) = &self.line_sink {
+            sink(irq);
+            return;
+        }
         if (8..16).contains(&irq) {
             self.slave_irr |= 1 << (irq - 8);
             self.irr |= 1 << CASCADE_IRQ;

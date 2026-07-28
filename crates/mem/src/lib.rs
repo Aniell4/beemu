@@ -163,6 +163,18 @@ impl PhysBus {
         me
     }
 
+    /// A window onto guest RAM, for a consumer that reads it directly rather
+    /// than through a device — the display reading video memory, which is
+    /// memory and not a device register. Returns an empty slice if the window
+    /// is not entirely inside RAM.
+    pub fn ram_view(&self, addr: u64, len: usize) -> &[u8] {
+        let a = addr as usize;
+        match self.ram.get(a..a + len) {
+            Some(s) => s,
+            None => &[],
+        }
+    }
+
     /// Create a bus with `ram_size` bytes of flat RAM (zero-initialized).
     pub fn new(ram_size: usize) -> Self {
         let watch = std::env::var("BEEMU_WATCH")

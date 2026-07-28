@@ -12,6 +12,7 @@ name = "beemu"
 [dependencies]
 beemu-cpu.workspace = true
 beemu-devices.workspace = true
+beemu-kvm.workspace = true
 beemu-gpu.workspace = true
 beemu-host-ui.workspace = true
 beemu-mem.workspace = true

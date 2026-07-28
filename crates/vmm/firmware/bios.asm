@@ -67,6 +67,7 @@ init:
     call init_bda
     call vga_init
     call init_pic
+    call init_pit
 
     mov si, msg_banner
     call print_string
@@ -276,6 +277,22 @@ init_pic:
     out 0x21, al
     mov al, 0xFF
     out 0xA1, al
+    ret
+
+; ---------------------------------------------------------------------------
+; Start the interval timer. Channel 0, square wave, with the full 16-bit
+; divisor: 1193182 / 65536, the 18.2 Hz a PC has ticked at since 1981, and the
+; rate everything that counts BIOS ticks assumes.
+;
+; Firmware has to do this. An unprogrammed timer never fires, and software
+; that waits by halting — which is all of it — waits forever.
+; ---------------------------------------------------------------------------
+init_pit:
+    mov al, 0x36                ; channel 0, both bytes, mode 3, binary
+    out 0x43, al
+    xor al, al
+    out 0x40, al                ; divisor low
+    out 0x40, al                ; divisor high, so 0 meaning 65536
     ret
 
 ; ---------------------------------------------------------------------------
@@ -1020,30 +1037,36 @@ atapi_read:
     mov dword [cs:si + 6], 0x01000000
     mov word [cs:si + 10], 0
 
+    ; The packet, as one string transfer. A word-at-a-time loop would cost a
+    ; round trip out of the guest per word under hardware virtualisation;
+    ; `rep outsw` is a single exit carrying the whole thing, which is what the
+    ; repeat count in an I/O exit is for.
     mov dx, ATA_DATA
     push cx
-    mov cx, 6                   ; twelve bytes, a word at a time
     push si
-.send:
-    mov ax, [cs:si]
-    out dx, ax
-    add si, 2
-    loop .send
+    push ds
+    push cs
+    pop ds                      ; the packet lives in the ROM
+    mov cx, 6                   ; twelve bytes
+    rep outsw
+    pop ds
     pop si
     pop cx
 
     call ata_wait_drq
     jc .fail_pop
 
-    ; Pull 2048 bytes into ES:BX.
+    ; Pull 2048 bytes into ES:BX, as one string transfer for the same reason:
+    ; a thousand separate `in` instructions is a thousand exits, and this is
+    ; one. It is also what the controller expects — a sector is a burst.
     mov dx, ATA_DATA
     push cx
+    push di
+    mov di, bx
     mov cx, 1024                ; words
-.recv:
-    in ax, dx
-    mov [es:bx], ax
-    add bx, 2
-    loop .recv
+    rep insw
+    mov bx, di                  ; the transfer advanced it
+    pop di
     pop cx
 
     pop eax

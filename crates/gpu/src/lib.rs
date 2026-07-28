@@ -76,6 +76,30 @@ impl VgaText {
         &self.buf[..]
     }
 
+    /// Character and attribute of a visible cell, read out of the guest's own
+    /// video memory.
+    ///
+    /// The pixels are not this device's to hold. Video memory is memory: on
+    /// real hardware the processor writes the framebuffer at full speed, and
+    /// only the CRTC registers are I/O. Keeping a second copy here and
+    /// syncing it would be duplicate state — and the sync is what fails to
+    /// scale, because a linear framebuffer is megabytes and a text buffer is
+    /// four kilobytes only by accident of the mode.
+    ///
+    /// So the device keeps what is genuinely device state — where the display
+    /// starts, where the cursor is, which mode is set — and the caller passes
+    /// the memory. Dirty-page tracking, when a graphics mode needs it, then
+    /// changes only which parts of that memory are re-read, not who owns it.
+    pub fn visible_cell_in(&self, mem: &[u8], row: usize, col: usize) -> (u8, u8) {
+        let idx = (self.start_addr + row * VGA_TEXT_COLS + col) & (VGA_TEXT_CELLS - 1);
+        let at = idx * 2;
+        if at + 1 < mem.len() {
+            (mem[at], mem[at + 1])
+        } else {
+            (b' ', 0x07)
+        }
+    }
+
     /// Character + attribute of the visible cell at (row, col), honoring the
     /// CRTC display-start address and wrapping within the text window.
     pub fn visible_cell(&self, row: usize, col: usize) -> (u8, u8) {
