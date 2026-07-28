@@ -1257,6 +1257,10 @@ fn main() {
                         ex.iter().take(12).map(|&(op, n)| format!("{op:#06x}:{n}")).collect();
                     eprintln!("beemu: jit executed fallbacks {}", top.join(" "));
                 }
+                eprintln!(
+                    "beemu: jit segment-prefixed fallbacks {}",
+                    beemu_cpu::jit::compile::seg_fallbacks()
+                );
                 let ran = cpu.jit.ran_native + cpu.jit.ran_fallback;
                 eprintln!(
                     "beemu: jit ran {} instrs in blocks ({:.1} per entry, {:.1}% native), \

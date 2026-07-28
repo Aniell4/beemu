@@ -90,6 +90,16 @@ pub fn note_executed_fallback(opcode: u16) {
     EXECUTED[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+static SEG_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn note_seg_fallback() {
+    SEG_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn seg_fallbacks() -> u64 {
+    SEG_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Executed fallbacks, commonest first.
 pub fn executed_fallbacks() -> Vec<(u16, u64)> {
     let mut v: Vec<(u16, u64)> = EXECUTED
@@ -164,6 +174,21 @@ pub enum How {
 
 /// RSP's number in the x86 register encoding, which PUSH and POP work through.
 const RSP_REG: u8 = 4;
+
+/// Where a byte register lives, relative to the register-file pointer.
+///
+/// Without a REX prefix, byte operands 4 to 7 are AH, CH, DH and BH — the
+/// second byte of the first four registers, not the first byte of RSP, RBP,
+/// RSI and RDI. Because the register file is in memory, that is simply one
+/// byte further along, and an eight-bit write is a one-byte store that leaves
+/// the seven bytes above it alone, exactly as the architecture requires.
+fn byte_at(reg: u8, rex: u8) -> i32 {
+    if rex == 0 && (4..8).contains(&reg) {
+        gpr_at(reg - 4) + 1
+    } else {
+        gpr_at(reg)
+    }
+}
 
 /// Guest register `n` lives here, relative to the register-file pointer.
 #[inline]
@@ -703,6 +728,76 @@ fn translate_one(
                     return Some((How::Native, l.len));
                 }
 
+                // The eight-bit forms. Together the largest group of
+                // fallbacks a boot executes once the extends are translated:
+                // about 43 million between them.
+                let rb = byte_at(rm, l.rex);
+                let gb = byte_at(reg, l.rex);
+                match l.opcode {
+                    // MOV r/m8, r8 and MOV r8, r/m8 — no flags.
+                    0x88 | 0x8A => {
+                        let (dst, src) = if l.opcode == 0x88 { (rb, gb) } else { (gb, rb) };
+                        e.mov_r8_mem(Reg::Rcx, state, src);
+                        e.mov_mem_r8(state, dst, Reg::Rcx);
+                        advance_rip(e, state, l.len);
+                        return Some((How::Native, l.len));
+                    }
+                    // TEST r/m8, r8 — flags only.
+                    0x84 => {
+                        e.mov_r8_mem(Reg::Rax, state, rb);
+                        e.mov_r8_mem(Reg::Rcx, state, gb);
+                        e.test_r8_r8(Reg::Rax, Reg::Rcx);
+                        e.merge_flags(state, Reg::Rcx, Reg::Rdx);
+                        advance_rip(e, state, l.len);
+                        return Some((How::Native, l.len));
+                    }
+                    // The eight-bit ALU forms, register to register.
+                    0x00 | 0x08 | 0x20 | 0x28 | 0x30 | 0x38 | 0x02 | 0x0A | 0x22 | 0x2A
+                    | 0x32 | 0x3A => {
+                        let op = match l.opcode & 0x38 {
+                            0x00 => AluOp::Add,
+                            0x08 => AluOp::Or,
+                            0x20 => AluOp::And,
+                            0x28 => AluOp::Sub,
+                            0x30 => AluOp::Xor,
+                            _ => AluOp::Cmp,
+                        };
+                        // Bit 1 picks the direction: set means r8, r/m8.
+                        let to_reg = l.opcode & 2 != 0;
+                        let (dst, src) = if to_reg { (gb, rb) } else { (rb, gb) };
+                        e.mov_r8_mem(Reg::Rax, state, dst);
+                        e.mov_r8_mem(Reg::Rcx, state, src);
+                        e.alu_r8_r8(op, Reg::Rax, Reg::Rcx);
+                        if op != AluOp::Cmp {
+                            e.mov_mem_r8(state, dst, Reg::Rax);
+                        }
+                        e.merge_flags(state, Reg::Rcx, Reg::Rdx);
+                        advance_rip(e, state, l.len);
+                        return Some((How::Native, l.len));
+                    }
+                    _ => {}
+                }
+
+                // ALU r/m8, imm8. ADC and SBB among them read the carry, so
+                // the guest's flags go into the host's first.
+                if l.opcode == 0x80 {
+                    if let Some((imm_at, _)) = l.imm_at {
+                        let imm = read(at + imm_at as u32);
+                        let ext = (modrm >> 3) & 7;
+                        if matches!(ext, 2 | 3) {
+                            load_guest_flags(e, state);
+                        }
+                        e.mov_r8_mem(Reg::Rax, state, rb);
+                        e.alu_r8_imm8(ext, Reg::Rax, imm);
+                        if ext != 7 {
+                            e.mov_mem_r8(state, rb, Reg::Rax);
+                        }
+                        e.merge_flags(state, Reg::Rcx, Reg::Rdx);
+                        advance_rip(e, state, l.len);
+                        return Some((How::Native, l.len));
+                    }
+                }
+
                 // MOV r/m64, r64 and MOV r64, r/m64 — no flags.
                 if l.opcode == 0x89 || l.opcode == 0x8B {
                     let (dst, src) = if l.opcode == 0x89 { (rm, reg) } else { (reg, rm) };
@@ -888,7 +983,14 @@ fn translate_one(
                 // RIP-relative resolves against the end of the instruction, and
                 // the default segment must be the flat one — anything else is
                 // the interpreter's.
-                if !m.rip_relative && m.seg == 3 {
+                // DS or SS. An access based on RBP or RSP defaults to the
+                // stack segment, which is most of what compiled code does
+                // with memory — every local and every spill. In long mode
+                // both segments have a zero base and no limit, so the two are
+                // the same address arithmetic, and refusing SS sent tens of
+                // millions of instructions a boot to the interpreter for
+                // nothing. This path already requires long mode.
+                if !m.rip_relative && (m.seg == 3 || m.seg == 2) {
                     let reg = m.reg | ((l.rex & 0x04) << 1);
                     let is_load = l.opcode == 0x8B;
                     let is_store = l.opcode == 0x89;
@@ -897,6 +999,69 @@ fn translate_one(
                     // reason the memory path was worth extending at all.
                     // The source is memory, so the AH/CH/DH/BH trap that
                     // the register form has to avoid cannot arise here.
+                    // ALU with the memory operand as the source. The
+                    // register forms have always translated; this direction
+                    // never did, so every `cmp rax, [rbx]` went to the
+                    // interpreter — twenty million a boot between them.
+                    if let Some((op, dst_is_rm, stores)) = alu_of(l.opcode) {
+                        if !dst_is_rm && !reads_carry(op) {
+                            let size: u8 = if wide { 8 } else { 4 };
+                            emit_addr(e, state, &m);
+                            let slow = emit_probe(e, tlb, ram, false, size);
+                            e.mov_r_mem_w(Reg::Rcx, Reg::Rsi, 0, wide);
+                            let have = e.jmp_rel32();
+                            for sp in slow {
+                                e.patch_to_here(sp);
+                            }
+                            emit_addr(e, state, &m);
+                            e.mov_r_r(Reg::Rdx, Reg::Rax);
+                            call_mem_read(e, ctx, m.seg, size, leaves);
+                            e.mov_r_r(Reg::Rcx, Reg::Rax);
+                            e.patch_to_here(have);
+                            // The operand is in RCX either way.
+                            e.mov_r_mem_w(Reg::Rax, state, gpr_at(reg), wide);
+                            e.alu_r_r_w(op, Reg::Rax, Reg::Rcx, wide);
+                            if stores {
+                                e.mov_mem_r(state, gpr_at(reg), Reg::Rax);
+                            }
+                            e.merge_flags(state, Reg::Rcx, Reg::Rdx);
+                            advance_rip(e, state, l.len);
+                            return Some((How::Native, l.len));
+                        }
+                    }
+
+                    // Eight-bit MOV to and from memory. The register forms
+                    // are handled above; these are what a boot actually runs
+                    // most of, at fifteen million a boot.
+                    if matches!(l.opcode, 0x88 | 0x8A) {
+                        let gb = byte_at(reg, l.rex);
+                        emit_addr(e, state, &m);
+                        let slow = emit_probe(e, tlb, ram, l.opcode == 0x88, 1);
+                        if l.opcode == 0x8A {
+                            e.mov_r8_mem(Reg::Rax, Reg::Rsi, 0);
+                            e.mov_mem_r8(state, gb, Reg::Rax);
+                        } else {
+                            e.mov_r8_mem(Reg::Rax, state, gb);
+                            e.mov_mem_r8(Reg::Rsi, 0, Reg::Rax);
+                        }
+                        let done = e.jmp_rel32();
+                        for sp in slow {
+                            e.patch_to_here(sp);
+                        }
+                        emit_addr(e, state, &m);
+                        e.mov_r_r(Reg::Rdx, Reg::Rax);
+                        if l.opcode == 0x8A {
+                            call_mem_read(e, ctx, m.seg, 1, leaves);
+                            e.mov_mem_r8(state, gb, Reg::Rax);
+                        } else {
+                            e.mov_r8_mem(Reg::Rax, state, gb);
+                            call_mem_write(e, ctx, m.seg, 1, Reg::Rax, leaves);
+                        }
+                        e.patch_to_here(done);
+                        advance_rip(e, state, l.len);
+                        return Some((How::Native, l.len));
+                    }
+
                     let ext_from = match l.opcode {
                         0x0FB6 | 0x0FBE => Some(1u8),
                         0x0FB7 | 0x0FBF => Some(2u8),
@@ -1272,6 +1437,33 @@ mod tests {
                 assert_eq!(regs.rflags & 1, 1, "cl {cl} shifted nothing, so the flags stand");
             }
         }
+    }
+
+    /// Byte registers 4 to 7 without a REX prefix are AH, CH, DH and BH. The
+    /// register file being in memory makes that an offset, and makes an
+    /// eight-bit write a one-byte store that leaves the rest of the register
+    /// alone — both of which the architecture requires and both of which an
+    /// earlier attempt got wrong badly enough to panic the kernel.
+    #[test]
+    fn eight_bit_moves_hit_the_right_half_of_the_register() {
+        let mut regs = long_mode_regs();
+        regs.set_gpr64(0, 0x1122334455667788); // rax: ah is 0x77
+        regs.set_gpr64(3, 0xAABBCCDDEEFF0000); // rbx
+        // 88 E3 = mov bl, ah   (no REX, so reg=4 is AH and rm=3 is BL)
+        run_one(&mut regs, &[0x88, 0xE3]);
+        assert_eq!(regs.gpr64(3), 0xAABBCCDDEEFF0077, "only the low byte moved");
+        assert_eq!(regs.gpr64(0), 0x1122334455667788, "the source is untouched");
+    }
+
+    /// The same offset rule, and the flags, for a compare against AH.
+    #[test]
+    fn eight_bit_compare_reads_the_high_byte() {
+        let mut regs = long_mode_regs();
+        regs.set_gpr64(0, 0x0000000000007700); // ah = 0x77
+        // 80 FC 77 = cmp ah, 0x77
+        run_one(&mut regs, &[0x80, 0xFC, 0x77]);
+        assert_eq!(regs.rflags & 0x40, 0x40, "equal, so ZF is set");
+        assert_eq!(regs.gpr64(0), 0x7700, "a compare stores nothing");
     }
 
     /// A conditional branch is translated, not stopped at. When it falls

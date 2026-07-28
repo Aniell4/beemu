@@ -177,6 +177,46 @@ impl Emitter {
         self.mem_disp32(dst, base, disp);
     }
 
+    /// `mov r8, [base + disp]`
+    ///
+    /// The destination is one of AL, CL, DL or BL — scratch registers that
+    /// need no REX, which matters because a REX prefix is exactly what
+    /// changes the meaning of byte operands 4 to 7.
+    pub fn mov_r8_mem(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(false, dst.ext(), false, base.ext());
+        self.byte(0x8A);
+        self.mem_disp32(dst, base, disp);
+    }
+
+    /// `mov [base + disp], r8` — one byte, so the seven above it stand.
+    pub fn mov_mem_r8(&mut self, base: Reg, disp: i32, src: Reg) {
+        self.rex(false, src.ext(), false, base.ext());
+        self.byte(0x88);
+        self.mem_disp32(src, base, disp);
+    }
+
+    /// `test r8, r8`
+    pub fn test_r8_r8(&mut self, a: Reg, b: Reg) {
+        self.rex(false, b.ext(), false, a.ext());
+        self.byte(0x84);
+        self.modrm(0b11, b.low3(), a.low3());
+    }
+
+    /// An eight-bit ALU operation between two byte registers.
+    pub fn alu_r8_r8(&mut self, op: AluOp, dst: Reg, src: Reg) {
+        self.rex(false, dst.ext(), false, src.ext());
+        self.byte(op as u8 + 2); // the r8, r/m8 direction
+        self.modrm(0b11, dst.low3(), src.low3());
+    }
+
+    /// An eight-bit ALU operation against an immediate.
+    pub fn alu_r8_imm8(&mut self, ext: u8, dst: Reg, imm: u8) {
+        self.rex(false, false, false, dst.ext());
+        self.byte(0x80);
+        self.modrm(0b11, ext, dst.low3());
+        self.byte(imm);
+    }
+
     /// `mov [base + disp], r64`
     pub fn mov_mem_r(&mut self, base: Reg, disp: i32, src: Reg) {
         self.rex(true, src.ext(), false, base.ext());
@@ -206,6 +246,13 @@ impl Emitter {
     }
 
     /// `<alu> r64, r64`
+    /// The same at either width; a 32-bit result zero-extends, as x86 says.
+    pub fn alu_r_r_w(&mut self, op: AluOp, dst: Reg, src: Reg, w: bool) {
+        self.rex(w, src.ext(), false, dst.ext());
+        self.byte(op as u8 + 1);
+        self.modrm(0b11, src.low3(), dst.low3());
+    }
+
     pub fn alu_r_r(&mut self, op: AluOp, dst: Reg, src: Reg) {
         self.rex(true, src.ext(), false, dst.ext());
         self.byte(op as u8 + 1);

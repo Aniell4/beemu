@@ -102,12 +102,21 @@ pub unsafe extern "C" fn interpret_one(ctx: *mut JitCtx<'_>) -> u64 {
         // SAFETY: same live borrow as below; only read here.
         let rip = unsafe { (*c.regs).rip };
         let mut op: u16 = 0;
+        let mut seg = false;
         for i in 0..5u64 {
             let b = cpu.debug_read_linear(bus, rip.wrapping_add(i));
             match b {
                 // Prefixes carry no identity of their own.
                 0x40..=0x4F | 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3 | 0x2E | 0x36 | 0x3E | 0x26
-                | 0x64 | 0x65 => continue,
+                | 0x64 | 0x65 => {
+                    // A segment-prefixed access. Linux reaches its per-CPU
+                    // data through GS constantly, and the memory path refuses
+                    // an override outright, so this says how much that costs.
+                    if b == 0x64 || b == 0x65 {
+                        seg = true;
+                    }
+                    continue;
+                }
                 0x0F => {
                     op = 0x0F00 | cpu.debug_read_linear(bus, rip.wrapping_add(i + 1)) as u16;
                     break;
@@ -119,6 +128,9 @@ pub unsafe extern "C" fn interpret_one(ctx: *mut JitCtx<'_>) -> u64 {
             }
         }
         super::compile::note_executed_fallback(op);
+        if seg {
+            super::compile::note_seg_fallback();
+        }
     }
     match cpu.step(bus, pio, clock) {
         Ok(StopReason::Done) => {
