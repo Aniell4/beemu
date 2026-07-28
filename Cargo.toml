@@ -4,6 +4,7 @@ members = [
     "crates/cpu",
     "crates/devices",
     "crates/gpu",
+    "crates/kvm",
     "crates/host-ui",
     "crates/mem",
     "crates/platform",
@@ -22,6 +23,7 @@ authors = ["lain"]
 beemu-cpu = { path = "crates/cpu" }
 beemu-devices = { path = "crates/devices" }
 beemu-gpu = { path = "crates/gpu" }
+beemu-kvm = { path = "crates/kvm" }
 beemu-host-ui = { path = "crates/host-ui" }
 beemu-mem = { path = "crates/mem" }
 beemu-platform = { path = "crates/platform" }

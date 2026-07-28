@@ -1,0 +1,255 @@
+//! The `/dev/kvm` ioctl surface, written out rather than pulled in.
+//!
+//! These are the kernel's numbers and structure layouts, from
+//! `include/uapi/linux/kvm.h`. Nothing here is derived from a VMM: it is the
+//! same ABI any program may call, in the same category as `mmap`.
+//!
+//! Every request number is computed from the structure it carries, so a
+//! layout mistake shows up as a compile-time size change rather than an
+//! `EINVAL` at run time.
+
+/// The ioctl encoding: direction, size, type and number packed into 32 bits.
+const NR_SHIFT: u32 = 0;
+const TYPE_SHIFT: u32 = 8;
+const SIZE_SHIFT: u32 = 16;
+const DIR_SHIFT: u32 = 30;
+const DIR_WRITE: u32 = 1;
+const DIR_READ: u32 = 2;
+
+/// KVM's ioctl type byte.
+const KVMIO: u32 = 0xAE;
+
+const fn io(nr: u32) -> u64 {
+    ((KVMIO << TYPE_SHIFT) | (nr << NR_SHIFT)) as u64
+}
+const fn iow(nr: u32, size: usize) -> u64 {
+    ((DIR_WRITE << DIR_SHIFT)
+        | ((size as u32) << SIZE_SHIFT)
+        | (KVMIO << TYPE_SHIFT)
+        | (nr << NR_SHIFT)) as u64
+}
+const fn ior(nr: u32, size: usize) -> u64 {
+    ((DIR_READ << DIR_SHIFT)
+        | ((size as u32) << SIZE_SHIFT)
+        | (KVMIO << TYPE_SHIFT)
+        | (nr << NR_SHIFT)) as u64
+}
+
+pub const KVM_GET_API_VERSION: u64 = io(0x00);
+pub const KVM_CREATE_VM: u64 = io(0x01);
+pub const KVM_CHECK_EXTENSION: u64 = io(0x03);
+pub const KVM_GET_VCPU_MMAP_SIZE: u64 = io(0x04);
+pub const KVM_CREATE_VCPU: u64 = io(0x41);
+pub const KVM_SET_USER_MEMORY_REGION: u64 =
+    iow(0x46, std::mem::size_of::<KvmUserspaceMemoryRegion>());
+pub const KVM_SET_TSS_ADDR: u64 = io(0x47);
+pub const KVM_SET_IDENTITY_MAP_ADDR: u64 = iow(0x48, 8);
+pub const KVM_CREATE_IRQCHIP: u64 = io(0x60);
+pub const KVM_IRQ_LINE: u64 = iow(0x61, std::mem::size_of::<KvmIrqLevel>());
+pub const KVM_CREATE_PIT2: u64 = iow(0x77, std::mem::size_of::<KvmPitConfig>());
+pub const KVM_RUN: u64 = io(0x80);
+pub const KVM_GET_REGS: u64 = ior(0x81, std::mem::size_of::<KvmRegs>());
+pub const KVM_SET_REGS: u64 = iow(0x82, std::mem::size_of::<KvmRegs>());
+pub const KVM_GET_SREGS: u64 = ior(0x83, std::mem::size_of::<KvmSregs>());
+pub const KVM_SET_SREGS: u64 = iow(0x84, std::mem::size_of::<KvmSregs>());
+pub const KVM_INTERRUPT: u64 = iow(0x86, 4);
+pub const KVM_SET_CPUID2: u64 = iow(0x90, std::mem::size_of::<KvmCpuid2Header>());
+pub const KVM_GET_SUPPORTED_CPUID: u64 = ior(0x05, std::mem::size_of::<KvmCpuid2Header>());
+
+/// Capabilities worth asking about before relying on them.
+pub const KVM_CAP_USER_MEMORY: u64 = 3;
+pub const KVM_CAP_SET_TSS_ADDR: u64 = 4;
+pub const KVM_CAP_IRQCHIP: u64 = 0;
+
+/// `kvm_run.exit_reason` values this backend handles.
+pub const KVM_EXIT_UNKNOWN: u32 = 0;
+pub const KVM_EXIT_IO: u32 = 2;
+pub const KVM_EXIT_HLT: u32 = 5;
+pub const KVM_EXIT_MMIO: u32 = 6;
+pub const KVM_EXIT_IRQ_WINDOW_OPEN: u32 = 7;
+pub const KVM_EXIT_SHUTDOWN: u32 = 8;
+pub const KVM_EXIT_FAIL_ENTRY: u32 = 9;
+pub const KVM_EXIT_INTERNAL_ERROR: u32 = 17;
+
+pub const KVM_EXIT_IO_IN: u8 = 0;
+pub const KVM_EXIT_IO_OUT: u8 = 1;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct KvmUserspaceMemoryRegion {
+    pub slot: u32,
+    pub flags: u32,
+    pub guest_phys_addr: u64,
+    pub memory_size: u64,
+    /// Host address. Must be page-aligned, and must stay mapped for as long
+    /// as the region is registered.
+    pub userspace_addr: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct KvmIrqLevel {
+    pub irq: u32,
+    pub level: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct KvmPitConfig {
+    pub flags: u32,
+    pub pad: [u32; 15],
+}
+
+/// The general-purpose registers, in the kernel's order — not x86's encoding
+/// order. RBX and RCX are swapped relative to the ModRM numbering, which is a
+/// standing trap when copying values across.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct KvmRegs {
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rsp: u64,
+    pub rbp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rip: u64,
+    pub rflags: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct KvmSegment {
+    pub base: u64,
+    pub limit: u32,
+    pub selector: u16,
+    pub type_: u8,
+    pub present: u8,
+    pub dpl: u8,
+    pub db: u8,
+    pub s: u8,
+    pub l: u8,
+    pub g: u8,
+    pub avl: u8,
+    pub unusable: u8,
+    pub padding: u8,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct KvmDtable {
+    pub base: u64,
+    pub limit: u16,
+    pub padding: [u16; 3],
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct KvmSregs {
+    pub cs: KvmSegment,
+    pub ds: KvmSegment,
+    pub es: KvmSegment,
+    pub fs: KvmSegment,
+    pub gs: KvmSegment,
+    pub ss: KvmSegment,
+    pub tr: KvmSegment,
+    pub ldt: KvmSegment,
+    pub gdt: KvmDtable,
+    pub idt: KvmDtable,
+    pub cr0: u64,
+    pub cr2: u64,
+    pub cr3: u64,
+    pub cr4: u64,
+    pub cr8: u64,
+    pub efer: u64,
+    pub apic_base: u64,
+    pub interrupt_bitmap: [u64; 4],
+}
+
+/// Only the header; entries follow it in a variable-length allocation.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct KvmCpuid2Header {
+    pub nent: u32,
+    pub padding: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct KvmCpuidEntry2 {
+    pub function: u32,
+    pub index: u32,
+    pub flags: u32,
+    pub eax: u32,
+    pub ebx: u32,
+    pub ecx: u32,
+    pub edx: u32,
+    pub padding: [u32; 3],
+}
+
+/// Offsets into the mmapped `kvm_run`. The structure is large and mostly a
+/// union; addressing the few fields we need by offset avoids declaring the
+/// whole thing and getting a field we never read wrong.
+pub mod run {
+    pub const REQUEST_INTERRUPT_WINDOW: usize = 0;
+    pub const IMMEDIATE_EXIT: usize = 1;
+    pub const EXIT_REASON: usize = 8;
+    pub const READY_FOR_INTERRUPT_INJECTION: usize = 12;
+    pub const IF_FLAG: usize = 13;
+    /// Start of the exit-specific union.
+    pub const UNION: usize = 32;
+
+    /// `KVM_EXIT_IO`, relative to `UNION`.
+    pub const IO_DIRECTION: usize = 0;
+    pub const IO_SIZE: usize = 1;
+    pub const IO_PORT: usize = 2;
+    pub const IO_COUNT: usize = 4;
+    pub const IO_DATA_OFFSET: usize = 8;
+
+    /// `KVM_EXIT_MMIO`, relative to `UNION`.
+    pub const MMIO_PHYS_ADDR: usize = 0;
+    pub const MMIO_DATA: usize = 8;
+    pub const MMIO_LEN: usize = 16;
+    pub const MMIO_IS_WRITE: usize = 20;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The request numbers are the kernel's, and a wrong structure size
+    /// silently changes them. These constants are from the kernel headers.
+    #[test]
+    fn request_numbers_match_the_kernel() {
+        assert_eq!(KVM_GET_API_VERSION, 0xAE00);
+        assert_eq!(KVM_CREATE_VM, 0xAE01);
+        assert_eq!(KVM_GET_VCPU_MMAP_SIZE, 0xAE04);
+        assert_eq!(KVM_CREATE_VCPU, 0xAE41);
+        assert_eq!(KVM_RUN, 0xAE80);
+        // Carry a structure, so these also assert its size.
+        assert_eq!(KVM_SET_USER_MEMORY_REGION, 0x4020_AE46);
+        assert_eq!(KVM_GET_REGS, 0x8090_AE81);
+        assert_eq!(KVM_SET_REGS, 0x4090_AE82);
+        assert_eq!(KVM_GET_SREGS, 0x8138_AE83);
+        assert_eq!(KVM_SET_SREGS, 0x4138_AE84);
+    }
+
+    #[test]
+    fn structures_are_the_sizes_the_abi_expects() {
+        assert_eq!(std::mem::size_of::<KvmUserspaceMemoryRegion>(), 32);
+        assert_eq!(std::mem::size_of::<KvmRegs>(), 144);
+        assert_eq!(std::mem::size_of::<KvmSegment>(), 24);
+        assert_eq!(std::mem::size_of::<KvmDtable>(), 16);
+        assert_eq!(std::mem::size_of::<KvmSregs>(), 312);
+        assert_eq!(std::mem::size_of::<KvmCpuidEntry2>(), 40);
+    }
+}
