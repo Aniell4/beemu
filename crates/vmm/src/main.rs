@@ -171,6 +171,14 @@ fn main() {
     } else {
         RAM_SIZE_BUILTIN
     };
+    // How much memory the machine has, in megabytes. The default suits the
+    // software engines, where every megabyte is emulated; on hardware the
+    // guest's memory costs nothing to run and a modern kernel wants more.
+    let ram_size = env::var("BEEMU_RAM_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|mb| mb * 1024 * 1024)
+        .unwrap_or(ram_size);
 
     // Physical address space (RAM).
     //
@@ -431,6 +439,10 @@ fn main() {
         // in is the firmware's job, through the disk controller, exactly as
         // it would be on a machine that had no emulator underneath it. The
         // VMM only answers the question firmware cannot: which sector.
+        // The El Torito catalogue's own sector and the image's length in
+        // 512-byte units, both of which the loader asks the firmware for.
+        let mut boot_catalog: u32 = 0;
+        let mut boot_virt_sectors: u16 = 0;
         let (boot_image_sector, boot_sector_count) = if is_iso {
             println!("beemu: ISO 9660 image detected, parsing El Torito boot record");
             // The Boot Record Volume Descriptor is at sector 17 (0x8800), and
@@ -449,6 +461,8 @@ fn main() {
                 "beemu: El Torito boot image at ISO sector {sector}, \
                  {iso_sectors} sectors for the firmware to load"
             );
+            boot_catalog = boot_catalog_sector;
+            boot_virt_sectors = virtual_sectors;
             (sector, iso_sectors)
         } else {
             println!("beemu: raw disk image, the firmware will load its MBR");
@@ -467,6 +481,8 @@ fn main() {
                 lba: boot_image_sector,
                 sectors: boot_sector_count,
                 drive: if is_iso { 0xE0 } else { 0x80 },
+                catalog_sector: boot_catalog,
+                virt_sectors: boot_virt_sectors,
             }),
         );
 
@@ -1487,7 +1503,21 @@ fn run_on_hardware(
         let _ = irq.pulse(line as u32);
     }));
 
+    // Take the CPU back periodically, so a guest that halts — or simply never
+    // touches a device — cannot lock the machine out of its own run loop.
+    // SAFETY: called once, before any vCPU runs.
+    unsafe {
+        beemu_kvm::interrupt_periodically(20_000).expect("periodic wakeup");
+    }
+
     let vcpu = vm.create_vcpu(0).expect("create vcpu");
+    // A vCPU starts with no CPUID at all, and a kernel that asks what it is
+    // running on is told so little that it concludes i486 and refuses to
+    // boot. Give it the leaves this kernel supports.
+    match kvm.supported_cpuid() {
+        Ok(leaves) => vcpu.set_cpuid2(&leaves).expect("set cpuid"),
+        Err(e) => eprintln!("beemu: could not read supported CPUID: {e}"),
+    }
     reset_vcpu(&vcpu).expect("reset state");
     let mut machine = beemu_kvm::machine::Machine::new(vcpu);
 

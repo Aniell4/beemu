@@ -27,6 +27,8 @@ const E820_MAX: usize = 64;
 const OFF_BOOT_LBA: u64 = 0xFF00;
 const OFF_BOOT_SECTORS: u64 = 0xFF04;
 const OFF_BOOT_DRIVE: u64 = 0xFF06;
+const OFF_BOOT_CATALOG: u64 = 0xFF08;
+const OFF_BOOT_VIRT_SECTORS: u64 = 0xFF0C;
 
 /// The assembled firmware.
 pub fn image() -> &'static [u8] {
@@ -128,6 +130,12 @@ pub fn install(bus: &mut dyn Bus, ram_bytes: u64, boot: Option<BootImage>) {
             bus.write8(ROM_BASE + OFF_BOOT_SECTORS + k as u64, *byte);
         }
         bus.write8(ROM_BASE + OFF_BOOT_DRIVE, b.drive);
+        for (k, byte) in b.catalog_sector.to_le_bytes().iter().enumerate() {
+            bus.write8(ROM_BASE + OFF_BOOT_CATALOG + k as u64, *byte);
+        }
+        for (k, byte) in b.virt_sectors.to_le_bytes().iter().enumerate() {
+            bus.write8(ROM_BASE + OFF_BOOT_VIRT_SECTORS + k as u64, *byte);
+        }
     }
 }
 
@@ -142,6 +150,17 @@ pub struct BootImage {
     /// The drive number to report to whatever is loaded: 0x80 for a disk,
     /// 0xE0 for a CD.
     pub drive: u8,
+    /// Which sector the El Torito boot catalogue is at.
+    ///
+    /// A CD loader asks the firmware which disc it came from — INT 13h
+    /// AH=4Bh, the specification packet — and identifies its own device by
+    /// the answer. Without it, it probes every drive number in turn and
+    /// never settles, because a firmware that answers for all of them has
+    /// told it nothing.
+    pub catalog_sector: u32,
+    /// The image's length in 512-byte virtual sectors, which is the unit the
+    /// specification packet reports (the firmware reads in 2048-byte ones).
+    pub virt_sectors: u16,
 }
 
 #[cfg(test)]

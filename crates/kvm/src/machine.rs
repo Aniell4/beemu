@@ -79,6 +79,9 @@ impl Machine {
                 // The guest can take an interrupt now. The caller injects on
                 // its next pass; nothing to do but go round again.
                 Exit::IrqWindowOpen => {}
+                // A signal took the CPU back. Hand control to the caller so
+                // it can draw, deliver input and decide whether to re-enter.
+                Exit::Interrupted => return Ok(Stop::Budget),
                 Exit::FailEntry => return Ok(Stop::Failed("KVM could not enter the guest")),
                 Exit::InternalError => return Ok(Stop::Failed("KVM internal error")),
                 Exit::Other(_) | Exit::Unknown => {

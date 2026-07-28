@@ -89,6 +89,43 @@ impl Kvm {
         Ok(me)
     }
 
+    /// The CPUID leaves this kernel is willing to let a guest see.
+    ///
+    /// A vCPU is created with no CPUID at all: the guest asks what processor
+    /// it is running on and is told almost nothing, which a modern kernel
+    /// reads as an i486 and refuses to boot on. Every VMM must supply this.
+    ///
+    /// The host's set is taken as the starting point. Presenting a coherent
+    /// machine rather than this host's is a separate matter — the leaves are
+    /// where a guest looks first to tell whether it is in a VM, and shaping
+    /// them belongs with the rest of the machine profile.
+    pub fn supported_cpuid(&self) -> io::Result<Vec<KvmCpuidEntry2>> {
+        const MAX: usize = 128;
+        // The structure is a header followed by that many entries.
+        let mut buf = vec![0u8; 8 + MAX * std::mem::size_of::<KvmCpuidEntry2>()];
+        buf[0..4].copy_from_slice(&(MAX as u32).to_le_bytes());
+        // SAFETY: the request reads `nent` and fills in that many entries;
+        // the buffer is sized for them.
+        unsafe {
+            ioctl(
+                self.fd.as_raw_fd(),
+                KVM_GET_SUPPORTED_CPUID,
+                buf.as_mut_ptr() as u64,
+            )?
+        };
+        let n = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n.min(MAX) {
+            let at = 8 + i * std::mem::size_of::<KvmCpuidEntry2>();
+            // SAFETY: within the buffer, and the bytes are a structure the
+            // kernel just wrote.
+            out.push(unsafe {
+                std::ptr::read_unaligned(buf.as_ptr().add(at) as *const KvmCpuidEntry2)
+            });
+        }
+        Ok(out)
+    }
+
     /// Ask whether an optional capability is present.
     pub fn check_extension(&self, cap: u64) -> io::Result<i32> {
         // SAFETY: KVM_CHECK_EXTENSION takes the capability number by value.
@@ -279,10 +316,11 @@ impl Vcpu {
         // SAFETY: KVM_RUN takes no argument.
         match unsafe { ioctl(self.fd.as_raw_fd(), KVM_RUN, 0) } {
             Ok(_) => {}
-            // An interrupted run is not an error: a signal arrived (which is
-            // how another thread asks this one to leave the guest) and the
-            // exit description is still valid to look at.
-            Err(e) if e.raw_os_error() == Some(libc::EINTR) => {}
+            // A signal arrived. That is how the outside world takes the CPU
+            // back from a guest that would otherwise never return — one that
+            // has halted, or is simply running. The exit description belongs
+            // to the *previous* exit and must not be read as if it were new.
+            Err(e) if e.raw_os_error() == Some(libc::EINTR) => return Ok(Exit::Interrupted),
             Err(e) => return Err(e),
         }
         Ok(self.exit())
@@ -376,6 +414,25 @@ impl Vcpu {
         Ok(())
     }
 
+    /// Tell the guest what processor it is running on.
+    ///
+    /// Without this the guest sees an almost empty CPUID and a modern kernel
+    /// stops with "requires an x86-64 CPU, but only detected an i486".
+    pub fn set_cpuid2(&self, entries: &[KvmCpuidEntry2]) -> io::Result<()> {
+        let mut buf = vec![0u8; 8 + std::mem::size_of_val(entries)];
+        buf[0..4].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (i, e) in entries.iter().enumerate() {
+            let at = 8 + i * std::mem::size_of::<KvmCpuidEntry2>();
+            // SAFETY: within the buffer, writing a plain-data structure.
+            unsafe {
+                std::ptr::write_unaligned(buf.as_mut_ptr().add(at) as *mut KvmCpuidEntry2, *e)
+            };
+        }
+        // SAFETY: the request reads the header and that many entries.
+        unsafe { ioctl(self.fd.as_raw_fd(), KVM_SET_CPUID2, buf.as_ptr() as u64)? };
+        Ok(())
+    }
+
     pub fn regs(&self) -> io::Result<KvmRegs> {
         let mut r = KvmRegs::default();
         // SAFETY: the request writes into this structure.
@@ -430,7 +487,50 @@ pub enum Exit {
     InternalError,
     /// KVM_EXIT_UNKNOWN: a hardware exit the kernel could not classify.
     Unknown,
+    /// A signal took the CPU back before the guest stopped for a reason of
+    /// its own. Nothing happened; the caller may look around and re-enter.
+    Interrupted,
     Other(u32),
+}
+
+/// Arrange for a signal to interrupt `KVM_RUN` periodically.
+///
+/// Without this a VMM has no way back from a guest that does not exit: one
+/// that has halted waiting for an interrupt, or one simply running. The
+/// handler does nothing — its only job is to exist, so the kernel returns
+/// `EINTR` rather than restarting the call.
+///
+/// # Safety
+/// Installs a process-wide signal handler and interval timer. Call once.
+pub unsafe fn interrupt_periodically(micros: i64) -> io::Result<()> {
+    extern "C" fn on_alarm(_: libc::c_int) {}
+
+    // SAFETY: `on_alarm` is async-signal-safe — it does nothing at all.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_alarm as extern "C" fn(libc::c_int) as usize;
+        // Deliberately not SA_RESTART: the point is to *not* restart the
+        // ioctl, so that the run loop gets control back.
+        sa.sa_flags = 0;
+        if libc::sigaction(libc::SIGALRM, &sa, std::ptr::null_mut()) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let it = libc::itimerval {
+            it_interval: libc::timeval {
+                tv_sec: 0,
+                tv_usec: micros,
+            },
+            it_value: libc::timeval {
+                tv_sec: 0,
+                tv_usec: micros,
+            },
+        };
+        if libc::setitimer(libc::ITIMER_REAL, &it, std::ptr::null_mut()) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// Page-aligned guest RAM.

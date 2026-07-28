@@ -35,6 +35,16 @@ const fn ior(nr: u32, size: usize) -> u64 {
         | (nr << NR_SHIFT)) as u64
 }
 
+/// Both directions: the caller fills a field in and the kernel writes the
+/// rest back. The CPUID queries work this way — the count going in is the
+/// space available, the count coming out is what was filled.
+const fn iowr(nr: u32, size: usize) -> u64 {
+    (((DIR_READ | DIR_WRITE) << DIR_SHIFT)
+        | ((size as u32) << SIZE_SHIFT)
+        | (KVMIO << TYPE_SHIFT)
+        | (nr << NR_SHIFT)) as u64
+}
+
 pub const KVM_GET_API_VERSION: u64 = io(0x00);
 pub const KVM_CREATE_VM: u64 = io(0x01);
 pub const KVM_CHECK_EXTENSION: u64 = io(0x03);
@@ -54,7 +64,7 @@ pub const KVM_GET_SREGS: u64 = ior(0x83, std::mem::size_of::<KvmSregs>());
 pub const KVM_SET_SREGS: u64 = iow(0x84, std::mem::size_of::<KvmSregs>());
 pub const KVM_INTERRUPT: u64 = iow(0x86, 4);
 pub const KVM_SET_CPUID2: u64 = iow(0x90, std::mem::size_of::<KvmCpuid2Header>());
-pub const KVM_GET_SUPPORTED_CPUID: u64 = ior(0x05, std::mem::size_of::<KvmCpuid2Header>());
+pub const KVM_GET_SUPPORTED_CPUID: u64 = iowr(0x05, std::mem::size_of::<KvmCpuid2Header>());
 
 /// Capabilities worth asking about before relying on them.
 pub const KVM_CAP_USER_MEMORY: u64 = 3;
@@ -241,6 +251,11 @@ mod tests {
         assert_eq!(KVM_SET_REGS, 0x4090_AE82);
         assert_eq!(KVM_GET_SREGS, 0x8138_AE83);
         assert_eq!(KVM_SET_SREGS, 0x4138_AE84);
+        // Both directions, and the size is the header alone — the entries
+        // follow it in a larger allocation the kernel is told about through
+        // the count. Encoding this as read-only had the kernel refuse it.
+        assert_eq!(KVM_GET_SUPPORTED_CPUID, 0xC008_AE05);
+        assert_eq!(KVM_SET_CPUID2, 0x4008_AE90);
     }
 
     #[test]

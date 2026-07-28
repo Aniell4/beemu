@@ -806,22 +806,57 @@ int19:
 ; INT 13h — disk, through the ATAPI controller.
 ; ===========================================================================
 int13:
+    ; One drive exists, and it is the one the machine booted from. Answering
+    ; for every number a caller tries is not harmless: a loader probes
+    ; downwards to find its own device, and a BIOS that says yes to all of
+    ; them sends it round that loop for ever.
+    cmp ah, 0x00                ; reset is accepted for any drive
+    je .reset
+    push ax
+    mov al, [cs:boot_drive]
+    cmp dl, al
+    pop ax
+    jne .no_such_drive
+
     cmp ah, 0x00
     je .reset
     cmp ah, 0x41
     je .ext_check
     cmp ah, 0x42
     je .ext_read
-    cmp ah, 0x48
-    je .ext_params
-    cmp ah, 0x15
-    je .disk_type
+    cmp ah, 0x4B
+    je .el_torito
     cmp ah, 0x08
     je .params
     cmp ah, 0x02
     je .chs_read
     stc
     mov ah, 0x01
+    jmp int13_ret
+
+; AH=4Bh — the El Torito specification packet, and the reason a CD loader can
+; tell which drive it booted from. Sub-function 0 fills thirteen bytes at
+; ES:DI describing the emulation in force, the catalogue and the image.
+.el_torito:
+    or al, al
+    jnz .et_ok                  ; 1 and 2 are catalogue/terminate: nothing to do
+    push di
+    push eax
+    mov byte [es:di], 13        ; packet size
+    mov byte [es:di + 1], 0     ; no emulation
+    mov eax, [cs:boot_catalog]
+    mov [es:di + 2], eax
+    mov eax, [cs:boot_lba]
+    mov [es:di + 6], ax         ; the image's sector, low sixteen bits
+    mov ax, [cs:boot_virt_sec]
+    mov [es:di + 8], ax         ; length, in 512-byte virtual sectors
+    mov word [es:di + 10], 0x07C0   ; where it was loaded
+    mov byte [es:di + 12], 0    ; non-emulation boot
+    pop eax
+    pop di
+.et_ok:
+    clc
+    mov ah, 0
     jmp int13_ret
 
 .reset:
@@ -831,34 +866,25 @@ int13:
     jmp int13_ret
 
 .ext_check:
-    ; Extensions present, version 1.0, with packet access.
+    ; Extensions present: version 2.1, with device lock, LBA and packet
+    ; access. These are the values the loader was given before.
     cmp bx, 0x55AA
     jne .bad
     mov bx, 0xAA55
-    mov ah, 0x01
-    mov cx, 0x0005              ; extended read + packet functions
-    clc
-    jmp int13_ret
-
-.disk_type:
-    mov ah, 0x03                ; a fixed disk
+    mov ah, 0x21
+    mov cx, 0x0007
     clc
     jmp int13_ret
 
 .params:
-    ; A geometry that is at least self-consistent; the loader uses LBA.
-    mov ax, 0
-    mov bx, 0
-    mov cx, 0xFFFF
-    mov dx, 0xFE01
+    ; 1023 cylinders, 255 heads, 63 sectors, one drive. The loader addresses
+    ; by LBA; this only has to be self-consistent.
+    mov ch, 0xFF                ; low eight bits of the maximum cylinder
+    mov cl, 0xFF                ; sectors 1-63, and the cylinder's top bits
+    mov dh, 0xFF                ; maximum head
+    mov dl, 1                   ; drives attached
     clc
-    jmp int13_ret
-
-.ext_params:
-    ; DS:SI is a result buffer; report the packet size we support.
-    mov word [si], 26
-    mov word [si + 2], 0x0002   ; removable
-    clc
+    mov ah, 0
     jmp int13_ret
 
 .ext_read:
@@ -896,6 +922,11 @@ int13:
     stc
     mov ah, 0x04                ; sector not found
     jmp int13_ret
+
+.no_such_drive:
+    stc
+    mov ah, 0x01                ; invalid function or parameter
+    jmp int13_ret
 .bad:
     stc
     mov ah, 0x01
@@ -905,12 +936,18 @@ int13_ret:
     ; is the result, and an IRET would restore the flags the caller pushed.
     push bp
     mov bp, sp
-    ; [bp+2] = saved BP, [bp+4] = IP, [bp+6] = CS, [bp+8] = FLAGS
+    ; After the push: [bp] = saved BP, [bp+2] = IP, [bp+4] = CS,
+    ; [bp+6] = the caller's FLAGS, which IRET will restore. The result of a
+    ; disk call is its carry flag, so it has to be written *there* — an IRET
+    ; would otherwise put back the flags the caller arrived with and every
+    ; failure would read as success. Addressing [bp+8] instead wrote past the
+    ; frame into the caller's own stack, and reported every drive as present:
+    ; a loader probing for its own device then never stopped.
     jc .set_cf
-    and word [bp + 8], 0xFFFE
+    and word [bp + 6], 0xFFFE
     jmp .done
 .set_cf:
-    or word [bp + 8], 0x0001
+    or word [bp + 6], 0x0001
 .done:
     pop bp
     iret
@@ -1296,10 +1333,12 @@ e820_table: times E820_MAX * 20 db 0
 ; to report to whatever it loads.
     times 0xFF00 - ($ - $$) db 0
 params:
-boot_lba:     dd 0
-boot_sectors: dw 0
-boot_drive:   db 0xE0
-              db 0
+boot_lba:      dd 0
+boot_sectors:  dw 0
+boot_drive:    db 0xE0
+               db 0
+boot_catalog:  dd 0
+boot_virt_sec: dw 0
 
 ; ---------------------------------------------------------------------------
 ; The reset vector: the last sixteen bytes of the segment.
