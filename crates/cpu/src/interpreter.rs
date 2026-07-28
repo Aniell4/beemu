@@ -492,6 +492,7 @@ impl Interpreter {
         bus: &mut dyn Bus,
         pio: &mut dyn PioBus,
         clock: &mut VirtualClock,
+        budget: u32,
     ) -> (u32, Option<Result<StopReason, CpuError>>) {
         // The prefetch window has already been translated, so the physical
         // address is arithmetic rather than a page walk. Without a window there
@@ -525,6 +526,13 @@ impl Interpreter {
         let mode = (long as u8) | (((long || self.regs.protected_mode()) as u8) << 1);
 
         if let Some((entry, instrs)) = self.jit.lookup(phys, mode) {
+            // Blocks may not cross an interrupt check or the batch end; the
+            // remaining steps to the boundary come in as `budget`, and a
+            // block that does not fit is deferred to plain stepping, which
+            // lands on the boundary exactly.
+            if instrs > budget {
+                return (0, None);
+            }
             // A block retires several instructions at once, so it would step
             // over a fingerprint sample point rather than landing on it, and
             // the two runs being compared would sample one instruction apart.
@@ -566,7 +574,13 @@ impl Interpreter {
                 // look in. A few thousand back-edges is well inside a timer
                 // tick; one means no looping at all, which the differential
                 // needs — a looping entry would step over its sample points.
-                ctx.fuel = if self.state_hash_every != 0 { 1 } else { 4096 };
+                // Bounded by the same budget: a looping block retires up to
+                // `fuel * instrs`, and must still stop short of the boundary.
+                ctx.fuel = if self.state_hash_every != 0 {
+                    1
+                } else {
+                    u64::from((budget / instrs.max(1)).clamp(1, 4096))
+                };
                 f(&mut ctx);
                 (ctx.retired, ctx.native, ctx.result)
             };
@@ -656,8 +670,19 @@ impl Interpreter {
                 }
             }
             if self.jit.enabled {
-                let (done, stop) = self.run_translated(bus, pio, clock);
-                n += done.min(max - n);
+                // A block may not cross the next interrupt check or the batch
+                // end. The interpreter reaches those at exact instruction
+                // counts; a block overshooting them delivered interrupts a
+                // few instructions later than the reference and truncated the
+                // count it reported past `max` while the clock kept the true
+                // figure — both of which made the two machines' worlds drift
+                // apart at points that are nobody's bug. Bounded entry keeps
+                // every delivery and every batch boundary at the same
+                // instruction count as pure interpretation.
+                let budget = next_irq_check.min(max) - n;
+                let (done, stop) = self.run_translated(bus, pio, clock, budget);
+                debug_assert!(done <= budget);
+                n += done;
                 if let Some(r) = stop {
                     return (n, r);
                 }
