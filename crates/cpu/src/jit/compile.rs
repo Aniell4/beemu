@@ -26,7 +26,11 @@ pub const MAX_BLOCK_INSTRS: u32 = 64;
 
 /// A block must earn its translation: compiling costs far more than
 /// interpreting once, so only code that repeats is worth it.
-pub const HOT_THRESHOLD: u32 = 8;
+/// Ninety-six, from a six-point sweep at the enlarged buffer: patience wins.
+/// Eager thresholds compile marginal blocks that evict the genuinely hot ones
+/// from the direct-mapped table — at eight, two billion instructions took
+/// 108s with 40.7% reaching a block; at ninety-six, 47s with 84.2%.
+pub const HOT_THRESHOLD: u32 = 96;
 
 /// Fewest guest instructions worth entering a block for.
 ///
@@ -40,8 +44,11 @@ const CTX_REGS: i32 = 0;
 const CTX_TLB: i32 = 8;
 const CTX_RAM: i32 = 16;
 const CTX_EXITED: i32 = 72;
-/// Native instructions the block completed, stored at every way out.
+/// Native instructions the block completed, accumulated at every way out.
 const CTX_NATIVE: i32 = 80;
+/// Loop budget: how many more times a block may take its own back-edge
+/// without returning to the run loop, where interrupts are delivered.
+const CTX_FUEL: i32 = 88;
 
 /// A tally of the opcodes the translator refused, so the next forms worth
 /// adding are the ones the guest actually runs rather than the ones that look
@@ -442,6 +449,7 @@ fn translate_one(
     ram: Reg,
     leaves: &mut Vec<usize>,
     native_done: u32,
+    body_at: usize,
 ) -> Option<(How, u8)> {
     let l = layout(regs, &mut |o: u8| read(at + o as u32));
     if l.len == 0 || ends_block(l.opcode) {
@@ -895,9 +903,25 @@ fn translate_one(
             e.patch_to_here(taken);
             e.mov_r_imm64(Reg::Rax, target);
             e.mov_mem_r(state, RIP_OFF, Reg::Rax);
-            e.mov_r_imm64(Reg::Rax, native_done as u64 + 1);
-            e.mov_mem_r(ctx, CTX_NATIVE, Reg::Rax);
-            leaves.push(e.jmp_rel32());
+            // Accumulated, not stored: a block that loops in place passes
+            // this point once per iteration, and each pass adds what that
+            // iteration ran. For a straight-line block the sum from zero is
+            // the same number the store used to write.
+            e.add_mem_imm32(ctx, CTX_NATIVE, native_done as i32 + 1);
+            if target == regs.rip {
+                // The branch is this block's own back-edge, and the loop it
+                // closes is the hottest thing a guest does — measured at
+                // hundreds of millions of entries a boot retiring two
+                // instructions each, every one paying the full round trip
+                // through the run loop. Jump straight back to the body
+                // instead, for as long as the fuel lasts. RIP is already the
+                // target, which is also where the body expects it.
+                e.dec_mem(ctx, CTX_FUEL);
+                leaves.push(e.jcc_rel32(Cond::Le));
+                e.jmp_back_to(body_at);
+            } else {
+                leaves.push(e.jmp_rel32());
+            }
             e.patch_to_here(carry_on);
             return Some((How::Native, l.len));
         }
@@ -1245,6 +1269,10 @@ pub fn compile_min(
     let mut leaves: Vec<usize> = Vec::new();
     let mut refused_op: u16 = 0;
     let start_page_off = (regs.rip & 0xFFF) as u32;
+    // Where a self-loop's back-edge lands: the first instruction's code,
+    // after the prologue has run once. Registers set up by the prologue
+    // survive the loop, and each instruction's translation is self-contained.
+    let body_at = e.code.len();
 
     while count < MAX_BLOCK_INSTRS {
         // Never let a block span a page: the frame it was translated from is
@@ -1254,7 +1282,7 @@ pub fn compile_min(
             break;
         }
         let Some((how, len)) =
-            translate_one(&mut e, regs, read, at, ctx, state, tlb, ram, &mut leaves, native)
+            translate_one(&mut e, regs, read, at, ctx, state, tlb, ram, &mut leaves, native, body_at)
         else {
             break;
         };
@@ -1312,8 +1340,7 @@ pub fn compile_min(
         return None;
     }
 
-    e.mov_r_imm64(Reg::Rax, native as u64);
-    e.mov_mem_r(ctx, CTX_NATIVE, Reg::Rax);
+    e.add_mem_imm32(ctx, CTX_NATIVE, native as i32);
     for l in leaves {
         e.patch_to_here(l);
     }
@@ -1346,6 +1373,7 @@ mod tests {
         // either never leave a faulting block or always leave every block.
         assert_eq!(offset_of!(JitCtx, exited), CTX_EXITED as usize);
         assert_eq!(offset_of!(JitCtx, native), CTX_NATIVE as usize);
+        assert_eq!(offset_of!(JitCtx, fuel), CTX_FUEL as usize);
         // And the probe indexes these arrays by offset.
         use crate::mmu::JitTlb;
         assert_eq!(offset_of!(JitTlb, rtag), TLB_RTAG as usize);
@@ -1381,6 +1409,10 @@ mod tests {
     /// Run a whole block and report what it said it executed, so a block that
     /// leaves early can be checked against the count it hands back.
     fn run_block(regs: &mut Regs, code: &[u8]) -> (Compiled, u64) {
+        run_block_fuel(regs, code, 1 << 20)
+    }
+
+    fn run_block_fuel(regs: &mut Regs, code: &[u8], fuel: u64) -> (Compiled, u64) {
         let mut bytes = code.to_vec();
         bytes.resize(32, 0xC3); // ret: ends the block
         let c = compile_min(regs, &mut |o| bytes[o as usize], 1).expect("compiles");
@@ -1400,6 +1432,7 @@ mod tests {
             clock: std::ptr::null_mut(),
             exited: 0,
             native: 0,
+            fuel,
             result: None,
             retired: 0,
         };
@@ -1488,6 +1521,36 @@ mod tests {
                 assert_eq!(regs.rflags & 1, 1, "cl {cl} shifted nothing, so the flags stand");
             }
         }
+    }
+
+    /// A block whose taken branch targets its own start loops in place: one
+    /// entry retires the whole loop, not one iteration. The register file at
+    /// the end is what the guest's loop computes, and the count reported out
+    /// is every instruction the iterations ran.
+    #[test]
+    fn a_self_loop_runs_to_completion_in_one_entry() {
+        let mut regs = long_mode_regs();
+        regs.set_gpr64(0, 1000); // rax
+        let start = regs.rip;
+        // sub rax, 1 ; jne -6  — a countdown loop back to the sub.
+        let (_, ran) = run_block(&mut regs, &[0x48, 0x83, 0xE8, 0x01, 0x75, 0xFA]);
+        assert_eq!(regs.gpr64(0), 0, "the loop counted all the way down");
+        assert_eq!(regs.rip, start + 6, "and fell through past the branch");
+        assert_eq!(ran, 2000, "two instructions, a thousand times");
+    }
+
+    /// Fuel bounds how long a block may loop before the run loop — and the
+    /// interrupts it delivers — get their turn. An exhausted loop leaves with
+    /// RIP on its own start, which is exactly where re-entry resumes it.
+    #[test]
+    fn a_self_loop_stops_when_the_fuel_runs_out() {
+        let mut regs = long_mode_regs();
+        regs.set_gpr64(0, 1000);
+        let start = regs.rip;
+        let (_, ran) = run_block_fuel(&mut regs, &[0x48, 0x83, 0xE8, 0x01, 0x75, 0xFA], 10);
+        assert_eq!(regs.gpr64(0), 990, "ten back-edges, ten decrements");
+        assert_eq!(regs.rip, start, "parked on its own start, ready to resume");
+        assert_eq!(ran, 20, "and the count says what actually ran");
     }
 
     /// Byte registers 4 to 7 without a REX prefix are AH, CH, DH and BH. The

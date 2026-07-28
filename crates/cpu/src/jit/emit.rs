@@ -145,6 +145,16 @@ impl Emitter {
 
     /// `[base + disp32]`, the only memory form the translator needs: guest
     /// state is always reached through the state pointer.
+    /// As `mem_disp32`, but with a raw opcode-extension number in the reg
+    /// field, for the group opcodes whose operation lives there.
+    fn mem_disp32_ext(&mut self, ext: u8, base: Reg, disp: i32) {
+        self.modrm(0b10, ext, base.low3());
+        if base.low3() == 4 {
+            self.byte(0x24);
+        }
+        self.imm32(disp);
+    }
+
     fn mem_disp32(&mut self, reg: Reg, base: Reg, disp: i32) {
         // mod=10 is base + disp32. RSP as a base would mean "SIB follows", and
         // R12 encodes the same low three bits, so both need a SIB byte saying
@@ -193,6 +203,28 @@ impl Emitter {
         self.rex(false, src.ext(), false, base.ext());
         self.byte(0x88);
         self.mem_disp32(src, base, disp);
+    }
+
+    /// `add qword [base + disp], imm32` — accumulate into a context field.
+    pub fn add_mem_imm32(&mut self, base: Reg, disp: i32, imm: i32) {
+        self.rex(true, false, false, base.ext());
+        self.byte(0x81);
+        self.mem_disp32_ext(0, base, disp);
+        self.imm32(imm);
+    }
+
+    /// `sub qword [base + disp], 1`, setting ZF when it reaches zero.
+    pub fn dec_mem(&mut self, base: Reg, disp: i32) {
+        self.rex(true, false, false, base.ext());
+        self.byte(0xFF);
+        self.mem_disp32_ext(1, base, disp);
+    }
+
+    /// A backward jump to an already-emitted offset.
+    pub fn jmp_back_to(&mut self, at: usize) {
+        self.byte(0xE9);
+        let rel = at as i64 - (self.code.len() as i64 + 4);
+        self.imm32(rel as i32);
     }
 
     /// `not r8` (ext 2) or `neg r8` (ext 3).

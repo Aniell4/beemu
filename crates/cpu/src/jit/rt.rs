@@ -52,6 +52,11 @@ pub struct JitCtx<'a> {
     /// that — so the count cannot be inferred from how long the block is.
     /// Compiled code stores the real figure here on the way out.
     pub native: u64,
+    /// How many times a block may jump back to its own start before it must
+    /// return to the run loop. A tight guest loop would otherwise spin
+    /// natively forever while interrupts wait; this bounds the latency to a
+    /// few thousand instructions, well inside a timer tick.
+    pub fuel: u64,
     /// The stop reason or error, when `exited` is set.
     pub result: Option<Result<StopReason, CpuError>>,
     /// Guest instructions retired inside this call.
@@ -73,7 +78,20 @@ impl<'a> JitCtx<'a> {
         pio: *mut (dyn PioBus + 'a),
         clock: *mut VirtualClock,
     ) -> Self {
-        Self { regs, tlb, ram, cpu, bus, pio, clock, exited: 0, native: 0, result: None, retired: 0 }
+        Self {
+            regs,
+            tlb,
+            ram,
+            cpu,
+            bus,
+            pio,
+            clock,
+            exited: 0,
+            native: 0,
+            fuel: 0,
+            result: None,
+            retired: 0,
+        }
     }
 }
 

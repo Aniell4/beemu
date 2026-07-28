@@ -538,6 +538,11 @@ impl Interpreter {
                 // it here, after the register pointer, keeps both borrows
                 // confined to this call.
                 ctx.cpu = self as *mut Interpreter;
+                // How long a block may loop in place before interrupts get a
+                // look in. A few thousand back-edges is well inside a timer
+                // tick; one means no looping at all, which the differential
+                // needs — a looping entry would step over its sample points.
+                ctx.fuel = if self.state_hash_every != 0 { 1 } else { 4096 };
                 f(&mut ctx);
                 (ctx.retired, ctx.native, ctx.result)
             };
