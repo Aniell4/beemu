@@ -20,6 +20,7 @@
 //! for speed on an x86 host.
 
 pub mod ioctl;
+pub mod machine;
 
 use ioctl::*;
 use std::io;
@@ -292,6 +293,7 @@ impl Vcpu {
             KVM_EXIT_IRQ_WINDOW_OPEN => Exit::IrqWindowOpen,
             KVM_EXIT_FAIL_ENTRY => Exit::FailEntry,
             KVM_EXIT_INTERNAL_ERROR => Exit::InternalError,
+            KVM_EXIT_UNKNOWN => Exit::Unknown,
             other => Exit::Other(other),
         }
     }
@@ -395,6 +397,8 @@ pub enum Exit {
     IrqWindowOpen,
     FailEntry,
     InternalError,
+    /// KVM_EXIT_UNKNOWN: a hardware exit the kernel could not classify.
+    Unknown,
     Other(u32),
 }
 

@@ -92,8 +92,51 @@ struct MmioRegion {
 const LOW_MMIO_TOP: u64 = 0x10_0000;
 
 /// Guest physical address space.
+/// Where a bus keeps its RAM.
+///
+/// Normally its own allocation. Under hardware virtualisation the guest
+/// writes RAM directly, with no dispatch through us at all, so the bytes have
+/// to live in the mapping handed to the kernel — and firmware, device DMA and
+/// debug reads all have to see that same memory. Indexing is identical either
+/// way, so nothing else in this file knows the difference.
+enum RamBacking {
+    Owned(Vec<u8>),
+    /// A mapping owned elsewhere, which must outlive this bus.
+    External { ptr: *mut u8, len: usize },
+}
+
+pub struct Ram(RamBacking);
+
+impl std::ops::Deref for Ram {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match &self.0 {
+            RamBacking::Owned(v) => v,
+            // SAFETY: the constructor's contract — the mapping is live and at
+            // least `len` bytes for as long as this bus exists.
+            RamBacking::External { ptr, len } => unsafe {
+                std::slice::from_raw_parts(*ptr, *len)
+            },
+        }
+    }
+}
+
+impl std::ops::DerefMut for Ram {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match &mut self.0 {
+            RamBacking::Owned(v) => v,
+            // SAFETY: as above.
+            RamBacking::External { ptr, len } => unsafe {
+                std::slice::from_raw_parts_mut(*ptr, *len)
+            },
+        }
+    }
+}
+
 pub struct PhysBus {
-    ram: Vec<u8>,
+    ram: Ram,
     mmio: Vec<MmioRegion>,
     /// Upper bound (exclusive) of the contiguous pure-RAM window that starts at
     /// `LOW_MMIO_TOP`. Accesses in `[LOW_MMIO_TOP, fast_ram_end)` skip the MMIO
@@ -107,13 +150,26 @@ pub struct PhysBus {
 }
 
 impl PhysBus {
+    /// Create a bus whose RAM is a mapping owned by the caller.
+    ///
+    /// # Safety
+    /// `ptr` must be readable and writable for `len` bytes and must outlive
+    /// the bus. Under KVM the guest writes it concurrently on another thread;
+    /// reads here are then only meaningful while the vCPU is stopped.
+    pub unsafe fn with_external_ram(ptr: *mut u8, len: usize) -> Self {
+        let mut me = Self::new(0);
+        me.ram = Ram(RamBacking::External { ptr, len });
+        me.fast_ram_end = len as u64;
+        me
+    }
+
     /// Create a bus with `ram_size` bytes of flat RAM (zero-initialized).
     pub fn new(ram_size: usize) -> Self {
         let watch = std::env::var("BEEMU_WATCH")
             .ok()
             .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok());
         Self {
-            ram: vec![0; ram_size],
+            ram: Ram(RamBacking::Owned(vec![0; ram_size])),
             mmio: Vec::new(),
             fast_ram_end: ram_size as u64,
             watch,

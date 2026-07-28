@@ -1,0 +1,983 @@
+; beemu firmware — real 16-bit x86 code, executed by the guest.
+;
+; This replaces a Rust hook that used to inspect `INT n` before the guest's
+; IVT saw it. That worked only because the interpreter decodes every
+; instruction; hardware does not, so under KVM the guest executed the `INT`
+; for real and the hook never ran. Firmware is guest code on a real machine,
+; so it is guest code here — one implementation for the interpreter, the JIT
+; and KVM alike, with no interception anywhere.
+;
+; It also means the services talk to the machine the way firmware does: RAM
+; size comes from CMOS, disk reads go through the IDE/ATAPI controller's
+; ports. The old handler read a private copy of the disk image and never
+; touched the emulated controller at all.
+;
+; Loaded at physical 0xF0000, entered at F000:FFF0 (the reset vector).
+
+BITS 16
+ORG 0x0000                      ; F000:0000
+
+%define ROM_SEG      0xF000
+%define VGA_TEXT_SEG 0xB800
+%define EBDA_SEG     0x9FC0
+
+; --- BIOS data area, segment 0x40 -------------------------------------------
+%define BDA_SEG          0x0040
+%define BDA_EQUIP        0x10   ; equipment word
+%define BDA_MEM_KB       0x13   ; conventional memory, KB
+%define BDA_CURSOR       0x50   ; cursor position, page 0
+%define BDA_VIDEO_MODE   0x49
+%define BDA_VIDEO_COLS   0x4A
+
+; --- ATA/ATAPI, primary channel ---------------------------------------------
+%define ATA_DATA     0x1F0
+%define ATA_ERROR    0x1F1
+%define ATA_FEATURES 0x1F1
+%define ATA_SECCNT   0x1F2
+%define ATA_LBA0     0x1F3
+%define ATA_LBA1     0x1F4
+%define ATA_LBA2     0x1F5
+%define ATA_DRIVE    0x1F6
+%define ATA_STATUS   0x1F7
+%define ATA_COMMAND  0x1F7
+%define ATA_ALTSTAT  0x3F6
+
+%define ATA_ST_BSY   0x80
+%define ATA_ST_DRDY  0x40
+%define ATA_ST_DRQ   0x08
+%define ATA_ST_ERR   0x01
+
+%define CMD_PACKET       0xA0
+%define CMD_IDENTIFY_PKT 0xA1
+%define CMD_READ_SECTORS 0x20
+
+; ===========================================================================
+; Entry from the reset vector.
+; ===========================================================================
+init:
+    cli
+    cld
+    xor ax, ax
+    mov ss, ax
+    mov sp, 0x7000              ; a stack below the boot sector load address
+    mov ds, ax
+    mov es, ax
+
+    call install_ivt
+    call init_bda
+    call vga_init
+
+    mov si, msg_banner
+    call print_string
+
+    ; Hand control to the boot device.
+    int 0x19
+
+.hang:
+    hlt
+    jmp .hang
+
+; ---------------------------------------------------------------------------
+; Point every vector at its handler, then override the ones we implement.
+; Unclaimed vectors land on an IRET so a stray INT is harmless rather than a
+; jump into whatever happened to be in memory.
+; ---------------------------------------------------------------------------
+install_ivt:
+    push ds
+    push es
+    xor ax, ax
+    mov es, ax                  ; ES = 0, the IVT
+
+    mov cx, 256
+    xor di, di
+.fill:
+    mov word [es:di], int_ignore
+    mov word [es:di + 2], ROM_SEG
+    add di, 4
+    loop .fill
+
+    mov di, 0x10 * 4
+    mov word [es:di], int10
+    mov word [es:di + 2], ROM_SEG
+    mov di, 0x11 * 4
+    mov word [es:di], int11
+    mov word [es:di + 2], ROM_SEG
+    mov di, 0x12 * 4
+    mov word [es:di], int12
+    mov word [es:di + 2], ROM_SEG
+    mov di, 0x13 * 4
+    mov word [es:di], int13
+    mov word [es:di + 2], ROM_SEG
+    mov di, 0x15 * 4
+    mov word [es:di], int15
+    mov word [es:di + 2], ROM_SEG
+    mov di, 0x16 * 4
+    mov word [es:di], int16
+    mov word [es:di + 2], ROM_SEG
+    mov di, 0x19 * 4
+    mov word [es:di], int19
+    mov word [es:di + 2], ROM_SEG
+    pop es
+    pop ds
+    ret
+
+; ---------------------------------------------------------------------------
+; The BIOS data area the guest reads directly.
+; ---------------------------------------------------------------------------
+init_bda:
+    push ds
+    mov ax, BDA_SEG
+    mov ds, ax
+    mov word [BDA_EQUIP], 0x0021    ; 80x25 colour, one diskette, coprocessor
+    mov word [BDA_MEM_KB], 640
+    mov word [BDA_CURSOR], 0
+    mov byte [BDA_VIDEO_MODE], 3
+    mov word [BDA_VIDEO_COLS], 80
+    pop ds
+    ret
+
+; ===========================================================================
+; INT 10h — video.
+; ===========================================================================
+int10:
+    cmp ah, 0x00
+    je .set_mode
+    cmp ah, 0x0E
+    je .teletype
+    cmp ah, 0x02
+    je .set_cursor
+    cmp ah, 0x03
+    je .get_cursor
+    cmp ah, 0x09
+    je .write_char_attr
+    cmp ah, 0x13
+    je .write_string
+    iret
+
+.set_mode:
+    push ds
+    push ax
+    mov ax, BDA_SEG
+    mov ds, ax
+    pop ax
+    mov [BDA_VIDEO_MODE], al
+    mov word [BDA_CURSOR], 0
+    pop ds
+    call vga_clear
+    iret
+
+.teletype:
+    call putchar
+    iret
+
+.set_cursor:
+    push ds
+    push ax
+    mov ax, BDA_SEG
+    mov ds, ax
+    pop ax
+    mov [BDA_CURSOR], dl        ; column
+    mov [BDA_CURSOR + 1], dh    ; row
+    pop ds
+    call vga_move_cursor
+    iret
+
+.get_cursor:
+    push ds
+    mov ax, BDA_SEG
+    mov ds, ax
+    mov dl, [BDA_CURSOR]
+    mov dh, [BDA_CURSOR + 1]
+    pop ds
+    mov cx, 0x0607              ; a plausible cursor shape
+    iret
+
+.write_char_attr:
+    ; AL = char, BL = attribute, CX = count.
+    push cx
+.wca_loop:
+    push cx
+    call putchar
+    pop cx
+    loop .wca_loop
+    pop cx
+    iret
+
+.write_string:
+    ; ES:BP = string, CX = length.
+    push si
+    push ds
+    push cx
+    push es
+    pop ds
+    mov si, bp
+.ws_loop:
+    lodsb
+    push cx
+    call putchar
+    pop cx
+    loop .ws_loop
+    pop cx
+    pop ds
+    pop si
+    iret
+
+; ===========================================================================
+; INT 11h — equipment list. INT 12h — conventional memory size.
+; ===========================================================================
+int11:
+    push ds
+    push bx
+    mov bx, BDA_SEG
+    mov ds, bx
+    mov ax, [BDA_EQUIP]
+    pop bx
+    pop ds
+    iret
+
+int12:
+    push ds
+    push bx
+    mov bx, BDA_SEG
+    mov ds, bx
+    mov ax, [BDA_MEM_KB]
+    pop bx
+    pop ds
+    iret
+
+; ===========================================================================
+; INT 15h — miscellaneous system services.
+; ===========================================================================
+int15:
+    cmp ax, 0xE820
+    je e820
+    cmp ah, 0x88
+    je .ext_mem
+    cmp ah, 0xC0
+    je .unsupported
+    cmp ah, 0x24
+    je .a20
+    ; Anything else: report unsupported, as a real BIOS does.
+    stc
+    mov ah, 0x86
+    iret
+
+.ext_mem:
+    ; Legacy: extended memory above 1MB, in KB, in sixteen bits. That
+    ; interface cannot express more than 64MB whatever the machine has, so it
+    ; reports saturated; anything that needs the real size uses E820.
+    mov ax, 0xFC00
+    clc
+    iret
+
+.a20:
+    ; A20 gate support: report it enabled, which it is — we never gate it.
+    cmp al, 0x03
+    jne .a20_done
+    mov bx, 0x0003
+.a20_done:
+    clc
+    mov ah, 0
+    iret
+
+.unsupported:
+    stc
+    mov ah, 0x86
+    iret
+
+; --- INT 15h AX=E820: the memory map ---------------------------------------
+; EBX is the continuation index, ES:DI the 20-byte buffer, EDX 'SMAP'.
+e820:
+    cmp edx, 0x534D4150
+    jne .fail
+    cmp ecx, 20
+    jb .fail
+
+    ; The map is not reconstructed here. The VMM knows the real layout and
+    ; writes it below in the format this call already returns, so the service
+    ; is a bounds check and a copy. Deriving it from CMOS instead would mean
+    ; packed 64KB units and a ceiling just under 4GB — a limit of that
+    ; interface, not of the machine.
+    push si
+    push cx
+    push ax
+    push di
+
+    movzx ax, byte [cs:e820_count]
+    cmp bx, ax
+    jae .end_of_map
+
+    mov ax, bx
+    mov cl, 20
+    mul cl                      ; AX = index * 20
+    add ax, e820_table
+    mov si, ax
+
+    mov cx, 20
+.copy:
+    mov al, [cs:si]
+    mov [es:di], al
+    inc si
+    inc di
+    loop .copy
+
+    pop di
+    pop ax
+    pop cx
+    pop si
+
+    mov eax, 0x534D4150
+    mov ecx, 20
+    inc ebx
+    push ax
+    movzx ax, byte [cs:e820_count]
+    cmp bx, ax
+    pop ax
+    jb .more
+    xor ebx, ebx                ; the last entry reports EBX = 0
+.more:
+    clc
+    iret
+
+.end_of_map:
+    pop di
+    pop ax
+    pop cx
+    pop si
+    xor ebx, ebx
+    stc
+    iret
+.fail:
+    stc
+    mov ah, 0x86
+    iret
+
+%define E820_MAX 64
+
+; ===========================================================================
+; INT 16h — keyboard, through the controller's own ports.
+; ===========================================================================
+int16:
+    cmp ah, 0x00
+    je .getkey
+    cmp ah, 0x10
+    je .getkey
+    cmp ah, 0x01
+    je .peek
+    cmp ah, 0x11
+    je .peek
+    cmp ah, 0x02
+    je .shift_flags
+    xor ax, ax
+    iret
+
+.getkey:
+    push dx
+.wait:
+    mov dx, 0x64
+    in al, dx
+    test al, 1
+    jnz .have
+    hlt                         ; nothing yet: idle until an interrupt
+    jmp .wait
+.have:
+    mov dx, 0x60
+    in al, dx
+    pop dx
+    call scan_to_ascii
+    iret
+
+.peek:
+    push dx
+    mov dx, 0x64
+    in al, dx
+    test al, 1
+    jz .empty
+    mov dx, 0x60
+    in al, dx
+    pop dx
+    call scan_to_ascii
+    ; ZF clear means a key is available.
+    push ax
+    pop ax
+    or al, al
+    jz .peek_zero
+    clc
+    and byte [cs:zf_clear], 0xFF
+    iret
+.peek_zero:
+    clc
+    iret
+.empty:
+    pop dx
+    xor ax, ax
+    stc                         ; and ZF set, meaning nothing waiting
+    iret
+
+.shift_flags:
+    xor ax, ax
+    iret
+
+zf_clear: db 0
+
+; AL = scan code in; AL = ASCII, AH = scan code out.
+scan_to_ascii:
+    push bx
+    mov ah, al                  ; keep the scan code
+    test al, 0x80               ; a release, not a press
+    jnz .none
+    movzx bx, al
+    cmp bx, scan_table_len
+    jae .none
+    add bx, scan_table
+    mov al, [cs:bx]
+    pop bx
+    ret
+.none:
+    xor al, al
+    pop bx
+    ret
+
+; Set 1 scan codes to ASCII, enough for a boot prompt and a login.
+scan_table:
+    db 0,    27,  '1', '2', '3', '4', '5', '6'   ; 00-07
+    db '7',  '8', '9', '0', '-', '=', 8,   9     ; 08-0F
+    db 'q',  'w', 'e', 'r', 't', 'y', 'u', 'i'   ; 10-17
+    db 'o',  'p', '[', ']', 13,  0,   'a', 's'   ; 18-1F
+    db 'd',  'f', 'g', 'h', 'j', 'k', 'l', ';'   ; 20-27
+    db 39,   '`', 0,   92,  'z', 'x', 'c', 'v'   ; 28-2F
+    db 'b',  'n', 'm', ',', '.', '/', 0,   '*'   ; 30-37
+    db 0,    ' ', 0,   0,   0,   0,   0,   0     ; 38-3F
+scan_table_len equ $ - scan_table
+
+; ===========================================================================
+; INT 19h — boot: load the first sector of the boot device and jump to it.
+; ===========================================================================
+int19:
+    ; El Torito no-emulation boot: the loader lives at the sector the boot
+    ; catalogue named, which the VMM has already resolved for us and left in
+    ; the ROM's parameter block. Read it into 0000:7C00 and enter it.
+    mov ax, 0
+    mov es, ax
+    mov bx, 0x7C00
+
+    mov eax, [cs:boot_lba]
+    mov cx, [cs:boot_sectors]
+    call atapi_read
+
+    jc .fail
+
+    ; DL is the drive the loader will ask about later.
+    mov dl, [cs:boot_drive]
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    jmp 0x0000:0x7C00
+
+.fail:
+    mov si, msg_noboot
+    call print_string
+.halt:
+    hlt
+    jmp .halt
+
+; ===========================================================================
+; INT 13h — disk, through the ATAPI controller.
+; ===========================================================================
+int13:
+    cmp ah, 0x00
+    je .reset
+    cmp ah, 0x41
+    je .ext_check
+    cmp ah, 0x42
+    je .ext_read
+    cmp ah, 0x48
+    je .ext_params
+    cmp ah, 0x15
+    je .disk_type
+    cmp ah, 0x08
+    je .params
+    cmp ah, 0x02
+    je .chs_read
+    stc
+    mov ah, 0x01
+    jmp int13_ret
+
+.reset:
+    call atapi_reset
+    clc
+    mov ah, 0
+    jmp int13_ret
+
+.ext_check:
+    ; Extensions present, version 1.0, with packet access.
+    cmp bx, 0x55AA
+    jne .bad
+    mov bx, 0xAA55
+    mov ah, 0x01
+    mov cx, 0x0005              ; extended read + packet functions
+    clc
+    jmp int13_ret
+
+.disk_type:
+    mov ah, 0x03                ; a fixed disk
+    clc
+    jmp int13_ret
+
+.params:
+    ; A geometry that is at least self-consistent; the loader uses LBA.
+    mov ax, 0
+    mov bx, 0
+    mov cx, 0xFFFF
+    mov dx, 0xFE01
+    clc
+    jmp int13_ret
+
+.ext_params:
+    ; DS:SI is a result buffer; report the packet size we support.
+    mov word [si], 26
+    mov word [si + 2], 0x0002   ; removable
+    clc
+    jmp int13_ret
+
+.ext_read:
+    ; DS:SI is the disk address packet:
+    ;   +2 sector count, +4 buffer offset, +6 buffer segment, +8 LBA (64-bit)
+    push es
+    push bx
+    push cx
+    push eax
+
+    mov cx, [si + 2]
+    mov bx, [si + 6]
+    mov es, bx
+    mov bx, [si + 4]
+    mov eax, [si + 8]
+    call atapi_read
+
+    pop eax
+    pop cx
+    pop bx
+    pop es
+    jc .read_fail
+    clc
+    mov ah, 0
+    jmp int13_ret
+
+.chs_read:
+    ; The loader reaches for LBA on an ATAPI device; CHS is refused rather
+    ; than guessed at, which is what a real ATAPI BIOS does too.
+    stc
+    mov ah, 0x01
+    jmp int13_ret
+
+.read_fail:
+    stc
+    mov ah, 0x04                ; sector not found
+    jmp int13_ret
+.bad:
+    stc
+    mov ah, 0x01
+
+int13_ret:
+    ; Return with the caller's flags replaced by ours: the carry we set here
+    ; is the result, and an IRET would restore the flags the caller pushed.
+    push bp
+    mov bp, sp
+    ; [bp+2] = saved BP, [bp+4] = IP, [bp+6] = CS, [bp+8] = FLAGS
+    jc .set_cf
+    and word [bp + 8], 0xFFFE
+    jmp .done
+.set_cf:
+    or word [bp + 8], 0x0001
+.done:
+    pop bp
+    iret
+
+; ===========================================================================
+; ATAPI, programmed I/O.
+; ===========================================================================
+atapi_reset:
+    push ax
+    push dx
+    mov dx, ATA_ALTSTAT
+    mov al, 0x04                ; SRST
+    out dx, al
+    mov al, 0x00
+    out dx, al
+    call ata_wait_ready
+    pop dx
+    pop ax
+    ret
+
+; Wait for BSY to clear. Returns with carry set if it never does.
+ata_wait_ready:
+    push cx
+    push dx
+    mov dx, ATA_STATUS
+    xor cx, cx
+.spin:
+    in al, dx
+    test al, ATA_ST_BSY
+    jz .ready
+    dec cx
+    jnz .spin
+    stc
+    pop dx
+    pop cx
+    ret
+.ready:
+    clc
+    pop dx
+    pop cx
+    ret
+
+; Wait for DRQ, or an error. Carry set on error or timeout.
+ata_wait_drq:
+    push cx
+    push dx
+    mov dx, ATA_STATUS
+    xor cx, cx
+.spin:
+    in al, dx
+    test al, ATA_ST_ERR
+    jnz .err
+    test al, ATA_ST_BSY
+    jnz .again
+    test al, ATA_ST_DRQ
+    jnz .ok
+.again:
+    dec cx
+    jnz .spin
+.err:
+    stc
+    pop dx
+    pop cx
+    ret
+.ok:
+    clc
+    pop dx
+    pop cx
+    ret
+
+; Read CX sectors of 2048 bytes from LBA EAX into ES:BX.
+; Carry set on failure.
+atapi_read:
+    push eax
+    push bx
+    push cx
+    push dx
+    push si
+
+    or cx, cx
+    jz .done_ok
+
+.next:
+    push cx
+    push eax
+
+    ; Select the device and announce the byte count we will take.
+    mov dx, ATA_DRIVE
+    mov al, 0xA0                ; master
+    out dx, al
+    call ata_wait_ready
+    jc .fail_pop
+
+    mov dx, ATA_FEATURES
+    xor al, al                  ; no DMA, no overlap
+    out dx, al
+    mov dx, ATA_LBA1
+    mov al, 0x00                ; byte count low  = 2048 & 0xFF
+    out dx, al
+    mov dx, ATA_LBA2
+    mov al, 0x08                ; byte count high = 2048 >> 8
+    out dx, al
+
+    mov dx, ATA_COMMAND
+    mov al, CMD_PACKET
+    out dx, al
+
+    call ata_wait_drq
+    jc .fail_pop
+
+    ; The 12-byte READ(12) command packet, big-endian LBA and length.
+    pop eax
+    push eax
+    mov si, packet
+    mov byte [cs:si], 0xA8      ; READ(12)
+    mov byte [cs:si + 1], 0
+    mov [cs:si + 2], ah         ; placeholder, filled below
+    ; LBA, big-endian
+    push eax
+    bswap eax
+    mov [cs:si + 2], eax
+    pop eax
+    ; one sector per packet, big-endian
+    mov dword [cs:si + 6], 0x01000000
+    mov word [cs:si + 10], 0
+
+    mov dx, ATA_DATA
+    push cx
+    mov cx, 6                   ; twelve bytes, a word at a time
+    push si
+.send:
+    mov ax, [cs:si]
+    out dx, ax
+    add si, 2
+    loop .send
+    pop si
+    pop cx
+
+    call ata_wait_drq
+    jc .fail_pop
+
+    ; Pull 2048 bytes into ES:BX.
+    mov dx, ATA_DATA
+    push cx
+    mov cx, 1024                ; words
+.recv:
+    in ax, dx
+    mov [es:bx], ax
+    add bx, 2
+    loop .recv
+    pop cx
+
+    pop eax
+    pop cx
+    inc eax
+    dec cx
+    jnz .next
+
+.done_ok:
+    clc
+    jmp .out
+
+.fail_pop:
+    pop eax
+    pop cx
+    stc
+.out:
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop eax
+    ret
+
+packet: times 12 db 0
+
+; ===========================================================================
+; Text output straight to the VGA text buffer.
+; ===========================================================================
+vga_init:
+    call vga_clear
+    ret
+
+vga_clear:
+    push es
+    push ax
+    push cx
+    push di
+    mov ax, VGA_TEXT_SEG
+    mov es, ax
+    xor di, di
+    mov ax, 0x0720              ; grey on black, space
+    mov cx, 80 * 25
+    rep stosw
+    pop di
+    pop cx
+    pop ax
+    pop es
+    ret
+
+; AL = character.
+putchar:
+    push ax
+    push bx
+    push cx
+    push dx
+    push di
+    push es
+    push ds
+
+    mov cx, BDA_SEG
+    mov ds, cx
+    mov cx, VGA_TEXT_SEG
+    mov es, cx
+
+    cmp al, 13
+    je .cr
+    cmp al, 10
+    je .lf
+    cmp al, 8
+    je .bs
+
+    ; Write at the cursor.
+    movzx di, byte [BDA_CURSOR + 1]
+    imul di, 80
+    movzx bx, byte [BDA_CURSOR]
+    add di, bx
+    shl di, 1
+    mov ah, 0x07
+    mov [es:di], ax
+
+    ; Advance.
+    mov bl, [BDA_CURSOR]
+    inc bl
+    cmp bl, 80
+    jb .store_col
+    mov bl, 0
+    call newline_row
+.store_col:
+    mov [BDA_CURSOR], bl
+    jmp .done
+
+.cr:
+    mov byte [BDA_CURSOR], 0
+    jmp .done
+.lf:
+    call newline_row
+    jmp .done
+.bs:
+    mov bl, [BDA_CURSOR]
+    or bl, bl
+    jz .done
+    dec bl
+    mov [BDA_CURSOR], bl
+    jmp .done
+
+.done:
+    call vga_move_cursor
+    pop ds
+    pop es
+    pop di
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+; DS must already be the BDA.
+newline_row:
+    push ax
+    mov al, [BDA_CURSOR + 1]
+    inc al
+    cmp al, 25
+    jb .store
+    call scroll_up
+    mov al, 24
+.store:
+    mov [BDA_CURSOR + 1], al
+    pop ax
+    ret
+
+scroll_up:
+    push ds
+    push es
+    push si
+    push di
+    push cx
+    push ax
+    mov ax, VGA_TEXT_SEG
+    mov ds, ax
+    mov es, ax
+    xor di, di
+    mov si, 160
+    mov cx, 80 * 24
+    rep movsw
+    mov cx, 80
+    mov ax, 0x0720
+    rep stosw
+    pop ax
+    pop cx
+    pop di
+    pop si
+    pop es
+    pop ds
+    ret
+
+; Move the hardware cursor to the BDA position. DS must be the BDA.
+vga_move_cursor:
+    push ax
+    push bx
+    push dx
+    movzx ax, byte [BDA_CURSOR + 1]
+    imul ax, 80
+    movzx bx, byte [BDA_CURSOR]
+    add ax, bx
+    mov bx, ax
+
+    mov dx, 0x3D4
+    mov al, 0x0E
+    out dx, al
+    mov dx, 0x3D5
+    mov al, bh
+    out dx, al
+
+    mov dx, 0x3D4
+    mov al, 0x0F
+    out dx, al
+    mov dx, 0x3D5
+    mov al, bl
+    out dx, al
+
+    pop dx
+    pop bx
+    pop ax
+    ret
+
+; CS:SI = NUL-terminated string.
+print_string:
+    push ax
+    push si
+.next:
+    mov al, [cs:si]
+    or al, al
+    jz .done
+    inc si
+    call putchar
+    jmp .next
+.done:
+    pop si
+    pop ax
+    ret
+
+int_ignore:
+    iret
+
+msg_banner: db "beemu firmware", 13, 10, 0
+msg_noboot: db "no bootable device", 13, 10, 0
+
+; ===========================================================================
+; Everything below is at a fixed offset, because the VMM writes it before the
+; guest starts and must not have to parse the ROM to find it. Code above may
+; move freely; these may not.
+; ===========================================================================
+
+; --- 0xF000: the memory map ------------------------------------------------
+; In the exact 20-byte format E820 returns: base (8), length (8), type (4).
+; The VMM authors it because the VMM is what knows the layout — how much RAM,
+; where the PCI hole falls, which windows are reserved. Sixty-four entries is
+; far more than a PC needs and costs a kilobyte of ROM.
+    times 0xF000 - ($ - $$) db 0
+e820_count: db 0
+            db 0
+e820_table: times E820_MAX * 20 db 0
+
+; --- 0xFF00: the boot parameters -------------------------------------------
+; Which sector the boot image lives at, how long it is, and the drive number
+; to report to whatever it loads.
+    times 0xFF00 - ($ - $$) db 0
+params:
+boot_lba:     dd 0
+boot_sectors: dw 0
+boot_drive:   db 0xE0
+              db 0
+
+; ---------------------------------------------------------------------------
+; The reset vector: the last sixteen bytes of the segment.
+; ---------------------------------------------------------------------------
+    times 0xFFF0 - ($ - $$) db 0
+reset_vector:
+    jmp ROM_SEG:init
+    times 0x10000 - ($ - $$) db 0

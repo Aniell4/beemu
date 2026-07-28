@@ -2,6 +2,10 @@
 
 pub mod bios;
 
+/// The guest's firmware: real 16-bit x86 code the guest executes, and the
+/// machine description the VMM hands it.
+pub mod firmware;
+
 /// Optional developer bring-up harness: load a Linux `bzImage` directly via the
 /// x86 boot protocol (our own loader). This is a convenience for CPU validation,
 /// analogous to QEMU's `-kernel`; it is NOT the machine's boot architecture. The
