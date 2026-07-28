@@ -162,7 +162,18 @@ impl JitCache {
         let tag = Self::tag(phys, mode);
         let s = &mut self.slots[Self::slot_of(tag)];
         if s.tag != tag {
-            // Someone else's slot: take it over and start counting again.
+            // A compiled block keeps its slot. Letting any colliding address
+            // steal it — which this did, resetting the slot to a heat of one
+            // — meant every cold address that happened to share a slot with
+            // proven-hot code destroyed its translation on first touch. Early
+            // boot has few code addresses and survived it; late boot's
+            // process churn made compiled blocks die young, and coverage fell
+            // from 78% of instructions at two billion to 21% at six. The
+            // challenger simply keeps interpreting; if the block's page is
+            // ever written or reused, invalidation frees the slot honestly.
+            if s.instrs != 0 {
+                return false;
+            }
             *s = Slot { tag, at: 0, instrs: 0, heat: 1 };
             return false;
         }
