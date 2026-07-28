@@ -154,6 +154,21 @@ pub fn paranoid() -> bool {
 /// branch in the guest.
 /// The same bisection handle for the memory-operand path
 /// (`BEEMU_JIT_MLO`/`BEEMU_JIT_MHI`, hex).
+/// Print every memory-operand instruction the translator accepts inside the
+/// window (`BEEMU_JIT_MDBG`), bytes and all — the code identity of a guest
+/// mapping without needing the owning process's page tables.
+pub fn slowmem() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BEEMU_JIT_SLOWMEM").is_ok())
+}
+
+pub fn mdbg() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BEEMU_JIT_MDBG").is_ok())
+}
+
 pub fn mem_window(rip: u64) -> bool {
     use std::sync::OnceLock;
     static W: OnceLock<(u64, u64)> = OnceLock::new();
@@ -400,6 +415,16 @@ fn emit_addr(e: &mut Emitter, state: Reg, m: &Modrm32Full) {
 fn emit_probe(e: &mut Emitter, tlb: Reg, ram: Reg, write: bool, size: u8) -> Vec<usize> {
     let mut slow = Vec::new();
 
+    // BEEMU_JIT_SLOWMEM: skip the fast path entirely and take every access
+    // through the interpreter's own read/write. A bisection lever: if a
+    // divergence survives this, the callback path is wrong; if it vanishes,
+    // the inline probe's direct RAM access is returning something the
+    // interpreter's full walk would not.
+    if slowmem() {
+        slow.push(e.jmp_rel32());
+        return slow;
+    }
+
     // An access that straddles a page needs two translations; let the
     // interpreter have it.
     if size > 1 {
@@ -432,6 +457,13 @@ fn emit_probe(e: &mut Emitter, tlb: Reg, ram: Reg, write: bool, size: u8) -> Vec
 ///
 /// The instruction has not advanced RIP or written a register at that point,
 /// so the interpreter simply runs it again and raises the fault properly.
+/// `settle` is the count of instructions the block *completed* before this
+/// exit — never the one in flight. A slow-path fault is not delivered here:
+/// `took_fault` leaves the guest as it was and the interpreter re-runs the
+/// instruction, counting it then. Settling the attempt as well charged every
+/// demand-paging fault twice, one spurious instruction per fault — and the
+/// dynamic linker's symbol scan faults on page after page of strings, which
+/// is where the two machines drifted apart.
 fn check_exit(e: &mut Emitter, ctx: Reg, leaves: &mut Vec<usize>, settle: u32) {
     e.mov_r_mem(Reg::R11, ctx, CTX_EXITED);
     e.alu_r_imm32(AluOp::Cmp, Reg::R11, 0);
@@ -1078,9 +1110,9 @@ fn translate_one(
             e.mov_r_r(Reg::Rdx, Reg::Rax);
             if push {
                 e.mov_r_mem(Reg::Rax, state, gpr_at(reg));
-                call_mem_write(e, ctx, 2, 8, Reg::Rax, leaves, native_done + 1);
+                call_mem_write(e, ctx, 2, 8, Reg::Rax, leaves, native_done);
             } else {
-                call_mem_read(e, ctx, 2, 8, leaves, native_done + 1);
+                call_mem_read(e, ctx, 2, 8, leaves, native_done);
                 e.mov_mem_r(state, gpr_at(reg), Reg::Rax);
             }
             e.patch_to_here(done);
@@ -1159,6 +1191,19 @@ fn translate_one(
                 // RIP-relative resolves against the end of the instruction, and
                 // the default segment must be the flat one — anything else is
                 // the interpreter's.
+                if mdbg() && mem_window(regs.rip.wrapping_add(at as u64)) {
+                    let mut bs = String::new();
+                    for i in 0..l.len {
+                        bs.push_str(&format!("{:02x}", read(at + i as u32)));
+                    }
+                    eprintln!(
+                        "MDBG rip={:x} op={:04x} modrm={:02x} bytes={}",
+                        regs.rip.wrapping_add(at as u64),
+                        l.opcode,
+                        modrm,
+                        bs
+                    );
+                }
                 // DS or SS. An access based on RBP or RSP defaults to the
                 // stack segment, which is most of what compiled code does
                 // with memory — every local and every spill. In long mode
@@ -1191,7 +1236,7 @@ fn translate_one(
                             }
                             emit_addr(e, state, &m);
                             e.mov_r_r(Reg::Rdx, Reg::Rax);
-                            call_mem_read(e, ctx, m.seg, size, leaves, native_done + 1);
+                            call_mem_read(e, ctx, m.seg, size, leaves, native_done);
                             e.mov_r_r(Reg::Rcx, Reg::Rax);
                             e.patch_to_here(have);
                             // The operand is in RCX either way.
@@ -1227,11 +1272,11 @@ fn translate_one(
                         emit_addr(e, state, &m);
                         e.mov_r_r(Reg::Rdx, Reg::Rax);
                         if l.opcode == 0x8A {
-                            call_mem_read(e, ctx, m.seg, 1, leaves, native_done + 1);
+                            call_mem_read(e, ctx, m.seg, 1, leaves, native_done);
                             e.mov_mem_r8(state, gb, Reg::Rax);
                         } else {
                             e.mov_r8_mem(Reg::Rax, state, gb);
-                            call_mem_write(e, ctx, m.seg, 1, Reg::Rax, leaves, native_done + 1);
+                            call_mem_write(e, ctx, m.seg, 1, Reg::Rax, leaves, native_done);
                         }
                         e.patch_to_here(done);
                         advance_rip(e, state, l.len);
@@ -1264,7 +1309,7 @@ fn translate_one(
                         }
                         emit_addr(e, state, &m);
                         e.mov_r_r(Reg::Rdx, Reg::Rax);
-                        call_mem_read(e, ctx, m.seg, src, leaves, native_done + 1);
+                        call_mem_read(e, ctx, m.seg, src, leaves, native_done);
                         e.movx_r_r(Reg::Rax, Reg::Rax, src, signed);
                         if !wide {
                             e.alu_r_imm32_w(AluOp::And, Reg::Rax, -1, false);
@@ -1296,11 +1341,11 @@ fn translate_one(
                         emit_addr(e, state, &m);
                         e.mov_r_r(Reg::Rdx, Reg::Rax);
                         if is_load {
-                            call_mem_read(e, ctx, m.seg, size, leaves, native_done + 1);
+                            call_mem_read(e, ctx, m.seg, size, leaves, native_done);
                             e.mov_mem_r(state, gpr_at(reg), Reg::Rax);
                         } else {
                             e.mov_r_mem_w(Reg::Rax, state, gpr_at(reg), wide);
-                            call_mem_write(e, ctx, m.seg, size, Reg::Rax, leaves, native_done + 1);
+                            call_mem_write(e, ctx, m.seg, size, Reg::Rax, leaves, native_done);
                         }
                         e.patch_to_here(done);
                         advance_rip(e, state, l.len);

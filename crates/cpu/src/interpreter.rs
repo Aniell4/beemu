@@ -615,7 +615,14 @@ impl Interpreter {
             self.jit.ran_fallback += retired;
             self.instr_count = self.instr_count.wrapping_add(native);
             clock.advance_instructions(native);
-            return ((native + retired).max(1) as u32, None);
+            // No `.max(1)`: a block whose first instruction faults on its
+            // slow path executed nothing at all, and claiming one instruction
+            // shifted `run_upto`'s interrupt-check boundaries against the
+            // interpreter's — one phantom instruction per demand-paging fault
+            // at a block head. Returning zero is safe: the caller falls
+            // through to `step`, which re-runs the instruction and raises the
+            // fault properly.
+            return ((native + retired) as u32, None);
         }
 
         if self.jit.note_visit(phys, mode) {
