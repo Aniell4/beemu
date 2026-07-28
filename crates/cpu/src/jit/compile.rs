@@ -17,6 +17,11 @@
 //! register file in R12, both callee-saved so they survive the calls it makes.
 
 use super::emit::{AluOp, Cond, Emitter, Reg, RFLAGS_OFF, RIP_OFF, STATUS_MASK};
+
+/// What a shift takes from the host: every status flag except AF, which the
+/// interpreter — the reference — preserves across shifts, and which shifts
+/// leave architecturally undefined anyway.
+const SHIFT_MASK: i32 = STATUS_MASK as i32 & !0x10;
 use crate::decode::layout;
 use crate::modrm::Modrm32Full;
 use crate::regs::Regs;
@@ -131,6 +136,36 @@ pub fn executed_fallbacks() -> Vec<(u16, u64)> {
 /// `i` imul, `f` the F7 group, `s` setcc, `b` conditional branches,
 /// `p` push and pop, `m` memory operands. The interpreter is underneath every
 /// one of them, so switching any off is always safe.
+/// Count natively run instructions one by one instead of settling sums at
+/// block exits — slower, impossible to get wrong. `BEEMU_JIT_PARANOID`.
+/// When this and the normal scheme disagree with the interpreter differently,
+/// the exit arithmetic is the bug; when they agree with each other and still
+/// diverge, the counting is innocent and the guest state itself is wrong.
+pub fn paranoid() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BEEMU_JIT_PARANOID").is_ok())
+}
+
+/// Translate branches only at addresses in `[BEEMU_JIT_BLO, BEEMU_JIT_BHI)`
+/// (hex). A bisection handle: halving the window per run names the one branch
+/// whose translation disagrees with the interpreter, without reading every
+/// branch in the guest.
+pub fn branch_window(rip: u64) -> bool {
+    use std::sync::OnceLock;
+    static W: OnceLock<(u64, u64)> = OnceLock::new();
+    let (lo, hi) = *W.get_or_init(|| {
+        let g = |n: &str, d: u64| {
+            std::env::var(n)
+                .ok()
+                .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+                .unwrap_or(d)
+        };
+        (g("BEEMU_JIT_BLO", 0), g("BEEMU_JIT_BHI", u64::MAX))
+    });
+    rip >= lo && rip < hi
+}
+
 pub fn class_off(c: u8) -> bool {
     use std::sync::OnceLock;
     static OFF: OnceLock<Vec<u8>> = OnceLock::new();
@@ -379,31 +414,51 @@ fn emit_probe(e: &mut Emitter, tlb: Reg, ram: Reg, write: bool, size: u8) -> Vec
 ///
 /// The instruction has not advanced RIP or written a register at that point,
 /// so the interpreter simply runs it again and raises the fault properly.
-fn check_exit(e: &mut Emitter, ctx: Reg, leaves: &mut Vec<usize>) {
+fn check_exit(e: &mut Emitter, ctx: Reg, leaves: &mut Vec<usize>, settle: u32) {
     e.mov_r_mem(Reg::R11, ctx, CTX_EXITED);
     e.alu_r_imm32(AluOp::Cmp, Reg::R11, 0);
-    leaves.push(e.jcc_rel32(Cond::Ne));
+    let carry_on = e.jcc_rel32(Cond::E);
+    // Leaving early, the block still owes the count of what already ran.
+    // Without this the instructions completed before the exit were never
+    // counted anywhere, the JIT's instruction count fell behind the
+    // interpreter's, and at equal counts the two machines stood one
+    // instruction apart — which is not a wrong guest, but it moves every
+    // deterministic sample point and the TSC with it.
+    let settle = if paranoid() { u32::from(settle != 0) } else { settle };
+    if settle != 0 {
+        e.add_mem_imm32(ctx, CTX_NATIVE, settle as i32);
+    }
+    leaves.push(e.jmp_rel32());
+    e.patch_to_here(carry_on);
 }
 
 /// Call the interpreter's memory read: offset in RDX, value back in RAX.
-fn call_mem_read(e: &mut Emitter, ctx: Reg, seg: u8, size: u8, leaves: &mut Vec<usize>) {
+fn call_mem_read(e: &mut Emitter, ctx: Reg, seg: u8, size: u8, leaves: &mut Vec<usize>, settle: u32) {
     e.mov_r_r(Reg::Rdi, ctx);
     e.mov_r_imm64(Reg::Rsi, seg as u64);
     e.mov_r_imm64(Reg::Rcx, size as u64);
     e.mov_r_imm64(Reg::R11, super::rt::mem_read as *const () as u64);
     e.call_r(Reg::R11);
-    check_exit(e, ctx, leaves);
+    check_exit(e, ctx, leaves, settle);
 }
 
 /// Call the interpreter's memory write: offset in RDX, value in `val`.
-fn call_mem_write(e: &mut Emitter, ctx: Reg, seg: u8, size: u8, val: Reg, leaves: &mut Vec<usize>) {
+fn call_mem_write(
+    e: &mut Emitter,
+    ctx: Reg,
+    seg: u8,
+    size: u8,
+    val: Reg,
+    leaves: &mut Vec<usize>,
+    settle: u32,
+) {
     e.mov_r_r(Reg::R8, val);
     e.mov_r_r(Reg::Rdi, ctx);
     e.mov_r_imm64(Reg::Rsi, seg as u64);
     e.mov_r_imm64(Reg::Rcx, size as u64);
     e.mov_r_imm64(Reg::R11, super::rt::mem_write as *const () as u64);
     e.call_r(Reg::R11);
-    check_exit(e, ctx, leaves);
+    check_exit(e, ctx, leaves, settle);
 }
 
 /// The condition code a `Jcc`/`SETcc` low nibble names.
@@ -431,6 +486,10 @@ fn cond_of(n: u8) -> Cond {
 /// Emit a call back into the interpreter for one instruction.
 fn fallback_one(e: &mut Emitter, ctx: Reg, len: u8) -> Option<(How, u8)> {
     e.mov_r_r(Reg::Rdi, ctx);
+    // The instruction's length, so the callee can tell sequential execution
+    // from a fault, a trap or a suspended REP — anything that moves RIP
+    // elsewhere means the rest of this block must not run.
+    e.mov_r_imm32_w(Reg::Rsi, len as i32, false);
     e.mov_r_imm64(Reg::Rax, super::rt::interpret_one as *const () as u64);
     e.call_r(Reg::Rax);
     Some((How::Fallback, len))
@@ -503,7 +562,9 @@ fn translate_one(
                 // either addresses RCX and RAX where the guest said R9 and R8.
                 let reg = m.reg | ((l.rex & 0x04) << 1);
                 let rm = m.rm_reg | ((l.rex & 0x01) << 3);
-                if let Some((op, dst_is_rm, stores)) = alu_of(l.opcode) {
+                if let Some((op, dst_is_rm, stores)) =
+                    if class_off(b'a') { None } else { alu_of(l.opcode) }
+                {
                     let (dst, src) = if dst_is_rm { (rm, reg) } else { (reg, rm) };
                     // The carry has to be the guest's before an ADC or SBB.
                     // Loading it first is safe because the operand loads
@@ -525,7 +586,7 @@ fn translate_one(
                 }
                 // ALU with an immediate: `cmp rax, 8`, `add rsp, 0x18`. As
                 // common as the register forms and just as direct.
-                if matches!(l.opcode, 0x81 | 0x83) {
+                if matches!(l.opcode, 0x81 | 0x83) && !class_off(b'a') {
                     if let Some((imm_at, imm_w)) = l.imm_at {
                         let mut v: i64 = 0;
                         for i in 0..imm_w {
@@ -546,15 +607,7 @@ fn translate_one(
                             3 => AluOp::Sbb,
                             // All eight are covered above; the compiler cannot
                             // see that a three-bit field has no other values.
-                            _ => {
-                                e.mov_r_r(Reg::Rdi, ctx);
-                                e.mov_r_imm64(
-                                    Reg::Rax,
-                                    super::rt::interpret_one as *const () as u64,
-                                );
-                                e.call_r(Reg::Rax);
-                                return Some((How::Fallback, l.len));
-                            }
+                            _ => return fallback_one(e, ctx, l.len),
                         };
                         if reads_carry(op) {
                             load_guest_flags(e, state);
@@ -655,7 +708,10 @@ fn translate_one(
                         e.mov_r_mem_w(Reg::Rax, state, gpr_at(rm), wide);
                         e.shift_r_imm8(Reg::Rax, by, ext, wide);
                         e.mov_mem_r(state, gpr_at(rm), Reg::Rax);
-                        e.merge_flags(state, Reg::Rcx, Reg::Rdx);
+                        // Not AF: the interpreter preserves it across shifts,
+                        // this host clears it, and both are legal — the
+                        // reference model wins.
+                        e.merge_flags_masked(state, Reg::Rcx, Reg::Rdx, SHIFT_MASK);
                         advance_rip(e, state, l.len);
                         return Some((How::Native, l.len));
                     }
@@ -678,7 +734,7 @@ fn translate_one(
                         e.mov_r_mem_w(Reg::Rax, state, gpr_at(rm), wide);
                         e.shift_r_cl(Reg::Rax, ext, wide);
                         e.mov_mem_r(state, gpr_at(rm), Reg::Rax);
-                        e.merge_flags(state, Reg::Rcx, Reg::Rdx);
+                        e.merge_flags_masked(state, Reg::Rcx, Reg::Rdx, SHIFT_MASK);
                         e.patch_to_here(nothing_to_do);
                         advance_rip(e, state, l.len);
                         return Some((How::Native, l.len));
@@ -752,7 +808,7 @@ fn translate_one(
                 // about 43 million between them.
                 let rb = byte_at(rm, l.rex);
                 let gb = byte_at(reg, l.rex);
-                match l.opcode {
+                match if class_off(b'y') { 0xFFFFu16 } else { l.opcode } {
                     // MOV r/m8, r8 and MOV r8, r/m8 — no flags.
                     0x88 | 0x8A => {
                         let (dst, src) = if l.opcode == 0x88 { (rb, gb) } else { (gb, rb) };
@@ -834,7 +890,7 @@ fn translate_one(
 
                 // ALU r/m8, imm8. ADC and SBB among them read the carry, so
                 // the guest's flags go into the host's first.
-                if l.opcode == 0x80 {
+                if l.opcode == 0x80 && !class_off(b'y') {
                     if let Some((imm_at, _)) = l.imm_at {
                         let imm = read(at + imm_at as u32);
                         let ext = (modrm >> 3) & 7;
@@ -877,9 +933,16 @@ fn translate_one(
     // SBB out, paid here because a branch is worth it.
     // Gated like the register forms: in 16-bit code the rel32 forms carry a
     // rel16 and IP wraps at 64K, neither of which this target arithmetic does.
+    // And never with an operand-size prefix: a 66-prefixed Jcc carries rel16
+    // and truncates EIP to 16 bits on the way, which this arithmetic does
+    // not model. Every other translation sits behind `translatable`, which
+    // excludes the prefix; this one was reachable with it, and ISOLINUX's
+    // mixed 16/32-bit code is exactly where such branches live.
     if ((0x70..=0x7F).contains(&l.opcode) || (0x0F80..=0x0F8F).contains(&l.opcode))
         && !class_off(b'b')
         && size32
+        && !l.opsize_prefix
+        && branch_window(regs.rip.wrapping_add(at as u64))
     {
         if let Some((imm_at, imm_w)) = l.imm_at {
             let mut d: i64 = 0;
@@ -907,7 +970,7 @@ fn translate_one(
             // this point once per iteration, and each pass adds what that
             // iteration ran. For a straight-line block the sum from zero is
             // the same number the store used to write.
-            e.add_mem_imm32(ctx, CTX_NATIVE, native_done as i32 + 1);
+            e.add_mem_imm32(ctx, CTX_NATIVE, if paranoid() { 1 } else { native_done as i32 + 1 });
             if target == regs.rip {
                 // The branch is this block's own back-edge, and the loop it
                 // closes is the hottest thing a guest does — measured at
@@ -981,9 +1044,9 @@ fn translate_one(
             e.mov_r_r(Reg::Rdx, Reg::Rax);
             if push {
                 e.mov_r_mem(Reg::Rax, state, gpr_at(reg));
-                call_mem_write(e, ctx, 2, 8, Reg::Rax, leaves);
+                call_mem_write(e, ctx, 2, 8, Reg::Rax, leaves, native_done + 1);
             } else {
-                call_mem_read(e, ctx, 2, 8, leaves);
+                call_mem_read(e, ctx, 2, 8, leaves, native_done + 1);
                 e.mov_mem_r(state, gpr_at(reg), Reg::Rax);
             }
             e.patch_to_here(done);
@@ -1090,7 +1153,7 @@ fn translate_one(
                             }
                             emit_addr(e, state, &m);
                             e.mov_r_r(Reg::Rdx, Reg::Rax);
-                            call_mem_read(e, ctx, m.seg, size, leaves);
+                            call_mem_read(e, ctx, m.seg, size, leaves, native_done + 1);
                             e.mov_r_r(Reg::Rcx, Reg::Rax);
                             e.patch_to_here(have);
                             // The operand is in RCX either way.
@@ -1126,11 +1189,11 @@ fn translate_one(
                         emit_addr(e, state, &m);
                         e.mov_r_r(Reg::Rdx, Reg::Rax);
                         if l.opcode == 0x8A {
-                            call_mem_read(e, ctx, m.seg, 1, leaves);
+                            call_mem_read(e, ctx, m.seg, 1, leaves, native_done + 1);
                             e.mov_mem_r8(state, gb, Reg::Rax);
                         } else {
                             e.mov_r8_mem(Reg::Rax, state, gb);
-                            call_mem_write(e, ctx, m.seg, 1, Reg::Rax, leaves);
+                            call_mem_write(e, ctx, m.seg, 1, Reg::Rax, leaves, native_done + 1);
                         }
                         e.patch_to_here(done);
                         advance_rip(e, state, l.len);
@@ -1163,7 +1226,7 @@ fn translate_one(
                         }
                         emit_addr(e, state, &m);
                         e.mov_r_r(Reg::Rdx, Reg::Rax);
-                        call_mem_read(e, ctx, m.seg, src, leaves);
+                        call_mem_read(e, ctx, m.seg, src, leaves, native_done + 1);
                         e.movx_r_r(Reg::Rax, Reg::Rax, src, signed);
                         if !wide {
                             e.alu_r_imm32_w(AluOp::And, Reg::Rax, -1, false);
@@ -1195,11 +1258,11 @@ fn translate_one(
                         emit_addr(e, state, &m);
                         e.mov_r_r(Reg::Rdx, Reg::Rax);
                         if is_load {
-                            call_mem_read(e, ctx, m.seg, size, leaves);
+                            call_mem_read(e, ctx, m.seg, size, leaves, native_done + 1);
                             e.mov_mem_r(state, gpr_at(reg), Reg::Rax);
                         } else {
                             e.mov_r_mem_w(Reg::Rax, state, gpr_at(reg), wide);
-                            call_mem_write(e, ctx, m.seg, size, Reg::Rax, leaves);
+                            call_mem_write(e, ctx, m.seg, size, Reg::Rax, leaves, native_done + 1);
                         }
                         e.patch_to_here(done);
                         advance_rip(e, state, l.len);
@@ -1211,10 +1274,7 @@ fn translate_one(
     }
 
     // Everything else: hand this one instruction to the interpreter.
-    e.mov_r_r(Reg::Rdi, ctx);
-    e.mov_r_imm64(Reg::Rax, super::rt::interpret_one as *const () as u64);
-    e.call_r(Reg::Rax);
-    Some((How::Fallback, l.len))
+    fallback_one(e, ctx, l.len)
 }
 
 /// The result of translating a block.
@@ -1291,13 +1351,27 @@ pub fn compile_min(
         }
         if how == How::Native {
             native += 1;
+            // In paranoid mode each native instruction counts itself, right
+            // after its own emission — for a translated branch this lands
+            // after the not-taken label, so a taken branch (which adds its
+            // own one before leaving) is never counted twice.
+            if paranoid() {
+                e.add_mem_imm32(ctx, CTX_NATIVE, 1);
+            }
         } else {
             refused_op = layout(regs, &mut |o: u8| read(at + o as u32)).opcode;
             note_refused(refused_op);
             // A fallback returns non-zero when the guest faulted, halted or
-            // errored; the block has to stop there and let the run loop see it.
+            // errored; the block has to stop there and let the run loop see
+            // it — after settling the count of what already ran, which the
+            // fallback's own `retired` does not include.
             e.alu_r_imm32(AluOp::Cmp, Reg::Rax, 0);
-            leaves.push(e.jcc_rel32(Cond::Ne));
+            let carry_on = e.jcc_rel32(Cond::E);
+            if !paranoid() && native != 0 {
+                e.add_mem_imm32(ctx, CTX_NATIVE, native as i32);
+            }
+            leaves.push(e.jmp_rel32());
+            e.patch_to_here(carry_on);
         }
         at += len as u32;
         count += 1;
@@ -1340,7 +1414,9 @@ pub fn compile_min(
         return None;
     }
 
-    e.add_mem_imm32(ctx, CTX_NATIVE, native as i32);
+    if !paranoid() && native != 0 {
+        e.add_mem_imm32(ctx, CTX_NATIVE, native as i32);
+    }
     for l in leaves {
         e.patch_to_here(l);
     }

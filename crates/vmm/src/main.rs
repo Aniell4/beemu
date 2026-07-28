@@ -747,7 +747,14 @@ fn main() {
             budget = budget.min(MAX_INSTRUCTIONS.saturating_sub(instructions));
             if budget == 0 {
                 eprintln!("beemu: stopping after {instructions} instructions (BEEMU_STOPAFTER)");
-                halted = true;
+                dump_guest_memory(&mut cpu, &bus);
+                // Break, not `halted = true`: the machine is not halted, the
+                // run is over. Pretending it halted left the loop live — the
+                // next timer interrupt un-halted it, the exhausted budget
+                // printed this line again, and the process spun forever. With
+                // IF clear it also tripped the dead-halt diagnostic, which
+                // made an artificial stop look like a wedged guest.
+                break;
             } else {
                 let pending = || {
                     pic.borrow().pending_irqs() || lapic.borrow().pending_vector.is_some()

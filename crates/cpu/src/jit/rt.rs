@@ -104,7 +104,14 @@ impl<'a> JitCtx<'a> {
 ///
 /// # Safety
 /// `ctx` must be a pointer to a live [`JitCtx`] built as documented above.
-pub unsafe extern "C" fn interpret_one(ctx: *mut JitCtx<'_>) -> u64 {
+/// `expect_len` is the instruction's length from translation time. Sequential
+/// execution advances RIP by exactly that; anything else — an injected page
+/// fault leaving RIP at the guest's handler, a REP that suspended partway, a
+/// trap — means the instructions translated after this one must not run, and
+/// the block is told to leave. Only Hlt and Err set `exited`; a fault is not
+/// an error, it is the guest taking its own exception, and the run loop just
+/// carries on from wherever the interpreter left RIP.
+pub unsafe extern "C" fn interpret_one(ctx: *mut JitCtx<'_>, expect_len: u64) -> u64 {
     // SAFETY: the caller is compiled code that was handed this exact pointer.
     let c = unsafe { &mut *ctx };
     // SAFETY: the pointers came from live &mut borrows; see the type's docs.
@@ -150,10 +157,14 @@ pub unsafe extern "C" fn interpret_one(ctx: *mut JitCtx<'_>) -> u64 {
             super::compile::note_seg_fallback();
         }
     }
+    // SAFETY: same live borrow as the context's other fields.
+    let rip_before = unsafe { (*c.regs).rip };
     match cpu.step(bus, pio, clock) {
         Ok(StopReason::Done) => {
             c.retired += 1;
-            0
+            // SAFETY: as above.
+            let rip_after = unsafe { (*c.regs).rip };
+            u64::from(rip_after != rip_before.wrapping_add(expect_len))
         }
         other => {
             c.retired += 1;
@@ -285,7 +296,7 @@ mod tests {
             )
         };
         // SAFETY: `ctx` is the live context just built.
-        let r = unsafe { interpret_one(&mut ctx) };
+        let r = unsafe { interpret_one(&mut ctx, 1) };
         assert_eq!(r, 0, "a plain instruction does not exit the block");
         assert_eq!(ctx.retired, 1);
         assert_eq!(cpu.regs.rip, 0x7C01, "the guest advanced");

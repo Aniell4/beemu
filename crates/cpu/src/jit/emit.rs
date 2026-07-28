@@ -540,11 +540,25 @@ impl Emitter {
     /// Emitted after a translated arithmetic instruction, while the host flags
     /// still describe it. `scratch` and `scratch2` are clobbered.
     pub fn merge_flags(&mut self, state: Reg, scratch: Reg, scratch2: Reg) {
+        self.merge_flags_masked(state, scratch, scratch2, STATUS_MASK as i32);
+    }
+
+    /// As `merge_flags`, but taking only `mask` from the host and keeping the
+    /// guest's own bits for the rest.
+    ///
+    /// For the flags an operation leaves architecturally undefined, the
+    /// reference model is the interpreter's, not this host silicon's. The
+    /// interpreter's shifts preserve the guest's previous AF; this host
+    /// clears it — an undefined bit either way, invisible to any sane guest,
+    /// but a divergence the differential cannot tell from a real bug. The
+    /// translation reproduces the interpreter bit for bit by not taking such
+    /// flags from the host at all.
+    pub fn merge_flags_masked(&mut self, state: Reg, scratch: Reg, scratch2: Reg, mask: i32) {
         self.pushfq();
         self.pop(scratch); // host flags
         self.mov_r_mem(scratch2, state, RFLAGS_OFF); // guest flags
-        self.alu_r_imm32(AluOp::And, scratch2, !(STATUS_MASK as i32));
-        self.alu_r_imm32(AluOp::And, scratch, STATUS_MASK as i32);
+        self.alu_r_imm32(AluOp::And, scratch2, !mask);
+        self.alu_r_imm32(AluOp::And, scratch, mask);
         self.alu_r_r(AluOp::Or, scratch2, scratch);
         self.mov_mem_r(state, RFLAGS_OFF, scratch2);
     }

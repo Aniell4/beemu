@@ -289,7 +289,13 @@ impl Interpreter {
             ram_base: std::ptr::null_mut(),
             jit: crate::jit::JitCache::new(),
             state_hash_every: crate::diff::interval_from_env(),
-            next_state_hash: crate::diff::interval_from_env(),
+            // BEEMU_STATEHASH_FROM delays the first sample, so a divergence
+            // found at coarse grain can be replayed at interval 1 without the
+            // fourteen million samples leading up to it.
+            next_state_hash: std::env::var("BEEMU_STATEHASH_FROM")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(crate::diff::interval_from_env),
             watch_iso_reset: false,
             iso_reset: false,
             fpu: crate::x87::Fpu::new(),
@@ -547,12 +553,17 @@ impl Interpreter {
                 (ctx.retired, ctx.native, ctx.result)
             };
             if let Some(r) = result {
-                // A callback stopped the block: a halt, an error. Everything it
-                // ran went through `step`, which has already counted it. The
-                // reason has to reach the caller — discarding a `Hlt` here left
-                // the machine running a halted guest until it hit the
-                // instruction cap.
-                return (retired.max(1) as u32, Some(r));
+                // A callback stopped the block: a halt, a fault, an error.
+                // What ran through `step` counted itself; the natively run
+                // instructions settled their count into `native` on the way
+                // out, and it has to reach the totals here just as on the
+                // normal path — a faulting entry that dropped them put the
+                // two machines one instruction out of phase at equal counts.
+                self.jit.ran_native += native;
+                self.jit.ran_fallback += retired;
+                self.instr_count = self.instr_count.wrapping_add(native);
+                clock.advance_instructions(native);
+                return ((native + retired).max(1) as u32, Some(r));
             }
             // Instructions the block ran natively never passed through `step`,
             // so nothing has counted them. Without this the machine reports a
@@ -2673,6 +2684,14 @@ impl CpuBackend for Interpreter {
                 self.instr_count,
                 crate::diff::state_hash(&self.regs)
             );
+            // The hash brackets a divergence; the registers name it. One line
+            // per sample under BEEMU_STATEHASH_REGS, diffable directly.
+            if std::env::var("BEEMU_STATEHASH_REGS").is_ok() {
+                eprintln!(
+                    "SHREGS {} rip={:x} fl={:x} {:x?}",
+                    self.instr_count, self.regs.rip, self.regs.rflags, self.regs.gpr
+                );
+            }
         }
         // Apply A/D-bit updates queued by the previous instruction's walks.
         if !self.pending_ad.is_empty() {
