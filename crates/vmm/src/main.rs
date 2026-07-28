@@ -313,10 +313,21 @@ fn main() {
     // clock: Linux reads these registers before it mounts anything, and what it
     // finds becomes the system time. It is seeded from the host's clock, and
     // from then on advances on guest time like every other timer.
-    let host_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    // In deterministic mode the power-on time is part of the machine's
+    // definition: the guest reads it back through the RTC during clock
+    // initialisation, so a wall-clock value here leaked real time into runs
+    // that were otherwise replayable — two identical commands minutes apart
+    // agreed for nine hundred million instructions and then parted at
+    // exactly the kernel's mach_get_cmos_time().
+    let host_unix = if env::var("BEEMU_DET_TSC").is_ok() {
+        // 2024-01-01 00:00:00 UTC, an arbitrary fixed power-on moment.
+        1_704_067_200
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    };
     let rtc: Rc<RefCell<Rtc>> = Rc::new(RefCell::new(Rtc::new(
         host_unix,
         ram_size as u64,
