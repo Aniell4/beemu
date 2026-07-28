@@ -43,6 +43,10 @@ pub mod rtc;
 /// guest on the real network as a layer-two peer of its own.
 pub mod tap;
 
+/// The card the guest sees: an Intel 82574L, whose driver is in the box on
+/// both Linux and Windows.
+pub mod e1000;
+
 pub use pic::Pic;
 pub use pit::Pit;
 pub use uart::Uart16550;
