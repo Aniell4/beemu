@@ -285,6 +285,21 @@ fn firmware_pci_post(pio: &mut PioBusImpl) {
 fn main() {
     let args: Vec<String> = env::args().collect();
 
+    // The manager is a different program wearing the same binary: it lists
+    // machines and starts them, and starting one runs this binary again with
+    // that machine's arguments. Keeping it one executable means the manager
+    // cannot launch a different build from the one it is part of.
+    if args.iter().any(|a| a == "--manager") {
+        let library = beemu::manager::default_library();
+        let exe = env::current_exe().unwrap_or_else(|_| "beemu".into());
+        println!("beemu: machines in {}", library.display());
+        if let Err(e) = beemu::manager::run(&library, &exe) {
+            eprintln!("beemu: the manager could not open a window: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // Developer bring-up path (opt-in): boot a Linux bzImage directly through
     // our own boot-protocol loader. This does NOT hardcode Linux into the
     // machine — it is a CPU-validation harness like QEMU's `-kernel`. The normal

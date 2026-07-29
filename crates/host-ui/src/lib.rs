@@ -14,6 +14,9 @@
 /// Playing the guest's samples on the host.
 pub mod audio;
 
+/// The machine manager's screen and key handling.
+pub mod manager_ui;
+
 use beemu_gpu::{VgaText, VGA_TEXT_COLS, VGA_TEXT_ROWS};
 
 /// The standard VGA 16-color palette (indices 0..16).
@@ -253,6 +256,121 @@ impl Display {
         self.canvas.clear();
         let _ = self.canvas.copy(tex, None, None);
         self.canvas.present();
+    }
+
+    /// Draw the manager's screen: rows of text, one highlighted.
+    ///
+    /// The same glyphs and the same composed frame as the guest's console,
+    /// because a manager is eight rows of labels and pulling in a widget
+    /// toolkit to draw them would be a far larger dependency than the thing
+    /// it draws.
+    pub fn present_rows(&mut self, rows: &[manager_ui::Row]) {
+        self.leave_graphics();
+        // Attributes, not colours: the same sixteen-entry palette the console
+        // uses, so there is one notion of colour in this crate.
+        const NORMAL: u8 = 0x07; // light grey on black
+        const SELECTED: u8 = 0x70; // inverted
+        const HEADING: u8 = 0x0B; // light cyan
+
+        let mut cells = vec![(b' ', NORMAL); VGA_TEXT_COLS * VGA_TEXT_ROWS];
+        for (r, row) in rows.iter().take(VGA_TEXT_ROWS).enumerate() {
+            let attr = if row.selected {
+                SELECTED
+            } else if row.heading {
+                HEADING
+            } else {
+                NORMAL
+            };
+            // A selected row is highlighted to the width of the screen, not
+            // just its text — a highlight that stops at the last character
+            // reads as a different kind of thing on every line.
+            if row.selected {
+                for c in 0..VGA_TEXT_COLS {
+                    cells[r * VGA_TEXT_COLS + c] = (b' ', attr);
+                }
+            }
+            // By character, not by byte: the glyphs are one byte each, so
+            // walking bytes splits anything non-ASCII into its encoding and
+            // draws the pieces as separate garbage characters. Anything
+            // outside the font becomes a question mark, which is legible and
+            // obviously a substitution.
+            for (c, ch) in row.text.chars().take(VGA_TEXT_COLS).enumerate() {
+                let byte = if ch.is_ascii() { ch as u8 } else { b'?' };
+                cells[r * VGA_TEXT_COLS + c] = (byte, attr);
+            }
+        }
+
+        if cells == self.last_cells && !self.first {
+            return;
+        }
+        self.last_cells.clone_from(&cells);
+        self.first = false;
+        self.last_cursor = None;
+
+        for row in 0..VGA_TEXT_ROWS {
+            for col in 0..VGA_TEXT_COLS {
+                let (ch, attr) = cells[row * VGA_TEXT_COLS + col];
+                let fg = VGA_PALETTE[(attr & 0x0F) as usize];
+                let bg = VGA_PALETTE[(attr >> 4) as usize];
+                let mask = &self.glyphs[glyph_range(ch)];
+                for gy in 0..CELL_H as usize {
+                    let y = row * CELL_H as usize + gy;
+                    let mut o = (y * FRAME_W + col * CELL_W as usize) * BPP;
+                    for gx in 0..CELL_W as usize {
+                        let a = mask[gy * CELL_W as usize + gx] as u32;
+                        self.frame[o] = blend(bg.0, fg.0, a);
+                        self.frame[o + 1] = blend(bg.1, fg.1, a);
+                        self.frame[o + 2] = blend(bg.2, fg.2, a);
+                        o += BPP;
+                    }
+                }
+            }
+        }
+
+        let _ = self.frame_tex.update(None, &self.frame, FRAME_W * BPP);
+        self.canvas.clear();
+        let _ = self.canvas.copy(&self.frame_tex, None, None);
+        self.canvas.present();
+    }
+
+    /// Poll for the manager's keys, which are named rather than scancodes:
+    /// this is a text interface, not a keyboard being emulated.
+    pub fn poll_manager_keys(&mut self) -> Vec<manager_ui::Key> {
+        use manager_ui::Key;
+        let mut out = Vec::new();
+        let raw: Vec<_> = self.event_pump.poll_iter().collect();
+        for ev in raw {
+            match ev {
+                sdl2::event::Event::Quit { .. } => out.push(Key::Char('q')),
+                sdl2::event::Event::KeyDown {
+                    keycode: Some(k),
+                    repeat: false,
+                    ..
+                } => {
+                    use sdl2::keyboard::Keycode as K;
+                    out.push(match k {
+                        K::Up => Key::Up,
+                        K::Down => Key::Down,
+                        K::Left => Key::Left,
+                        K::Right => Key::Right,
+                        K::Return | K::KpEnter => Key::Enter,
+                        K::Escape => Key::Escape,
+                        K::Backspace => Key::Backspace,
+                        other => {
+                            let name = other.name().to_lowercase();
+                            // Single-character keys become themselves; the
+                            // rest are ignored rather than guessed at.
+                            match name.chars().next() {
+                                Some(c) if name.len() == 1 => Key::Char(c),
+                                _ => continue,
+                            }
+                        }
+                    });
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     /// Drop graphics-mode state, so the next text frame is drawn afresh into a
