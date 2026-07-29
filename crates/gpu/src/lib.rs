@@ -7,6 +7,12 @@
 //! text buffer through the bus) and [`beemu_devices::Device`] (lifecycle).
 //!
 //! Phase 1 adds cursor tracking and a teletype method for BIOS INT 10h.
+//!
+//! [`vbe`] adds the graphics half: a VESA-capable adapter with a linear
+//! framebuffer, which is what carries a desktop.
+
+/// The VESA-capable display adapter, and the registers behind it.
+pub mod vbe;
 
 use std::cell::RefCell;
 use std::rc::Rc;

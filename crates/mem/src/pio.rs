@@ -38,6 +38,17 @@ pub trait PioBus {
 struct PioRegion {
     base: u16,
     len: u16,
+    /// Whether the device decodes the width of an access itself.
+    ///
+    /// Ports are usually a span of bytes, and an access running off the end of
+    /// one region into the next has to be split so each device sees its own
+    /// part. But some ports are *registers* that happen to sit next to each
+    /// other: the display adapter's index and data ports are both sixteen bits
+    /// wide and one byte apart, so a word read of the data port is one
+    /// register access and not two bytes, the second of which belongs to
+    /// nobody. Splitting it returns the register's low half and 0xFF, which
+    /// software reads as a different device entirely.
+    wide: bool,
     dev: Rc<RefCell<dyn Pio>>,
 }
 
@@ -65,6 +76,17 @@ impl PioBusImpl {
     /// Register a device at `[base, base+len)`. Overlapping regions resolve
     /// first-match (registration order).
     pub fn register(&mut self, base: u16, len: u16, dev: Rc<RefCell<dyn Pio>>) {
+        self.add(base, len, false, dev);
+    }
+
+    /// Register a device whose ports are registers rather than a span of
+    /// bytes, so an access is passed on at the width it was made even when
+    /// that runs past the end of the region. See [`PioRegion::wide`].
+    pub fn register_wide(&mut self, base: u16, len: u16, dev: Rc<RefCell<dyn Pio>>) {
+        self.add(base, len, true, dev);
+    }
+
+    fn add(&mut self, base: u16, len: u16, wide: bool, dev: Rc<RefCell<dyn Pio>>) {
         assert!(len > 0, "PIO region must be non-empty");
         let idx = u16::try_from(self.regions.len()).expect("too many PIO regions");
         assert!(idx != NO_REGION, "too many PIO regions");
@@ -75,7 +97,12 @@ impl PioBusImpl {
                 self.by_port[port as usize] = idx;
             }
         }
-        self.regions.push(PioRegion { base, len, dev });
+        self.regions.push(PioRegion {
+            base,
+            len,
+            wide,
+            dev,
+        });
     }
 
     fn find(&self, port: u16) -> Option<&PioRegion> {
@@ -102,7 +129,7 @@ impl PioBus for PioBusImpl {
 
     fn pio_read16(&mut self, port: u16) -> u16 {
         match self.find(port) {
-            Some(r) if r.len - (port - r.base) >= 2 => {
+            Some(r) if r.wide || r.len - (port - r.base) >= 2 => {
                 r.dev.borrow_mut().pio_read(port - r.base, 2) as u16
             }
             _ => {
@@ -121,7 +148,7 @@ impl PioBus for PioBusImpl {
 
     fn pio_write16(&mut self, port: u16, v: u16) {
         match self.find(port) {
-            Some(r) if r.len - (port - r.base) >= 2 => {
+            Some(r) if r.wide || r.len - (port - r.base) >= 2 => {
                 r.dev.borrow_mut().pio_write(port - r.base, 2, v as u64);
             }
             _ => {
@@ -137,7 +164,7 @@ impl PioBus for PioBusImpl {
             // Hand the device the whole dword when its region covers it: a
             // register like PCI's config address only behaves correctly when
             // written and read as one 32-bit access.
-            Some(r) if r.len - (port - r.base) >= 4 => {
+            Some(r) if r.wide || r.len - (port - r.base) >= 4 => {
                 r.dev.borrow_mut().pio_read(port - r.base, 4) as u32
             }
             _ => {
@@ -150,7 +177,7 @@ impl PioBus for PioBusImpl {
 
     fn pio_write32(&mut self, port: u16, v: u32) {
         match self.find(port) {
-            Some(r) if r.len - (port - r.base) >= 4 => {
+            Some(r) if r.wide || r.len - (port - r.base) >= 4 => {
                 r.dev.borrow_mut().pio_write(port - r.base, 4, v as u64);
             }
             _ => {

@@ -70,6 +70,17 @@ pub struct Display {
     last_cursor: Option<(usize, usize)>,
     /// Set until the first frame has been drawn.
     first: bool,
+    /// Kept so a graphics mode can be given a texture of its own size when the
+    /// guest chooses one. Text mode's is made once and never changes; a
+    /// framebuffer's shape is the guest's to pick, and it may pick again.
+    texture_creator: &'static sdl2::render::TextureCreator<sdl2::video::WindowContext>,
+    /// The texture a graphics mode is drawn through, with the size it was made
+    /// for. A mode change builds a new one rather than stretching the old.
+    gfx: Option<(u32, u32, sdl2::render::Texture<'static>)>,
+    /// Where guest pixels are converted into what the texture wants. Reused
+    /// between frames: at 1080p this is eight megabytes, and allocating it
+    /// sixty times a second would cost more than the drawing.
+    gfx_buf: Vec<u8>,
 }
 
 /// Width of the composed frame in pixels.
@@ -126,7 +137,80 @@ impl Display {
             last_cells: vec![(0, 0); VGA_TEXT_COLS * VGA_TEXT_ROWS],
             last_cursor: None,
             first: true,
+            texture_creator,
+            gfx: None,
+            gfx_buf: Vec::new(),
         })
+    }
+
+    /// Present a linear framebuffer: a graphics mode, drawn from the guest's
+    /// video memory as a display controller scans it.
+    ///
+    /// `src` is that memory, starting at the first visible pixel. Nothing is
+    /// copied out of the guest first — the conversion below reads it once,
+    /// straight into the buffer that is uploaded. A frame caught mid-update is
+    /// torn, which is what real hardware shows too, and the next one corrects
+    /// it.
+    pub fn present_framebuffer(&mut self, src: &[u8], w: u32, h: u32, bpp: u16, stride: u32) {
+        if w == 0 || h == 0 {
+            return;
+        }
+
+        // A mode change gets a texture of its own size, and the window is
+        // resized to match rather than scaling a smaller image up.
+        let need_new = !matches!(self.gfx, Some((tw, th, _)) if tw == w && th == h);
+        if need_new {
+            let tex = match self.texture_creator.create_texture_streaming(
+                sdl2::pixels::PixelFormatEnum::RGB24,
+                w,
+                h,
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("beemu: cannot make a {w}x{h} texture: {e}");
+                    return;
+                }
+            };
+            let _ = self.canvas.window_mut().set_size(w, h);
+            self.gfx = Some((w, h, tex));
+            self.gfx_buf = vec![0; (w as usize) * (h as usize) * BPP];
+            self.first = true;
+        }
+
+        let dst_pitch = w as usize * BPP;
+        let src_pitch = stride as usize;
+        for y in 0..h as usize {
+            let at = y * src_pitch;
+            if at >= src.len() {
+                break;
+            }
+            let line = &src[at..src.len().min(at + src_pitch)];
+            let row = &mut self.gfx_buf[y * dst_pitch..(y + 1) * dst_pitch];
+            convert_line(line, row, bpp, w as usize);
+        }
+
+        let Some((_, _, tex)) = &mut self.gfx else {
+            return;
+        };
+        if tex.update(None, &self.gfx_buf, dst_pitch).is_err() {
+            return;
+        }
+        self.canvas.clear();
+        let _ = self.canvas.copy(tex, None, None);
+        self.canvas.present();
+    }
+
+    /// Drop graphics-mode state, so the next text frame is drawn afresh into a
+    /// window back at the text mode's size.
+    pub fn leave_graphics(&mut self) {
+        if self.gfx.take().is_some() {
+            self.gfx_buf = Vec::new();
+            let _ = self.canvas.window_mut().set_size(
+                VGA_TEXT_COLS as u32 * CELL_W * SCALE,
+                VGA_TEXT_ROWS as u32 * CELL_H * SCALE,
+            );
+            self.first = true;
+        }
     }
 
     /// Render the current VGA text buffer to the window. Reads the visible
@@ -286,6 +370,62 @@ fn blend(bg: u8, fg: u8, a: u32) -> u8 {
 /// The glyphs are drawn white on black and only their brightness is kept, so
 /// one mask serves every foreground/background pair the attribute byte can
 /// name.
+/// Convert one scanline of guest video memory into the RGB24 the texture
+/// wants.
+///
+/// The depths are the ones a VESA adapter offers, and each names its own byte
+/// order. The guest writes little-endian words, so what looks like "RGB" in a
+/// register is BGR in memory — getting that backwards produces a picture that
+/// is recognisable but with red and blue swapped, which is exactly the kind of
+/// wrong that survives a casual look.
+fn convert_line(src: &[u8], dst: &mut [u8], bpp: u16, width: usize) {
+    let bytes = match bpp {
+        8 => 1,
+        15 | 16 => 2,
+        24 => 3,
+        _ => 4,
+    };
+    for x in 0..width {
+        let s = x * bytes;
+        let d = x * BPP;
+        if s + bytes > src.len() || d + BPP > dst.len() {
+            break;
+        }
+        let (r, g, b) = match bpp {
+            // 5-6-5 packed little-endian, expanded so that all-ones maps to
+            // 255 rather than 248 — a gradient that never quite reaches white
+            // is the giveaway for shifting alone.
+            16 => {
+                let v = u16::from_le_bytes([src[s], src[s + 1]]);
+                let r = ((v >> 11) & 0x1F) as u8;
+                let g = ((v >> 5) & 0x3F) as u8;
+                let b = (v & 0x1F) as u8;
+                ((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2))
+            }
+            // 5-5-5 with the top bit unused.
+            15 => {
+                let v = u16::from_le_bytes([src[s], src[s + 1]]);
+                let r = ((v >> 10) & 0x1F) as u8;
+                let g = ((v >> 5) & 0x1F) as u8;
+                let b = (v & 0x1F) as u8;
+                ((r << 3) | (r >> 2), (g << 3) | (g >> 2), (b << 3) | (b >> 2))
+            }
+            // Eight-bit modes are palette-indexed, and the palette lives in
+            // the DAC, which is not modelled yet. Nothing a desktop uses asks
+            // for one — Linux and Windows both pick a direct-colour mode — so
+            // rather than invent colours this shows intensity and stays
+            // legible until the DAC exists.
+            8 => (src[s], src[s], src[s]),
+            // Three and four byte modes are both blue-green-red in memory;
+            // the fourth byte is padding, not alpha to blend with.
+            _ => (src[s + 2], src[s + 1], src[s]),
+        };
+        dst[d] = r;
+        dst[d + 1] = g;
+        dst[d + 2] = b;
+    }
+}
+
 fn rasterise_glyphs(font: &sdl2::ttf::Font) -> Vec<u8> {
     let n = (CELL_W * CELL_H) as usize;
     let mut out = vec![0u8; 256 * n];

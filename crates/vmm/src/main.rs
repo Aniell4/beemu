@@ -31,6 +31,29 @@ const PHASE3_MBR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/phase3.bin")
 /// Real-mode MBR load address.
 const MBR_LOAD: u64 = 0x7C00;
 
+/// What the display adapter says it is.
+///
+/// The class code is what decides the adapter's *role* — every operating
+/// system finds its primary display by looking for a VGA-compatible
+/// controller — but the vendor and device decide which driver tries to bind,
+/// and that is a real trade-off rather than a free choice.
+///
+/// Claiming to be the integrated graphics of the machine profile beemu
+/// otherwise presents would be the most convincing answer, and it is the wrong
+/// one: Windows and Linux would both load the vendor's real driver, which
+/// would then talk to a command engine, display pipes and power wells that are
+/// not there. A display that is claimed and then not driven is a black screen.
+///
+/// So the adapter answers as something no vendor driver will claim, which
+/// leaves both systems on the generic path they already have for a VESA
+/// framebuffer — Windows' Basic Display Adapter, and Linux's `bochs-drm`,
+/// which is in-tree and gives real kernel modesetting for nothing. It is a
+/// recognisable identity to anyone looking for one, and pinning that down
+/// belongs with the rest of the machine profile rather than here; `BEEMU_GPU_ID`
+/// overrides it in the meantime.
+const DISPLAY_VENDOR: u16 = 0x1234;
+const DISPLAY_DEVICE: u16 = 0x1111;
+
 /// Safety cap per batch of instructions before yielding to the event loop.
 const BATCH_SIZE: u64 = 500_000;
 /// Safety cap so a runaway guest can't loop forever.
@@ -274,6 +297,47 @@ fn main() {
     // state that says how to read that memory; the display reads the memory.
     let _ = VGA_TEXT_LEN;
 
+    // The graphics half of the display: a VESA-capable adapter with a linear
+    // framebuffer, which is what a desktop is drawn into.
+    //
+    // Its video memory is one allocation used two ways. Under hardware
+    // virtualisation it is handed to the kernel as a memory slot, so the guest
+    // draws straight into it with nothing in the way — a trap per store would
+    // be millions of round trips for a single frame. For the software
+    // backends the same bytes are reached through the bus, which costs an
+    // interpreter nothing, since it has no round trip to pay in the first
+    // place. Either way the window thread reads that one allocation, exactly
+    // as a display controller scans out of video memory while software writes
+    // it.
+    let vram_mem = match beemu_kvm::GuestMemory::new(beemu_gpu::vbe::VRAM_BYTES as usize) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("beemu: cannot allocate video memory: {e}");
+            std::process::exit(1);
+        }
+    };
+    let gpu: Rc<RefCell<beemu_gpu::vbe::Display>> = Rc::new(RefCell::new(
+        // Bus 0, device 2, function 0.
+        beemu_gpu::vbe::Display::new(2 << 11, DISPLAY_VENDOR, DISPLAY_DEVICE),
+    ));
+
+    // Reachable through the bus for the software backends. Under KVM the same
+    // allocation is given to the kernel as a memory slot instead, so this
+    // registration would only ever get in the way — a trap the guest must not
+    // take.
+    if guest_mem.is_none() {
+        // SAFETY: the mapping is owned by `vram_mem`, which outlives the bus
+        // and everything built on it.
+        let vram = unsafe {
+            beemu_gpu::vbe::Vram::new(vram_mem.as_ptr(), beemu_gpu::vbe::VRAM_BYTES as usize)
+        };
+        bus.register_mmio(
+            beemu_gpu::vbe::LFB_BASE,
+            beemu_gpu::vbe::VRAM_BYTES,
+            Rc::new(RefCell::new(vram)),
+        );
+    }
+
     // Port I/O bus with all devices.
     let mut pio = PioBusImpl::new();
 
@@ -346,12 +410,32 @@ fn main() {
     // `vgacon`'s scroll start-address. Same device as the 0xB8000 text memory.
     pio.register(VGA_CRTC_BASE, 2, vga.clone());
 
+    // The index/data pair the firmware sets graphics modes through. This is
+    // beemu's own path to its own adapter, not something a guest is expected
+    // to know: what a guest sees is the VESA service the firmware builds on
+    // top of it.
+    // Registered as registers rather than a span of bytes: both ports are
+    // sixteen bits wide and they sit one byte apart, so a word access to the
+    // data port is one register read and not two bytes, the second of which
+    // belongs to nobody.
+    pio.register_wide(
+        beemu_gpu::vbe::DISPI_INDEX_PORT,
+        2,
+        gpu.clone() as Rc<RefCell<dyn Pio>>,
+    );
+
     // PCI host bridge.
     let pci_hb: Rc<RefCell<PciHostBridge>> = Rc::new(RefCell::new(PciHostBridge::new()));
     pci_hb.borrow_mut().register(Box::new(IntelHostBridge::new()));
     // Advertise the IDE controller so the kernel binds a storage
     // driver to the legacy ports and enumerates the disk.
     pci_hb.borrow_mut().register(Box::new(beemu_devices::PiixIdeController::new()));
+    // The display, so an operating system can find it and read where its
+    // framebuffer is. A VGA-compatible controller in config space is how both
+    // Linux and Windows decide which device is the machine's screen.
+    pci_hb
+        .borrow_mut()
+        .register(Box::new(beemu_gpu::vbe::DisplayPci(gpu.clone())));
 
     // The network card, and the interface behind it. Without an interface the
     // card is still fitted and its driver still binds — it simply reports no
@@ -805,6 +889,8 @@ fn main() {
             kbc.clone(),
             keys_text.clone(),
             nic.clone(),
+            vram_mem,
+            gpu.clone(),
         );
         return;
     }
@@ -1567,6 +1653,8 @@ fn run_on_hardware(
     kbc: Rc<RefCell<Kbc8042>>,
     keys_text: Option<String>,
     nic: Rc<RefCell<beemu_devices::e1000::E1000>>,
+    vram: beemu_kvm::GuestMemory,
+    gpu: Rc<RefCell<beemu_gpu::vbe::Display>>,
 ) {
     use beemu_kvm::machine::{reset_vcpu, Stop};
 
@@ -1596,6 +1684,23 @@ fn run_on_hardware(
             .expect("map guest memory");
     }
 
+    // Video memory, on the same terms and for the same reason. A framebuffer
+    // is written by the processor a pixel at a time; trapping that would put a
+    // round trip on every store, and a single full-screen frame at 1080p is
+    // two million of them. Handed over as memory, drawing costs the guest
+    // exactly what it costs on real hardware, and the window thread reads the
+    // result while it happens — which is what scanout is.
+    // SAFETY: `vram` outlives the VM, and its only other reader is the window
+    // thread, which does not write it.
+    unsafe {
+        vm.set_user_memory_region(
+            beemu_gpu::vbe::LFB_BASE,
+            beemu_gpu::vbe::VRAM_BYTES,
+            vram.as_ptr(),
+        )
+        .expect("map video memory");
+    }
+
     // Devices still raise interrupts through beemu's PIC; forward them to the
     // controller that is actually live.
     let irq = vm.irq_handle();
@@ -1614,7 +1719,13 @@ fn run_on_hardware(
     let crtc = std::sync::Arc::new(beemu_gpu::CrtcShare::default());
     vga.borrow_mut().publish_to(crtc.clone());
     let screen = std::sync::Arc::new(unsafe {
-        beemu::screen::Screen::new(mem.as_ptr().add(VGA_TEXT_BASE as usize), crtc)
+        beemu::screen::Screen::new(
+            mem.as_ptr().add(VGA_TEXT_BASE as usize),
+            crtc,
+            vram.as_ptr(),
+            vram.len(),
+            gpu.borrow().mode_share(),
+        )
     });
     let ui = if headless {
         None
