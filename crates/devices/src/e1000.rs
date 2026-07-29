@@ -36,10 +36,19 @@ const CLASS_ETHERNET: u32 = 0x0200_0000; // class 02, subclass 00, prog-if 00
 /// The register window. The real card asks for 128 KB.
 pub const BAR_LEN: u64 = 128 * 1024;
 
+/// Where that window sits: below the local APIC, clear of RAM and of the
+/// other devices this machine has.
+pub const DEFAULT_BAR: u64 = 0xFEB0_0000;
+
+/// The interrupt line the card is wired to, reported in config space because
+/// there is no ACPI routing table to work it out from.
+pub const DEFAULT_IRQ: u8 = 11;
+
 // The registers the driver actually touches, by byte offset into the window.
 const REG_CTRL: u64 = 0x0000; // device control
 const REG_STATUS: u64 = 0x0008; // device status
 const REG_EERD: u64 = 0x0014; // EEPROM read
+const REG_MDIC: u64 = 0x0020; // the window onto the PHY's own registers
 const REG_ICR: u64 = 0x00C0; // interrupt cause, read to clear
 const REG_ICS: u64 = 0x00C8; // interrupt cause set
 const REG_IMS: u64 = 0x00D0; // interrupt mask set
@@ -56,6 +65,16 @@ const REG_TDBAH: u64 = 0x3804;
 const REG_TDLEN: u64 = 0x3808;
 const REG_TDH: u64 = 0x3810;
 const REG_TDT: u64 = 0x3818;
+/// Extended configuration control, which carries the semaphore the driver
+/// takes before it will touch the PHY.
+///
+/// It sets the ownership bit, reads the register back, and loops until it
+/// sees the bit it just wrote. A register that always reads zero never grants
+/// it, the loop runs out, and the driver gives up with `-E1000_ERR_PHY` —
+/// which is the -2 that made a perfectly visible card fail to probe.
+const REG_EXTCNF_CTRL: u64 = 0x0F00;
+const EXTCNF_MDIO_SW_OWNERSHIP: u32 = 0x0000_0020;
+
 const REG_RAL0: u64 = 0x5400; // the MAC address, low four bytes
 const REG_RAH0: u64 = 0x5404; // and high two, with a validity bit
 
@@ -86,6 +105,37 @@ const RXD_STAT_EOP: u8 = 1 << 1; // and it is the end of the frame
 /// The largest frame that will be moved in one piece.
 const FRAME_MAX: usize = 16 * 1024;
 
+/// `MDIC` is how the driver talks to the PHY: it writes a request naming a
+/// register and an operation, then polls until the ready bit appears with the
+/// answer beside it.
+const MDIC_DATA: u32 = 0xFFFF;
+const MDIC_REG_SHIFT: u32 = 16;
+const MDIC_OP_SHIFT: u32 = 26;
+const MDIC_OP_WRITE: u32 = 0b01;
+const MDIC_OP_READ: u32 = 0b10;
+const MDIC_READY: u32 = 1 << 28;
+const MDIC_ERROR: u32 = 1 << 30;
+
+/// The identity of the PHY on an 82574.
+///
+/// The driver reads this before it will go on, and a PHY that never answers
+/// is why probing failed with -2: that is `-E1000_ERR_PHY`, returned when the
+/// ready bit never appears and the read times out. Registers 2 and 3 carry
+/// the identity, with the revision in the low four bits of the second.
+/// The low nibble is the revision, and it is not free to choose. For the
+/// 82574 the driver composes the identity from the *whole* second word rather
+/// than masking the revision off, then insists on exactly `0x01410CB1` —
+/// revision 1. Answering with revision 0 gave `0x01410CB0`, which is a real
+/// identity for a related part and is refused, and the refusal looks
+/// identical to a PHY that never answered at all.
+/// The word holding the EEPROM's checksum, and the total the first
+/// sixty-four words must add up to.
+const NVM_CHECKSUM_WORD: u32 = 0x3F;
+const NVM_SUM: u16 = 0xBABA;
+
+const PHY_ID1: u16 = 0x0141;
+const PHY_ID2: u16 = 0x0CB1;
+
 pub struct E1000 {
     bdf: u32,
     /// Config space, as dwords. Only the fields software may change are
@@ -93,6 +143,9 @@ pub struct E1000 {
     config: [u32; 64],
     /// Where the register window is mapped, once the BIOS has assigned it.
     pub bar_addr: u64,
+    /// Whether software is currently sizing the window rather than reading
+    /// back its address.
+    sizing: bool,
 
     ctrl: u32,
     icr: u32,
@@ -100,6 +153,10 @@ pub struct E1000 {
     rctl: u32,
     tctl: u32,
     eerd: u32,
+    /// Extended configuration control, holding the PHY semaphore.
+    extcnf: u32,
+    /// The last PHY request, with its answer and the ready bit.
+    mdic: u32,
 
     rdba: u64,
     rdlen: u32,
@@ -130,27 +187,45 @@ impl E1000 {
     pub fn new(bdf: u32, mac: [u8; 6], tap: Option<Tap>) -> Self {
         let mut config = [0u32; 64];
         config[0] = VENDOR_INTEL | (DEVICE_82574L << 16);
-        // Status: has a capability list. Command: left to the BIOS to set.
-        config[1] = 0x0010_0000;
-        config[2] = CLASS_ETHERNET | 0x00; // revision 0
+        // Status and command. The capability-list bit is deliberately *not*
+        // set: this card has no capability pointer, and claiming a list that
+        // is not there sends a driver looking for MSI-X, then MSI, then
+        // finding neither.
+        config[1] = 0;
+        config[2] = CLASS_ETHERNET; // revision 0
         config[3] = 0x0000_0000;
         // BAR0: 32-bit memory, not prefetchable. The size is discovered by
         // writing all ones and reading back, which `config_write` answers.
         config[4] = 0;
         // Subsystem: Intel again, so the pair is coherent.
-        config[11] = VENDOR_INTEL | (0x0000 << 16);
-        config[15] = 0x0000_0100; // interrupt pin A
+        config[11] = VENDOR_INTEL;
+        // Interrupt pin A, and the line it is wired to.
+        //
+        // The line matters as much as the pin. A machine with ACPI routes the
+        // pin to an interrupt through the tables; this one has none, so the
+        // operating system falls back to reading the line out of config
+        // space. Leaving it zero is what "cannot find irq for pci int a"
+        // means, and after MSI-X and MSI are refused there is nothing left to
+        // fall back to.
+        config[15] = (1 << 8) | DEFAULT_IRQ as u32;
 
         Self {
             bdf,
             config,
-            bar_addr: 0,
+            // Reported from the start rather than left for software to
+            // assign. Our firmware does not enumerate the bus and hand out
+            // windows the way a full BIOS does, and an operating system that
+            // finds a card with no window generally leaves it alone.
+            bar_addr: DEFAULT_BAR,
+            sizing: false,
             ctrl: 0,
             icr: 0,
             ims: 0,
             rctl: 0,
             tctl: 0,
             eerd: 0,
+            mdic: 0,
+            extcnf: 0,
             rdba: 0,
             rdlen: 0,
             rdh: 0,
@@ -289,11 +364,54 @@ impl E1000 {
         }
     }
 
+    /// Answer a PHY register read.
+    ///
+    /// Only what the driver needs to identify the part and believe the link:
+    /// the identity, and a status word saying the link is up and
+    /// auto-negotiation finished. Anything else reads as zero, which is what
+    /// an unimplemented register looks like on real silicon too.
+    fn phy_read(&self, reg: u32) -> u16 {
+        match reg {
+            0 => 0x1140,  // control: 1000 Mb/s, full duplex, auto-negotiation
+            1 => {
+                // Status: auto-negotiation is capable and complete, and the
+                // link is up exactly when there is a wire.
+                let mut s = 0x7949;
+                if self.tap.is_some() {
+                    s |= 1 << 2; // link up
+                }
+                s
+            }
+            2 => PHY_ID1,
+            3 => PHY_ID2,
+            // Auto-negotiation link partner ability: the other end can do
+            // everything, so the negotiated result is the fastest.
+            5 => 0x41E1,
+            _ => 0,
+        }
+    }
+
     /// The EEPROM the driver reads the MAC out of before it trusts RAL/RAH.
     ///
     /// Word 0 to 2 hold the address, in little-endian pairs. Everything else
     /// reads as zero, which is what an unprogrammed word looks like.
     fn eeprom_word(&self, addr: u32) -> u16 {
+        // The last word of the first sixty-four is a checksum: the driver
+        // adds them all up and refuses the card unless the total is 0xBABA.
+        // Leaving it zero is "The NVM Checksum Is Not Valid", which is a
+        // different refusal from a PHY that will not answer and comes after
+        // it — each one hides the next until it is fixed.
+        if addr == NVM_CHECKSUM_WORD {
+            let sum = (0..NVM_CHECKSUM_WORD)
+                .map(|i| self.eeprom_raw(i))
+                .fold(0u16, |a, w| a.wrapping_add(w));
+            return NVM_SUM.wrapping_sub(sum);
+        }
+        self.eeprom_raw(addr)
+    }
+
+    /// The stored words, without the computed checksum.
+    fn eeprom_raw(&self, addr: u32) -> u16 {
         match addr {
             0 => u16::from_le_bytes([self.mac[0], self.mac[1]]),
             1 => u16::from_le_bytes([self.mac[2], self.mac[3]]),
@@ -314,6 +432,28 @@ impl E1000 {
     }
 }
 
+/// The card's seat on the PCI bus.
+///
+/// The bus takes ownership of what it enumerates, but the machine also has to
+/// reach the card to service its rings, so what the bus gets is a share of it
+/// rather than the thing itself.
+pub struct E1000Pci(pub std::rc::Rc<std::cell::RefCell<E1000>>);
+
+impl PciDevice for E1000Pci {
+    fn config_read(&self, offset: u8) -> u32 {
+        self.0.borrow().config_read(offset)
+    }
+    fn config_write(&mut self, offset: u8, val: u32) {
+        self.0.borrow_mut().config_write(offset, val)
+    }
+    fn bdf(&self) -> u32 {
+        self.0.borrow().bdf()
+    }
+    fn name(&self) -> &str {
+        "Intel 82574L"
+    }
+}
+
 /// A descriptor's buffer address: two dwords, low first.
 fn read64(bus: &dyn Bus, at: u64) -> u64 {
     bus.read32(at) as u64 | ((bus.read32(at + 4) as u64) << 32)
@@ -323,8 +463,13 @@ impl PciDevice for E1000 {
     fn config_read(&self, offset: u8) -> u32 {
         let i = (offset >> 2) as usize;
         if i == 4 {
-            // BAR0, with the low bits describing what kind of window it is.
-            return self.bar_addr as u32;
+            // BAR0. While software is sizing the window it wants the mask;
+            // otherwise the address the window is actually at.
+            return if self.sizing {
+                (!(BAR_LEN - 1)) as u32 & 0xFFFF_FFF0
+            } else {
+                self.bar_addr as u32
+            };
         }
         self.config.get(i).copied().unwrap_or(0)
     }
@@ -333,13 +478,26 @@ impl PciDevice for E1000 {
         let i = (offset >> 2) as usize;
         match i {
             1 => self.config[1] = (self.config[1] & 0xFFFF_0000) | (val & 0xFFFF),
+            // Software may re-wire the interrupt line; the pin is fixed.
+            15 => {
+                self.config[15] = (self.config[15] & !0xFF) | (val & 0xFF);
+                self.irq = (val & 0xFF) as u8;
+            }
             4 => {
                 // Sizing: all ones asks how large the window is, and the
                 // answer is the size mask with the low bits describing it.
+                //
+                // Anything else is refused. The window is registered with the
+                // bus at a fixed address before the guest starts, and this
+                // model cannot move it afterwards — so accepting a new
+                // address would leave the driver reading somewhere nothing
+                // answers, every register zero, and the PHY apparently
+                // absent. Reporting the address unchanged is what a card with
+                // a fixed window does.
                 if val == 0xFFFF_FFFF {
-                    self.bar_addr = !(BAR_LEN - 1) & 0xFFFF_FFF0;
+                    self.sizing = true;
                 } else {
-                    self.bar_addr = (val & !(BAR_LEN as u32 - 1)) as u64;
+                    self.sizing = false;
                 }
             }
             _ => {}
@@ -357,9 +515,44 @@ impl PciDevice for E1000 {
 
 /// The register window. Reads and writes here are the only part of the data
 /// path that leaves the guest.
+/// Register accesses, counted so that "the driver cannot see the card" can be
+/// told apart from "the driver sees the card and dislikes what it says".
+/// Reported under `BEEMU_NICDBG`.
+pub static REG_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static REG_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The registers touched, so a failing probe names the one it stopped at.
+pub static LAST_REG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The opening exchange, kept so a probe that fails can be read as the
+/// conversation it was. A single "last register touched" says where it
+/// stopped but not what it asked for on the way, which is the part that
+/// says why.
+pub static TRACE: std::sync::Mutex<Vec<(bool, u64, u32)>> = std::sync::Mutex::new(Vec::new());
+
+fn trace(write: bool, off: u64, val: u32) {
+    if let Ok(mut t) = TRACE.lock() {
+        if t.len() < 400 {
+            t.push((write, off, val));
+        }
+    }
+}
+
+/// The exchange so far, as text.
+pub fn trace_text() -> String {
+    let Ok(t) = TRACE.lock() else {
+        return String::new();
+    };
+    t.iter()
+        .map(|(w, o, v)| format!("{}{o:#x}={v:#x}", if *w { "W" } else { "R" }))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 impl Mmio for E1000 {
     fn mmio_read(&self, offset: u64, _len: u8) -> u64 {
-        (match offset {
+        REG_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LAST_REG.store(offset, std::sync::atomic::Ordering::Relaxed);
+        let v = (match offset {
             REG_CTRL => self.ctrl,
             // The link is up exactly when there is something on the other end.
             REG_STATUS => {
@@ -370,6 +563,8 @@ impl Mmio for E1000 {
                 s
             }
             REG_EERD => self.eerd,
+            REG_MDIC => self.mdic,
+            REG_EXTCNF_CTRL => self.extcnf,
             REG_ICR => self.icr, // the clearing happens in the write path
             REG_IMS => self.ims,
             REG_RCTL => self.rctl,
@@ -384,10 +579,14 @@ impl Mmio for E1000 {
             // The high half carries a bit saying the address is valid.
             REG_RAH0 => u32::from(u16::from_le_bytes([self.mac[4], self.mac[5]])) | (1 << 31),
             _ => 0,
-        }) as u64
+        }) as u32;
+        trace(false, offset, v);
+        v as u64
     }
 
     fn mmio_write(&mut self, offset: u64, _len: u8, val: u64) {
+        REG_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        trace(true, offset, val as u32);
         let v = val as u32;
         match offset {
             REG_CTRL => {
@@ -405,6 +604,23 @@ impl Mmio for E1000 {
                 } else {
                     self.eerd = v;
                 }
+            }
+            // The semaphore is always granted: there is no firmware here
+            // competing for the PHY, so the bit the driver asks for is the
+            // bit it gets back.
+            REG_EXTCNF_CTRL => self.extcnf = v,
+            // A PHY request is answered at once: the driver polls for the
+            // ready bit, and there is nothing here for it to wait on.
+            REG_MDIC => {
+                let reg = (v >> MDIC_REG_SHIFT) & 0x1F;
+                let op = (v >> MDIC_OP_SHIFT) & 0b11;
+                self.mdic = match op {
+                    MDIC_OP_READ => (v & !MDIC_DATA) | self.phy_read(reg) as u32 | MDIC_READY,
+                    MDIC_OP_WRITE => v | MDIC_READY,
+                    // An operation that is neither is reported as an error
+                    // rather than left to time out.
+                    _ => v | MDIC_READY | MDIC_ERROR,
+                };
             }
             REG_ICS => self.raise(v),
             REG_IMS => {
@@ -477,7 +693,69 @@ mod tests {
         let c = card();
         assert_eq!(c.config_read(0) & 0xFFFF, VENDOR_INTEL);
         assert_eq!(c.config_read(0) >> 16, DEVICE_82574L);
-        assert_eq!(c.config_read(8) >> 8, 0x0200_00, "an Ethernet controller");
+        assert_eq!(c.config_read(8) >> 8, 0x0002_0000, "an Ethernet controller");
+    }
+
+    /// An interrupt pin is not enough. Without ACPI to route it, the
+    /// operating system reads the line out of config space — and a zero
+    /// there is "cannot find irq for pci int a", after which MSI-X and MSI
+    /// are tried and there is nothing left to fall back to.
+    #[test]
+    fn it_reports_both_an_interrupt_pin_and_a_line() {
+        let c = card();
+        let reg = c.config_read(0x3C);
+        assert_eq!((reg >> 8) & 0xFF, 1, "pin A");
+        assert_eq!(reg & 0xFF, DEFAULT_IRQ as u32, "and the line it is on");
+    }
+
+    /// A capability list that is not there sends a driver hunting for MSI-X
+    /// and MSI before it falls back to a pin that must then work.
+    #[test]
+    fn it_does_not_claim_capabilities_it_lacks() {
+        let c = card();
+        let status = c.config_read(4) >> 16;
+        assert_eq!(status & 0x10, 0, "no capability list is advertised");
+        assert_eq!(c.config_read(0x34) & 0xFF, 0, "and no pointer to one");
+    }
+
+    /// The driver identifies the PHY before it will go any further, by
+    /// writing a request and polling for a ready bit. A PHY that never
+    /// answers is why probing failed with -2 — that is `-E1000_ERR_PHY`,
+    /// returned when the read times out.
+    #[test]
+    fn the_phy_answers_with_its_identity() {
+        let mut c = card();
+        for (reg, expect) in [(2u32, PHY_ID1), (3, PHY_ID2)] {
+            let req = (MDIC_OP_READ << MDIC_OP_SHIFT) | (reg << MDIC_REG_SHIFT);
+            c.mmio_write(REG_MDIC, 4, req as u64);
+            let r = c.mmio_read(REG_MDIC, 4) as u32;
+            assert_eq!(r & MDIC_READY, MDIC_READY, "the request completed");
+            assert_eq!(r & MDIC_ERROR, 0, "and without error");
+            assert_eq!((r & MDIC_DATA) as u16, expect, "register {reg}");
+        }
+    }
+
+    /// A write to the PHY completes too, rather than being left to time out.
+    #[test]
+    fn a_phy_write_completes() {
+        let mut c = card();
+        let req = (MDIC_OP_WRITE << MDIC_OP_SHIFT) | (0 << MDIC_REG_SHIFT) | 0x1234;
+        c.mmio_write(REG_MDIC, 4, req as u64);
+        let r = c.mmio_read(REG_MDIC, 4) as u32;
+        assert_eq!(r & MDIC_READY, MDIC_READY);
+        assert_eq!(r & MDIC_ERROR, 0);
+    }
+
+    /// The driver adds the first sixty-four words and refuses the card
+    /// unless they total 0xBABA. A checksum left at zero is "The NVM
+    /// Checksum Is Not Valid".
+    #[test]
+    fn the_eeprom_adds_up() {
+        let c = card();
+        let sum = (0..=NVM_CHECKSUM_WORD)
+            .map(|i| c.eeprom_word(i))
+            .fold(0u16, |a, w| a.wrapping_add(w));
+        assert_eq!(sum, NVM_SUM, "the words total what the driver expects");
     }
 
     /// The window is sized by writing all ones and reading back a mask.

@@ -72,6 +72,39 @@ fn scancode_for(c: char) -> Option<(u8, bool)> {
             return Some((base + i as u8, c.is_ascii_uppercase()));
         }
     }
+    // The shifted characters, which share a key with an unshifted one. These
+    // were missing, and their absence was silent: a character with no
+    // scancode is skipped, so a typed command arrived subtly different from
+    // the one written. `ls /sys/bus/pci/devices/*/uevent` became
+    // `ls /sys/bus/pci/devices//uevent`, and a path with a colon in it lost
+    // the colon — which reads as the guest being wrong rather than the
+    // keyboard being incomplete.
+    const SHIFTED: [(char, u8); 21] = [
+        ('!', 0x02),
+        ('@', 0x03),
+        ('#', 0x04),
+        ('$', 0x05),
+        ('%', 0x06),
+        ('^', 0x07),
+        ('&', 0x08),
+        ('*', 0x09),
+        ('(', 0x0A),
+        (')', 0x0B),
+        ('_', 0x0C),
+        ('+', 0x0D),
+        ('{', 0x1A),
+        ('}', 0x1B),
+        (':', 0x27),
+        ('"', 0x28),
+        ('~', 0x29),
+        ('|', 0x2B),
+        ('<', 0x33),
+        ('>', 0x34),
+        ('?', 0x35),
+    ];
+    if let Some((_, sc)) = SHIFTED.iter().find(|(k, _)| *k == c) {
+        return Some((*sc, true));
+    }
     match c {
         '\n' => Some((0x1C, false)), // Enter
         ' ' => Some((0x39, false)),
@@ -79,6 +112,32 @@ fn scancode_for(c: char) -> Option<(u8, bool)> {
         '`' => Some((0x29, false)),
         '\\' => Some((0x2B, false)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::scancode_for;
+
+    /// Every character a test might type has to have a key. One that does not
+    /// is dropped in silence, and the command the guest runs is not the one
+    /// that was written.
+    #[test]
+    fn the_characters_shell_commands_need_all_have_keys() {
+        for c in "abcxyz0189-=[];',./ \n\t`\\!@#$%^&*()_+{}:\"~|<>?".chars() {
+            assert!(scancode_for(c).is_some(), "no key for {c:?}");
+        }
+    }
+
+    /// Shifted characters share a key with an unshifted one, and must say so.
+    #[test]
+    fn shifted_characters_share_their_keys() {
+        for (shifted, plain) in [('*', '8'), (':', ';'), ('|', '\\'), ('?', '/')] {
+            let (a, shift) = scancode_for(shifted).unwrap();
+            let (b, _) = scancode_for(plain).unwrap();
+            assert_eq!(a, b, "{shifted:?} and {plain:?} are the same key");
+            assert!(shift, "{shifted:?} needs shift");
+        }
     }
 }
 
@@ -293,6 +352,38 @@ fn main() {
     // Advertise the IDE controller so the kernel binds a storage
     // driver to the legacy ports and enumerates the disk.
     pci_hb.borrow_mut().register(Box::new(beemu_devices::PiixIdeController::new()));
+
+    // The network card, and the interface behind it. Without an interface the
+    // card is still fitted and its driver still binds — it simply reports no
+    // link, which is a machine with an unplugged cable rather than a machine
+    // whose network mysteriously does not exist.
+    let tap = match beemu_devices::tap::Tap::open("beemu0") {
+        Ok(t) => {
+            println!("beemu: network on {}", t.name());
+            Some(t)
+        }
+        Err(e) => {
+            eprintln!("beemu: {e}");
+            None
+        }
+    };
+    let nic = Rc::new(RefCell::new(
+        beemu_devices::e1000::E1000::new(
+            (0 << 16) | (3 << 11),
+            // Locally administered, so it cannot collide with a real card.
+            [0x52, 0x54, 0x00, 0xBE, 0xEE, 0x00],
+            tap,
+        )
+        .with_irq(pic.clone(), 11),
+    ));
+    pci_hb
+        .borrow_mut()
+        .register(Box::new(beemu_devices::e1000::E1000Pci(nic.clone())));
+    bus.register_mmio(
+        beemu_devices::e1000::DEFAULT_BAR,
+        beemu_devices::e1000::BAR_LEN,
+        nic.clone(),
+    );
     // One region covering 0xCF8-0xCFF: the address register and the data
     // register are two halves of the same device, and the bus hands the
     // device an offset within the region.
@@ -712,6 +803,7 @@ fn main() {
             headless,
             kbc.clone(),
             keys_text.clone(),
+            nic.clone(),
         );
         return;
     }
@@ -1473,6 +1565,7 @@ fn run_on_hardware(
     headless: bool,
     kbc: Rc<RefCell<Kbc8042>>,
     keys_text: Option<String>,
+    nic: Rc<RefCell<beemu_devices::e1000::E1000>>,
 ) {
     use beemu_kvm::machine::{reset_vcpu, Stop};
 
@@ -1651,6 +1744,23 @@ fn run_on_hardware(
         // because the keyboard controller is the machine's and only this
         // thread may touch it.
         beemu::screen::deliver_keys(&key_rx, &kbc);
+        // Send what the guest has queued and take in what has arrived. The
+        // register write that queues a frame cannot do this itself: it
+        // answers a register access and has no bus to read descriptors
+        // through.
+        nic.borrow_mut().kick(bus);
+        if dbg && rounds.is_multiple_of(16) {
+            use std::sync::atomic::Ordering::Relaxed;
+            eprintln!(
+                "beemu: nic regs r={} w={} last={:#x} tx={} rx={}",
+                beemu_devices::e1000::REG_READS.load(Relaxed),
+                beemu_devices::e1000::REG_WRITES.load(Relaxed),
+                beemu_devices::e1000::LAST_REG.load(Relaxed),
+                nic.borrow().tx_frames,
+                nic.borrow().rx_frames,
+            );
+            eprintln!("beemu: nic trace {}", beemu_devices::e1000::trace_text());
+        }
         if screen.quit.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }

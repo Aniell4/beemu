@@ -139,8 +139,18 @@ impl Tap {
     }
 }
 
+/// Whether attaching failed because the interface is not there yet.
+///
+/// `EPERM` counts. Attaching to a name that does not exist makes the kernel
+/// try to *create* it, which needs a privilege this process does not have —
+/// so "not permitted" is what a missing interface actually reports, and
+/// reading it as a hard failure meant the setup this module exists to perform
+/// was never attempted.
 fn is_no_device(e: &io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(libc::ENODEV) | Some(libc::ENOENT))
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENODEV) | Some(libc::ENOENT) | Some(libc::EPERM)
+    )
 }
 
 /// Create the interface, handing it to the user running this so that no
