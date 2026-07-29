@@ -139,7 +139,7 @@ pub fn run(
                     screen.quit.store(true, Ordering::Relaxed);
                     return;
                 }
-                InputEvent::KeyDown(sc) | InputEvent::KeyUp(sc) => {
+                InputEvent::Scancode(sc) => {
                     // The machine's keyboard controller belongs to the other
                     // thread; hand the code over rather than reaching for it.
                     if keys.send(sc).is_err() {

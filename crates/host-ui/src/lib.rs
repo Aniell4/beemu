@@ -41,13 +41,23 @@ const SCALE: u32 = 2;
 /// Input event from the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputEvent {
-    /// Window close or Escape — the run loop should exit.
+    /// The window was closed, or the quit chord was pressed.
     Quit,
-    /// XT Set 1 make scancode (key press).
-    KeyDown(u8),
-    /// XT Set 1 break scancode (key release).
-    KeyUp(u8),
+    /// One raw byte for the keyboard controller, in XT Set 1.
+    ///
+    /// A byte rather than a key, because a key is not always a byte. Everything
+    /// the original AT keyboard did not have — the arrows, the editing block,
+    /// the right-hand modifiers, the keypad's divide and enter — is sent as an
+    /// `E0` prefix followed by a code, and a type that can only carry one byte
+    /// cannot say that. The controller wants a stream of bytes anyway, which is
+    /// what a keyboard puts on the wire.
+    Scancode(u8),
 }
+
+/// The escape prefix that introduces a key the original AT keyboard lacked.
+pub const XT_EXTENDED: u8 = 0xE0;
+/// Added to a make code to give the matching break code.
+pub const XT_BREAK: u8 = 0x80;
 
 /// The SDL2 display. Created once; `present` renders the VGA buffer;
 /// `poll_events` returns input events.
@@ -303,24 +313,50 @@ impl Display {
         for ev in self.event_pump.poll_iter() {
             match ev {
                 sdl2::event::Event::Quit { .. } => events.push(InputEvent::Quit),
+                // Escape belongs to the guest. It used to end the machine,
+                // which made it impossible to press in anything running
+                // inside — a text editor, a menu, an installer — because
+                // reaching for it destroyed the thing you were using it in.
+                // Closing the window is how a window is closed; the chord
+                // below is for when the guest has taken the pointer and the
+                // close button is out of reach.
                 sdl2::event::Event::KeyDown {
-                    keycode: Some(sdl2::keyboard::Keycode::Escape),
+                    keycode: Some(sdl2::keyboard::Keycode::Q),
+                    keymod,
                     ..
-                } => events.push(InputEvent::Quit),
+                } if keymod.intersects(
+                    sdl2::keyboard::Mod::LCTRLMOD | sdl2::keyboard::Mod::RCTRLMOD,
+                ) && keymod.intersects(
+                    sdl2::keyboard::Mod::LALTMOD | sdl2::keyboard::Mod::RALTMOD,
+                ) =>
+                {
+                    events.push(InputEvent::Quit)
+                }
+                // Repeats are the guest's business, not the host's: the
+                // keyboard controller and the guest's own driver decide the
+                // rate, and forwarding the host's autorepeat as well would
+                // give the guest two of them.
                 sdl2::event::Event::KeyDown {
                     scancode: Some(sc),
+                    repeat: false,
                     ..
                 } => {
-                    if let Some(xt) = sdl_to_xt1(sc) {
-                        events.push(InputEvent::KeyDown(xt));
+                    if let Some((extended, code)) = sdl_to_xt1(sc) {
+                        if extended {
+                            events.push(InputEvent::Scancode(XT_EXTENDED));
+                        }
+                        events.push(InputEvent::Scancode(code));
                     }
                 }
                 sdl2::event::Event::KeyUp {
                     scancode: Some(sc),
                     ..
                 } => {
-                    if let Some(xt) = sdl_to_xt1(sc) {
-                        events.push(InputEvent::KeyUp(xt | 0x80));
+                    if let Some((extended, code)) = sdl_to_xt1(sc) {
+                        if extended {
+                            events.push(InputEvent::Scancode(XT_EXTENDED));
+                        }
+                        events.push(InputEvent::Scancode(code | XT_BREAK));
                     }
                 }
                 _ => {}
@@ -460,8 +496,44 @@ fn rasterise_glyphs(font: &sdl2::ttf::Font) -> Vec<u8> {
     out
 }
 
-/// Map SDL2 scancodes to XT Set 1 scancodes for common keys.
-fn sdl_to_xt1(sc: sdl2::keyboard::Scancode) -> Option<u8> {
+/// Map an SDL scancode to XT Set 1: whether it needs the `E0` prefix, and the
+/// code itself.
+///
+/// The layout is the original AT keyboard's, and everything added since — the
+/// arrow cluster, the editing block above it, the right-hand modifiers, the
+/// keypad's divide and enter, the GUI keys — was fitted in by reusing an
+/// existing code behind an escape prefix. So the arrows share codes with the
+/// keypad's digits and are told apart only by that prefix; a key map that
+/// leaves it out gives the guest a `7` where the user pressed `Home`.
+fn sdl_to_xt1(sc: sdl2::keyboard::Scancode) -> Option<(bool, u8)> {
+    use sdl2::keyboard::Scancode::*;
+    // The keys that need the prefix, listed apart so the table below stays a
+    // plain list of codes.
+    let extended = matches!(
+        sc,
+        RCtrl
+            | RAlt
+            | Insert
+            | Delete
+            | Home
+            | End
+            | PageUp
+            | PageDown
+            | Up
+            | Down
+            | Left
+            | Right
+            | KpDivide
+            | KpEnter
+            | LGui
+            | RGui
+            | Application
+    );
+    let code = sdl_xt1_code(sc)?;
+    Some((extended, code))
+}
+
+fn sdl_xt1_code(sc: sdl2::keyboard::Scancode) -> Option<u8> {
     use sdl2::keyboard::Scancode::*;
     Some(match sc {
         Escape => 0x01,
@@ -531,6 +603,48 @@ fn sdl_to_xt1(sc: sdl2::keyboard::Scancode) -> Option<u8> {
         F8 => 0x42,
         F9 => 0x43,
         F10 => 0x44,
+        F11 => 0x57,
+        F12 => 0x58,
+        LAlt => 0x38,
+        // Right Alt and Right Ctrl share their left counterpart's code and are
+        // told apart by the prefix above.
+        RAlt => 0x38,
+        NumLockClear => 0x45,
+        ScrollLock => 0x46,
+
+        // The editing block and arrows, which reuse the keypad's codes.
+        Home => 0x47,
+        Up => 0x48,
+        PageUp => 0x49,
+        Left => 0x4B,
+        Right => 0x4D,
+        End => 0x4F,
+        Down => 0x50,
+        PageDown => 0x51,
+        Insert => 0x52,
+        Delete => 0x53,
+
+        // The keypad proper, which uses those same codes without a prefix.
+        Kp7 => 0x47,
+        Kp8 => 0x48,
+        Kp9 => 0x49,
+        KpMinus => 0x4A,
+        Kp4 => 0x4B,
+        Kp5 => 0x4C,
+        Kp6 => 0x4D,
+        KpPlus => 0x4E,
+        Kp1 => 0x4F,
+        Kp2 => 0x50,
+        Kp3 => 0x51,
+        Kp0 => 0x52,
+        KpPeriod => 0x53,
+        KpMultiply => 0x37,
+        KpDivide => 0x35,
+        KpEnter => 0x1C,
+
+        LGui => 0x5B,
+        RGui => 0x5C,
+        Application => 0x5D,
         _ => return None,
     })
 }
@@ -567,6 +681,86 @@ pub fn run_terminal(vga: &VgaText, fb: &[u8]) {
     }
 }
 
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use sdl2::keyboard::Scancode;
+
+    /// The arrows and the editing block share their codes with the keypad and
+    /// are told apart only by the escape prefix. Without it the guest is given
+    /// a digit where the user pressed a cursor key — which does not look like
+    /// a missing key, it looks like the wrong one.
+    #[test]
+    fn the_arrows_are_extended_and_the_keypad_is_not() {
+        for (key, code) in [
+            (Scancode::Up, 0x48),
+            (Scancode::Down, 0x50),
+            (Scancode::Left, 0x4B),
+            (Scancode::Right, 0x4D),
+            (Scancode::Home, 0x47),
+            (Scancode::End, 0x4F),
+            (Scancode::Insert, 0x52),
+            (Scancode::Delete, 0x53),
+        ] {
+            assert_eq!(sdl_to_xt1(key), Some((true, code)), "{key:?}");
+        }
+        for (key, code) in [
+            (Scancode::Kp8, 0x48),
+            (Scancode::Kp2, 0x50),
+            (Scancode::Kp4, 0x4B),
+            (Scancode::Kp6, 0x4D),
+            (Scancode::Kp7, 0x47),
+            (Scancode::Kp1, 0x4F),
+            (Scancode::Kp0, 0x52),
+            (Scancode::KpPeriod, 0x53),
+        ] {
+            assert_eq!(sdl_to_xt1(key), Some((false, code)), "{key:?}");
+        }
+    }
+
+    /// The right-hand modifiers reuse the left ones' codes behind the prefix.
+    #[test]
+    fn the_right_hand_modifiers_share_their_codes() {
+        assert_eq!(sdl_to_xt1(Scancode::LCtrl), Some((false, 0x1D)));
+        assert_eq!(sdl_to_xt1(Scancode::RCtrl), Some((true, 0x1D)));
+        assert_eq!(sdl_to_xt1(Scancode::LAlt), Some((false, 0x38)));
+        assert_eq!(sdl_to_xt1(Scancode::RAlt), Some((true, 0x38)));
+    }
+
+    /// Escape is a key the guest gets, not a way to end the machine. It was
+    /// the latter, which made it unpressable in anything running inside.
+    #[test]
+    fn escape_is_a_key() {
+        assert_eq!(sdl_to_xt1(Scancode::Escape), Some((false, 0x01)));
+    }
+
+    /// A break code is the make code with the top bit set, and keeps its
+    /// prefix — a release the guest never sees leaves the key stuck down.
+    #[test]
+    fn a_release_is_the_make_code_with_the_break_bit() {
+        let (extended, code) = sdl_to_xt1(Scancode::Left).unwrap();
+        assert!(extended);
+        assert_eq!(code | XT_BREAK, 0xCB);
+    }
+
+    /// The keys a desktop needs that the original AT keyboard did not have.
+    #[test]
+    fn the_modern_keys_are_present() {
+        for key in [
+            Scancode::F11,
+            Scancode::F12,
+            Scancode::LGui,
+            Scancode::PageUp,
+            Scancode::PageDown,
+            Scancode::KpEnter,
+            Scancode::KpDivide,
+            Scancode::NumLockClear,
+        ] {
+            assert!(sdl_to_xt1(key).is_some(), "no code for {key:?}");
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

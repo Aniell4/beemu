@@ -1381,10 +1381,7 @@ fn main() {
             for ev in d.poll_events() {
                 match ev {
                     InputEvent::Quit => should_quit = true,
-                    InputEvent::KeyDown(sc) => {
-                        kbc.borrow_mut().push_scancode(sc);
-                    }
-                    InputEvent::KeyUp(sc) => {
+                    InputEvent::Scancode(sc) => {
                         kbc.borrow_mut().push_scancode(sc);
                     }
                 }
