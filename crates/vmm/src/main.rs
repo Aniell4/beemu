@@ -1062,6 +1062,7 @@ fn main() {
             vram_mem,
             gpu.clone(),
             usb.clone(),
+            ahci.clone(),
         );
         return;
     }
@@ -1842,6 +1843,7 @@ fn run_on_hardware(
     vram: beemu_kvm::GuestMemory,
     gpu: Rc<RefCell<beemu_gpu::vbe::Display>>,
     usb: Rc<RefCell<beemu_devices::xhci::Xhci>>,
+    ahci: Rc<RefCell<beemu_devices::ahci::Ahci>>,
 ) {
     use beemu_kvm::machine::{reset_vcpu, Stop};
 
@@ -2066,6 +2068,7 @@ fn run_on_hardware(
         // later, which is what the round trip to the host used to cost.
         let nic_for_service = std::rc::Rc::clone(&nic);
         let usb_for_service = std::rc::Rc::clone(&usb);
+        let ahci_for_service = std::rc::Rc::clone(&ahci);
         let mut serviced = move |bus: &mut dyn beemu_mem::Bus| {
             if beemu_devices::e1000::doorbell_rang() {
                 nic_for_service.borrow_mut().kick(bus);
@@ -2075,6 +2078,14 @@ fn run_on_hardware(
             // itself has no bus to walk the ring through.
             if usb_for_service.borrow().wants_service() {
                 usb_for_service.borrow_mut().service(bus);
+            }
+            // And the disk controller, for the same reason. Leaving this out
+            // is not a slow disk, it is a hung one: the driver sets a slot's
+            // bit and waits for the controller to clear it, and a controller
+            // that is never asked to run never clears anything. The guest
+            // stopped dead while probing storage.
+            if ahci_for_service.borrow().wants_service() {
+                ahci_for_service.borrow_mut().service(bus);
             }
         };
         match machine.run(bus, pio, 4096, &mut serviced) {
