@@ -100,6 +100,12 @@ pub struct HidDevice {
     pending: std::collections::VecDeque<Vec<u8>>,
     /// The last report sent, so a state that has not changed is not resent.
     last: Vec<u8>,
+    /// Which mouse buttons are held.
+    ///
+    /// Kept because movement has to carry them: a drag is movement with a
+    /// button down, and a report that moved the pointer while forgetting the
+    /// button would end the drag halfway through it.
+    buttons: u8,
 }
 
 impl HidDevice {
@@ -112,6 +118,7 @@ impl HidDevice {
             idle: 0,
             pending: std::collections::VecDeque::new(),
             last: Vec::new(),
+            buttons: 0,
         }
     }
 
@@ -151,6 +158,22 @@ impl HidDevice {
             wheel.clamp(-127, 127) as i8 as u8,
         ];
         self.queue(r);
+    }
+
+    /// Movement, carrying whatever buttons are held.
+    pub fn push_mouse_move(&mut self, dx: i32, dy: i32) {
+        self.push_mouse(self.buttons, dx, dy, 0);
+    }
+
+    /// A change of buttons, with no movement.
+    pub fn push_mouse_buttons(&mut self, buttons: u8) {
+        self.buttons = buttons;
+        self.push_mouse(buttons, 0, 0, 0);
+    }
+
+    /// The wheel, likewise.
+    pub fn push_mouse_wheel(&mut self, wheel: i32) {
+        self.push_mouse(self.buttons, 0, 0, wheel);
     }
 
     fn queue(&mut self, r: Vec<u8>) {
@@ -273,10 +296,18 @@ impl HidDevice {
             Kind::Mouse => 0x0002,
         };
         vec![
-            18,   // bLength
-            1,    // bDescriptorType: device
-            0x00, // bcdUSB 2.00
-            0x02,
+            18, // bLength
+            1,  // bDescriptorType: device
+            // bcdUSB 1.10. Not an understatement: this is a full-speed device
+            // with one interrupt endpoint, and that is all USB 1.1 ever was.
+            // Claiming 2.00 invites the host to ask for a device qualifier —
+            // the descriptor that says what the device would do at high speed
+            // — which a full-speed-only device can only refuse. The refusal is
+            // legitimate and hosts handle it, but it is a stall on the control
+            // endpoint during enumeration for no gain whatever, and plenty of
+            // real keyboards report 1.10 for exactly this reason.
+            0x10,
+            0x01,
             0, // bDeviceClass: told by the interface
             0, // bDeviceSubClass
             0, // bDeviceProtocol
@@ -288,7 +319,13 @@ impl HidDevice {
             0x00, // bcdDevice 1.00
             0x01,
             1, // iManufacturer
-            2, // iProduct
+            // iProduct: which name this one answers to. Both pointing at the
+            // same string made the mouse introduce itself as the keyboard,
+            // which is what the guest then called it.
+            match self.kind {
+                Kind::Keyboard => 2,
+                Kind::Mouse => 3,
+            },
             0, // iSerialNumber
             1, // bNumConfigurations
         ]
@@ -469,7 +506,9 @@ mod tests {
         assert_eq!(d.len(), 18);
         assert_eq!(d[0], 18, "bLength matches");
         assert_eq!(d[1], 1, "a device descriptor");
-        assert_eq!(u16::from_le_bytes([d[2], d[3]]), 0x0200, "USB 2.00");
+        // A full-speed-only device, which is what USB 1.1 was. Claiming 2.00
+        // only invites a device-qualifier request it would have to stall.
+        assert_eq!(u16::from_le_bytes([d[2], d[3]]), 0x0110, "USB 1.10");
         assert_eq!(d[17], 1, "one configuration");
     }
 

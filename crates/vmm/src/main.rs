@@ -437,6 +437,22 @@ fn main() {
         .borrow_mut()
         .register(Box::new(beemu_gpu::vbe::DisplayPci(gpu.clone())));
 
+    // The USB controller, and the keyboard and mouse on it. This is where
+    // input is meant to arrive: the 8042 above is what answers before a driver
+    // has loaded, which is the same job it does on real hardware.
+    let usb = Rc::new(RefCell::new(
+        // Bus 0, device 4, function 0.
+        beemu_devices::xhci::Xhci::new(4 << 11).with_irq(pic.clone(), beemu_devices::xhci::DEFAULT_IRQ),
+    ));
+    pci_hb
+        .borrow_mut()
+        .register(Box::new(beemu_devices::xhci::XhciPci(usb.clone())));
+    bus.register_mmio(
+        beemu_devices::xhci::DEFAULT_BAR,
+        beemu_devices::xhci::BAR_LEN,
+        usb.clone(),
+    );
+
     // The network card, and the interface behind it. Without an interface the
     // card is still fitted and its driver still binds — it simply reports no
     // link, which is a machine with an unplugged cable rather than a machine
@@ -894,6 +910,7 @@ fn main() {
             nic.clone(),
             vram_mem,
             gpu.clone(),
+            usb.clone(),
         );
         return;
     }
@@ -1381,9 +1398,27 @@ fn main() {
             for ev in d.poll_events() {
                 match ev {
                     InputEvent::Quit => should_quit = true,
-                    InputEvent::Scancode(sc) => {
+                    // Which device gets a keystroke depends on whether a
+                    // driver has configured the USB one; the host produces
+                    // both forms of every key and only one may be delivered,
+                    // or the guest is typed at twice.
+                    InputEvent::Scancode(sc) if !usb.borrow().configured() => {
                         kbc.borrow_mut().push_scancode(sc);
                     }
+                    InputEvent::KeyboardReport { modifiers, keys }
+                        if usb.borrow().configured() =>
+                    {
+                        let held: Vec<u8> = keys.iter().copied().filter(|&k| k != 0).collect();
+                        usb.borrow_mut().keyboard().push_keyboard(modifiers, &held);
+                    }
+                    InputEvent::MouseMove { dx, dy } => {
+                        usb.borrow_mut().mouse().push_mouse_move(dx, dy)
+                    }
+                    InputEvent::MouseButtons(b) => {
+                        usb.borrow_mut().mouse().push_mouse_buttons(b)
+                    }
+                    InputEvent::MouseWheel(w) => usb.borrow_mut().mouse().push_mouse_wheel(w),
+                    InputEvent::Scancode(_) | InputEvent::KeyboardReport { .. } => {}
                 }
             }
         }
@@ -1655,6 +1690,7 @@ fn run_on_hardware(
     nic: Rc<RefCell<beemu_devices::e1000::E1000>>,
     vram: beemu_kvm::GuestMemory,
     gpu: Rc<RefCell<beemu_gpu::vbe::Display>>,
+    usb: Rc<RefCell<beemu_devices::xhci::Xhci>>,
 ) {
     use beemu_kvm::machine::{reset_vcpu, Stop};
 
@@ -1744,7 +1780,7 @@ fn run_on_hardware(
     // guest video memory (read directly, as a display controller reads it),
     // two integers of CRTC state, and keystrokes coming back — the device
     // models stay here, owned by this thread and unshared.
-    let (key_tx, key_rx) = std::sync::mpsc::channel::<u8>();
+    let (key_tx, key_rx) = std::sync::mpsc::channel::<beemu_host_ui::InputEvent>();
     // SAFETY: the framebuffer is inside the mapping, which outlives both
     // threads: this function owns it and does not return while the window is
     // up.
@@ -1878,9 +1914,16 @@ fn run_on_hardware(
         // chance to look would be the periodic wakeup, a hundred milliseconds
         // later, which is what the round trip to the host used to cost.
         let nic_for_service = std::rc::Rc::clone(&nic);
+        let usb_for_service = std::rc::Rc::clone(&usb);
         let mut serviced = move |bus: &mut dyn beemu_mem::Bus| {
             if beemu_devices::e1000::doorbell_rang() {
                 nic_for_service.borrow_mut().kick(bus);
+            }
+            // A doorbell is how a driver says there is work on a ring, and it
+            // is answered here for the same reason as the card's: the write
+            // itself has no bus to walk the ring through.
+            if usb_for_service.borrow().wants_service() {
+                usb_for_service.borrow_mut().service(bus);
             }
         };
         match machine.run(bus, pio, 4096, &mut serviced) {
@@ -1938,12 +1981,17 @@ fn run_on_hardware(
         // moment the guest changes it. Only keystrokes come back this way,
         // because the keyboard controller is the machine's and only this
         // thread may touch it.
-        beemu::screen::deliver_keys(&key_rx, &kbc);
+        beemu::screen::deliver_input(&key_rx, &kbc, &usb);
         // Send what the guest has queued and take in what has arrived. The
         // register write that queues a frame cannot do this itself: it
         // answers a register access and has no bus to read descriptors
         // through.
         nic.borrow_mut().kick(bus);
+        // Input and port changes arrive from outside the guest, so nothing the
+        // guest does would bring the machine round to deliver them.
+        if usb.borrow().wants_service() {
+            usb.borrow_mut().service(bus);
+        }
         // The wire has been drained, so whoever is watching it may wait again.
         if let Some(t) = &net_waker {
             t.unpark();
@@ -1960,6 +2008,9 @@ fn run_on_hardware(
             );
             if nic.borrow().tx_dropped > 0 {
                 eprintln!("beemu: nic dropped {} frames on write", nic.borrow().tx_dropped);
+            }
+            if std::env::var("BEEMU_USBDBG").is_ok() {
+                eprintln!("beemu: usb {}", beemu_devices::xhci::trace_text());
             }
             eprintln!("beemu: net wakes {}", beemu_kvm::VcpuWaker::wakes());
             eprintln!("beemu: nic {}", nic.borrow().ring_state());

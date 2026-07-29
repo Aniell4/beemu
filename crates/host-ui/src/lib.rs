@@ -43,6 +43,20 @@ const SCALE: u32 = 2;
 pub enum InputEvent {
     /// The window was closed, or the quit chord was pressed.
     Quit,
+    /// The keyboard's state as a USB HID boot report: the modifier bits, and
+    /// the keys held down.
+    ///
+    /// A report rather than an event, because that is what the device sends:
+    /// USB does not say "this key went down", it says "these are the keys that
+    /// are down now". Working that out belongs here, where the host's key
+    /// state already is.
+    KeyboardReport { modifiers: u8, keys: [u8; 6] },
+    /// Pointer movement since the last one, in whatever units the host uses.
+    MouseMove { dx: i32, dy: i32 },
+    /// Which buttons are held, as the bits a HID mouse report carries.
+    MouseButtons(u8),
+    /// Wheel movement, positive away from the user.
+    MouseWheel(i32),
     /// One raw byte for the keyboard controller, in XT Set 1.
     ///
     /// A byte rather than a key, because a key is not always a byte. Everything
@@ -91,6 +105,12 @@ pub struct Display {
     /// between frames: at 1080p this is eight megabytes, and allocating it
     /// sixty times a second would cost more than the drawing.
     gfx_buf: Vec<u8>,
+    /// The keys currently held, as USB HID usages, in the order they went
+    /// down. A USB keyboard reports the set of what is held rather than the
+    /// transitions, so the set has to be kept somewhere.
+    held: Vec<u8>,
+    /// Which mouse buttons are held, as the bits a report carries.
+    buttons: u8,
 }
 
 /// Width of the composed frame in pixels.
@@ -150,7 +170,29 @@ impl Display {
             texture_creator,
             gfx: None,
             gfx_buf: Vec::new(),
+            held: Vec::new(),
+            buttons: 0,
         })
+    }
+
+    /// The keyboard's state as a boot report.
+    ///
+    /// The modifiers are a bitmap of the eight that have one, and the rest go
+    /// into six slots. More than six held at once is what the boot layout can
+    /// carry; the extra are dropped, which is what a real keyboard does too.
+    fn keyboard_report(&self) -> InputEvent {
+        let mut modifiers = 0u8;
+        let mut keys = [0u8; 6];
+        let mut n = 0;
+        for &usage in &self.held {
+            if (0xE0..=0xE7).contains(&usage) {
+                modifiers |= 1 << (usage - 0xE0);
+            } else if n < keys.len() {
+                keys[n] = usage;
+                n += 1;
+            }
+        }
+        InputEvent::KeyboardReport { modifiers, keys }
     }
 
     /// Present a linear framebuffer: a graphics mode, drawn from the guest's
@@ -310,7 +352,10 @@ impl Display {
     /// Poll SDL events and return input events for the VM.
     pub fn poll_events(&mut self) -> Vec<InputEvent> {
         let mut events = Vec::new();
-        for ev in self.event_pump.poll_iter() {
+        // Drained first: building a keyboard report reads state that the
+        // pump's iterator borrows, and the two cannot be held at once.
+        let raw: Vec<_> = self.event_pump.poll_iter().collect();
+        for ev in raw {
             match ev {
                 sdl2::event::Event::Quit { .. } => events.push(InputEvent::Quit),
                 // Escape belongs to the guest. It used to end the machine,
@@ -341,6 +386,16 @@ impl Display {
                     repeat: false,
                     ..
                 } => {
+                    // Both forms are emitted for every key, and the machine
+                    // decides which device to give it to: USB once a driver
+                    // has configured it, the 8042 before then. Sending to both
+                    // at once would type everything twice.
+                    if let Some(usage) = sdl_to_hid(sc) {
+                        if !self.held.contains(&usage) {
+                            self.held.push(usage);
+                        }
+                        events.push(self.keyboard_report());
+                    }
                     if let Some((extended, code)) = sdl_to_xt1(sc) {
                         if extended {
                             events.push(InputEvent::Scancode(XT_EXTENDED));
@@ -352,11 +407,49 @@ impl Display {
                     scancode: Some(sc),
                     ..
                 } => {
+                    if let Some(usage) = sdl_to_hid(sc) {
+                        self.held.retain(|&u| u != usage);
+                        events.push(self.keyboard_report());
+                    }
                     if let Some((extended, code)) = sdl_to_xt1(sc) {
                         if extended {
                             events.push(InputEvent::Scancode(XT_EXTENDED));
                         }
                         events.push(InputEvent::Scancode(code | XT_BREAK));
+                    }
+                }
+                sdl2::event::Event::MouseMotion { xrel, yrel, .. } => {
+                    if xrel != 0 || yrel != 0 {
+                        events.push(InputEvent::MouseMove { dx: xrel, dy: yrel });
+                    }
+                }
+                sdl2::event::Event::MouseButtonDown { mouse_btn, .. } => {
+                    self.buttons |= mouse_bit(mouse_btn);
+                    events.push(InputEvent::MouseButtons(self.buttons));
+                }
+                sdl2::event::Event::MouseButtonUp { mouse_btn, .. } => {
+                    self.buttons &= !mouse_bit(mouse_btn);
+                    events.push(InputEvent::MouseButtons(self.buttons));
+                }
+                sdl2::event::Event::MouseWheel { y, .. } => {
+                    if y != 0 {
+                        events.push(InputEvent::MouseWheel(y));
+                    }
+                }
+                // The window losing focus means the host stops telling us
+                // about releases, so anything held would stay held for ever —
+                // a stuck modifier makes every later keystroke wrong.
+                sdl2::event::Event::Window {
+                    win_event: sdl2::event::WindowEvent::FocusLost,
+                    ..
+                } => {
+                    if !self.held.is_empty() {
+                        self.held.clear();
+                        events.push(self.keyboard_report());
+                    }
+                    if self.buttons != 0 {
+                        self.buttons = 0;
+                        events.push(InputEvent::MouseButtons(0));
                     }
                 }
                 _ => {}
@@ -494,6 +587,90 @@ fn rasterise_glyphs(font: &sdl2::ttf::Font) -> Vec<u8> {
         });
     }
     out
+}
+
+/// Which bit of a HID mouse report a button is.
+fn mouse_bit(b: sdl2::mouse::MouseButton) -> u8 {
+    use sdl2::mouse::MouseButton::*;
+    match b {
+        Left => 1,
+        Right => 2,
+        Middle => 4,
+        _ => 0,
+    }
+}
+
+/// Map an SDL scancode to a USB HID usage, from the keyboard usage page.
+///
+/// These are not the XT codes with a different spelling: the two tables were
+/// drawn up decades apart and agree almost nowhere. USB numbers the letters
+/// from `a` at 4 in alphabetical order, which the XT set does not, and puts
+/// the modifiers in a block of their own at 0xE0 so a report can carry them
+/// as a bitmap.
+fn sdl_to_hid(sc: sdl2::keyboard::Scancode) -> Option<u8> {
+    use sdl2::keyboard::Scancode::*;
+    Some(match sc {
+        A => 0x04, B => 0x05, C => 0x06, D => 0x07, E => 0x08, F => 0x09,
+        G => 0x0A, H => 0x0B, I => 0x0C, J => 0x0D, K => 0x0E, L => 0x0F,
+        M => 0x10, N => 0x11, O => 0x12, P => 0x13, Q => 0x14, R => 0x15,
+        S => 0x16, T => 0x17, U => 0x18, V => 0x19, W => 0x1A, X => 0x1B,
+        Y => 0x1C, Z => 0x1D,
+        Num1 => 0x1E, Num2 => 0x1F, Num3 => 0x20, Num4 => 0x21, Num5 => 0x22,
+        Num6 => 0x23, Num7 => 0x24, Num8 => 0x25, Num9 => 0x26, Num0 => 0x27,
+        Return => 0x28,
+        Escape => 0x29,
+        Backspace => 0x2A,
+        Tab => 0x2B,
+        Space => 0x2C,
+        Minus => 0x2D,
+        Equals => 0x2E,
+        LeftBracket => 0x2F,
+        RightBracket => 0x30,
+        Backslash => 0x31,
+        Semicolon => 0x33,
+        Apostrophe => 0x34,
+        Grave => 0x35,
+        Comma => 0x36,
+        Period => 0x37,
+        Slash => 0x38,
+        CapsLock => 0x39,
+        F1 => 0x3A, F2 => 0x3B, F3 => 0x3C, F4 => 0x3D, F5 => 0x3E, F6 => 0x3F,
+        F7 => 0x40, F8 => 0x41, F9 => 0x42, F10 => 0x43, F11 => 0x44, F12 => 0x45,
+        PrintScreen => 0x46,
+        ScrollLock => 0x47,
+        Pause => 0x48,
+        Insert => 0x49,
+        Home => 0x4A,
+        PageUp => 0x4B,
+        Delete => 0x4C,
+        End => 0x4D,
+        PageDown => 0x4E,
+        Right => 0x4F,
+        Left => 0x50,
+        Down => 0x51,
+        Up => 0x52,
+        NumLockClear => 0x53,
+        KpDivide => 0x54,
+        KpMultiply => 0x55,
+        KpMinus => 0x56,
+        KpPlus => 0x57,
+        KpEnter => 0x58,
+        Kp1 => 0x59, Kp2 => 0x5A, Kp3 => 0x5B, Kp4 => 0x5C, Kp5 => 0x5D,
+        Kp6 => 0x5E, Kp7 => 0x5F, Kp8 => 0x60, Kp9 => 0x61, Kp0 => 0x62,
+        KpPeriod => 0x63,
+        Application => 0x65,
+        // The modifiers, which a report carries as bits rather than in a key
+        // slot. Their order here is the order of those bits.
+        LCtrl => 0xE0,
+        LShift => 0xE1,
+        LAlt => 0xE2,
+        LGui => 0xE3,
+        RCtrl => 0xE4,
+        RShift => 0xE5,
+        RAlt => 0xE6,
+        RGui => 0xE7,
+        _ => return None,
+    })
 }
 
 /// Map an SDL scancode to XT Set 1: whether it needs the `E0` prefix, and the

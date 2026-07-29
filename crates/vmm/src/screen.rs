@@ -113,7 +113,7 @@ impl Screen {
 /// Returns when the user closes it; the machine watches [`Screen::quit`].
 pub fn run(
     screen: Arc<Screen>,
-    keys: Sender<u8>,
+    keys: Sender<beemu_host_ui::InputEvent>,
     frame_interval: std::time::Duration,
 ) {
     use beemu_host_ui::{Display, InputEvent};
@@ -139,10 +139,11 @@ pub fn run(
                     screen.quit.store(true, Ordering::Relaxed);
                     return;
                 }
-                InputEvent::Scancode(sc) => {
-                    // The machine's keyboard controller belongs to the other
-                    // thread; hand the code over rather than reaching for it.
-                    if keys.send(sc).is_err() {
+                // Every other kind is input, and the devices that take it
+                // belong to the thread running the machine. Hand it over
+                // rather than reaching for them.
+                other => {
+                    if keys.send(other).is_err() {
                         return; // the machine has stopped
                     }
                 }
@@ -172,10 +173,36 @@ pub fn run(
     }
 }
 
-/// Drain keystrokes the window has sent, on the side that owns the keyboard.
-pub fn deliver_keys(rx: &Receiver<u8>, kbc: &std::rc::Rc<std::cell::RefCell<beemu_devices::kbc::Kbc8042>>) {
-    while let Ok(sc) = rx.try_recv() {
-        kbc.borrow_mut().push_scancode(sc);
+/// Drain the input the window has sent, on the side that owns the devices.
+///
+/// Which device gets a keystroke depends on whether a driver has configured
+/// the USB one. Both are fitted and the host produces both forms of every key,
+/// but only one may be given it — delivering to both types everything twice.
+/// USB is where input is meant to arrive; the 8042 is what answers in the
+/// window before a driver has loaded, exactly as on real hardware.
+pub fn deliver_input(
+    rx: &Receiver<beemu_host_ui::InputEvent>,
+    kbc: &std::rc::Rc<std::cell::RefCell<beemu_devices::kbc::Kbc8042>>,
+    usb: &std::rc::Rc<std::cell::RefCell<beemu_devices::xhci::Xhci>>,
+) {
+    use beemu_host_ui::InputEvent;
+    let on_usb = usb.borrow().configured();
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            InputEvent::Scancode(sc) if !on_usb => kbc.borrow_mut().push_scancode(sc),
+            InputEvent::Scancode(_) => {}
+            InputEvent::KeyboardReport { modifiers, keys } if on_usb => {
+                let held: Vec<u8> = keys.iter().copied().filter(|&k| k != 0).collect();
+                usb.borrow_mut().keyboard().push_keyboard(modifiers, &held);
+            }
+            InputEvent::KeyboardReport { .. } => {}
+            InputEvent::MouseMove { dx, dy } => {
+                usb.borrow_mut().mouse().push_mouse_move(dx, dy)
+            }
+            InputEvent::MouseButtons(b) => usb.borrow_mut().mouse().push_mouse_buttons(b),
+            InputEvent::MouseWheel(w) => usb.borrow_mut().mouse().push_mouse_wheel(w),
+            InputEvent::Quit => {}
+        }
     }
 }
 

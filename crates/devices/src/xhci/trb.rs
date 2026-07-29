@@ -116,9 +116,22 @@ impl Trb {
         self.status = (self.status & !0x1_FFFF) | (len & 0x1_FFFF);
     }
 
-    /// Interrupt On Completion: raise an interrupt when this one is done.
+    /// Interrupt On Completion: report this one when it finishes.
+    ///
+    /// A successful transfer is reported only when software asked for it.
+    /// Reporting every block instead puts events on the ring that the driver
+    /// has no record of having asked for — it says as much ("Success on ctrl
+    /// data TRB without IOC set?") and then loses track of the completions it
+    /// *was* waiting for.
     pub fn interrupt_on_completion(&self) -> bool {
         self.control & (1 << 5) != 0
+    }
+
+    /// Interrupt On Short Packet: report even without the bit above when the
+    /// device returned less than was asked for, which is how a host learns a
+    /// descriptor was shorter than the room it offered.
+    pub fn interrupt_on_short(&self) -> bool {
+        self.control & (1 << 2) != 0
     }
 
     /// Immediate Data: the parameter field *is* the payload rather than a
