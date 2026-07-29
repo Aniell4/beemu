@@ -1,5 +1,9 @@
 //! beemu library: re-exports the BIOS services module for integration tests.
 
+/// What a machine is made of, as a value rather than a pile of environment
+/// variables — the definition a manager edits.
+pub mod config;
+
 pub mod bios;
 
 /// The guest's firmware: real 16-bit x86 code the guest executes, and the
