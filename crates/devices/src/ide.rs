@@ -189,8 +189,13 @@ enum Transfer {
 
 /// IDE/ATA disk controller with a backing disk image.
 pub struct IdeController {
-    /// Disk image (raw 512-byte sectors).
-    disk: Vec<u8>,
+    /// What the drive is backed by.
+    ///
+    /// Behind a trait rather than a buffer of bytes: a disk the guest believes
+    /// is a hundred gigabytes was a hundred gigabytes of this process's memory,
+    /// and nothing written to it outlived the run. An install needs both of
+    /// those to be untrue. See [`crate::disk`].
+    disk: Box<dyn crate::disk::Disk>,
     /// Task-file registers as the guest last wrote them.
     features: TaskFileReg,
     sector_count: TaskFileReg,
@@ -242,8 +247,16 @@ pub struct IdeController {
 }
 
 impl IdeController {
-    /// Create a primary IDE controller (base 0x1F0) with a disk image.
+    /// Create a primary IDE controller (base 0x1F0) with a disk image held in
+    /// memory. Convenient for tests and for a machine meant to leave nothing
+    /// behind; see [`Self::with_disk`] for one that persists.
     pub fn primary(disk: Vec<u8>) -> Self {
+        Self::with_disk(Box::new(crate::disk::MemoryDisk::from_bytes(disk)))
+    }
+
+    /// Create a primary IDE controller backed by whatever the caller has —
+    /// an image on the host, which is what an installed system needs.
+    pub fn with_disk(disk: Box<dyn crate::disk::Disk>) -> Self {
         Self {
             disk,
             features: TaskFileReg::default(),
@@ -307,7 +320,7 @@ impl IdeController {
     }
 
     fn disk_sectors(&self) -> u64 {
-        (self.disk.len() / SECTOR_SIZE) as u64
+        self.disk.sectors()
     }
 
     /// Whether the drive the host has selected is the one that exists.
@@ -379,20 +392,25 @@ impl IdeController {
 
     /// Load the sector at `xfer_lba` into the buffer and offer it to the host.
     fn begin_read_block(&mut self) {
-        let off = self.xfer_lba as usize * SECTOR_SIZE;
-        if off + SECTOR_SIZE > self.disk.len() {
+        if self.xfer_lba >= self.disk.sectors() {
             let lba = self.xfer_lba;
             self.report_lba(lba);
             self.abort(ERR_IDNF);
             return;
         }
-        let block = self.disk[off..off + SECTOR_SIZE].to_vec();
+        let mut block = vec![0u8; SECTOR_SIZE];
+        if self.disk.read(self.xfer_lba, &mut block).is_err() {
+            let lba = self.xfer_lba;
+            self.report_lba(lba);
+            self.abort(ERR_IDNF);
+            return;
+        }
         self.stage_to_host(block);
     }
 
     /// Accept the next block from the host.
     fn begin_write_block(&mut self) {
-        if (self.xfer_lba as usize + 1) * SECTOR_SIZE > self.disk.len() {
+        if self.xfer_lba >= self.disk.sectors() {
             let lba = self.xfer_lba;
             self.report_lba(lba);
             self.abort(ERR_IDNF);
@@ -659,8 +677,13 @@ impl IdeController {
     }
 
     /// Number of CD logical blocks on the medium.
+    ///
+    /// An optical block is four times a disk sector, and the backing store
+    /// counts in sectors — so this is a conversion, not a rename. Getting it
+    /// wrong reports a disc four times its real length, and a filesystem
+    /// driver reading the end of it finds nothing there.
     fn cd_blocks(&self) -> u32 {
-        (self.disk.len() / CD_BLOCK_SIZE) as u32
+        (self.disk.sectors() / (CD_BLOCK_SIZE / SECTOR_SIZE) as u64) as u32
     }
 
     /// Execute a SCSI command descriptor block.
@@ -718,9 +741,12 @@ impl IdeController {
                     self.packet_error(SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE);
                     return;
                 }
-                let start = lba * CD_BLOCK_SIZE;
+                // Optical blocks are four disk sectors each; the backing store
+                // speaks in sectors.
+                let per_block = (CD_BLOCK_SIZE / SECTOR_SIZE) as u64;
                 let len = count * CD_BLOCK_SIZE;
-                let data = self.disk[start..start + len].to_vec();
+                let mut data = vec![0u8; len];
+                let _ = self.disk.read(lba as u64 * per_block, &mut data);
                 self.packet_data(data, len);
             }
             SCSI_READ_TOC => {
@@ -1071,9 +1097,11 @@ impl IdeController {
         }
         if !to_host {
             // A finished data-out block is a sector to commit.
-            let off = self.xfer_lba as usize * SECTOR_SIZE;
-            if off + SECTOR_SIZE <= self.disk.len() {
-                self.disk[off..off + SECTOR_SIZE].copy_from_slice(&self.xfer);
+            if self.xfer_lba < self.disk.sectors() {
+                let lba = self.xfer_lba;
+                let data = std::mem::take(&mut self.xfer);
+                let _ = self.disk.write(lba, &data);
+                self.xfer = data;
             }
         }
         self.finish_block(to_host);
