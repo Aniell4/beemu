@@ -17,6 +17,12 @@ use std::io;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::Command;
 
+/// The address the host takes on the guest's link, and the network the two
+/// share. Deliberately not one of the ranges a home router hands out, so the
+/// guest's link cannot collide with the real one this host is on.
+pub const HOST_CIDR: &str = "172.20.0.1/24";
+pub const GUEST_NET: &str = "172.20.0.0/24";
+
 /// `TUNSETIFF`, from `linux/if_tun.h`.
 const TUNSETIFF: libc::c_ulong = 0x4004_54CA;
 const IFF_TAP: i16 = 0x0002;
@@ -51,7 +57,87 @@ impl Tap {
             Err(e) => return Err(e),
         };
         tap.ensure_up();
+        tap.ensure_address();
+        tap.ensure_route_outward();
         Ok(tap)
+    }
+
+    /// Give the host end an address on the guest's link, if it has none.
+    /// Without one the two ends are wired together but have nothing to say.
+    fn ensure_address(&self) {
+        if has_address(&self.name) {
+            return;
+        }
+        let args = ["addr", "add", HOST_CIDR, "dev", &self.name];
+        if run("ip", &args, false) || run("ip", &args, true) {
+            println!("beemu: gave {} the address {HOST_CIDR}", self.name);
+            return;
+        }
+        println!(
+            "beemu: {0} has no address, and adding one needs a password.\n\
+             beemu: THE GUEST WILL REACH NOTHING. To fix it, once:\n\
+             \x20   sudo ip addr add {HOST_CIDR} dev {0}",
+            self.name
+        );
+    }
+
+    /// Let the guest reach past this host.
+    ///
+    /// Two things are needed and neither is beemu's to assume: the host has to
+    /// be willing to forward, and the guest's addresses have to be translated
+    /// on the way out, since nothing beyond this machine has a route back to
+    /// them. The rule is scoped to the guest's own network and is checked
+    /// before it is added, so running beemu repeatedly does not stack up
+    /// copies of it.
+    fn ensure_route_outward(&self) {
+        if !run("sysctl", &["-wq", "net.ipv4.ip_forward=1"], false)
+            && !run("sysctl", &["-wq", "net.ipv4.ip_forward=1"], true)
+        {
+            println!("beemu: could not enable IP forwarding; the guest will not reach past this host");
+        }
+
+        let rule = |verb: &str| {
+            vec![
+                "-t".to_string(),
+                "nat".to_string(),
+                verb.to_string(),
+                "POSTROUTING".to_string(),
+                "-s".to_string(),
+                GUEST_NET.to_string(),
+                "!".to_string(),
+                "-o".to_string(),
+                self.name.clone(),
+                "-j".to_string(),
+                "MASQUERADE".to_string(),
+            ]
+        };
+
+        // `-C` asks whether the rule is already there. It is both the check
+        // and the guard against adding a second copy every run.
+        let present = rule("-C");
+        if run("iptables", &present, false) || run("iptables", &present, true) {
+            return;
+        }
+
+        let add = rule("-A");
+        if run("iptables", &add, false) || run("iptables", &add, true) {
+            println!("beemu: added NAT so {GUEST_NET} can reach the outside");
+            println!(
+                "beemu:   undo with: sudo iptables -t nat -D POSTROUTING \
+                 -s {GUEST_NET} ! -o {} -j MASQUERADE",
+                self.name
+            );
+            return;
+        }
+
+        println!(
+            "beemu: the guest can reach this host but not past it, because \
+             adding a NAT rule needs a password.\n\
+             beemu: to give it the outside world, once:\n\
+             \x20   sudo iptables -t nat -A POSTROUTING -s {GUEST_NET} \
+             ! -o {} -j MASQUERADE",
+            self.name
+        );
     }
 
     /// Bring the host end up if it is not already.
@@ -241,9 +327,20 @@ fn create(name: &str) -> io::Result<()> {
     )))
 }
 
+/// Whether the interface has an address of its own yet.
+fn has_address(name: &str) -> bool {
+    Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "dev", name])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| !o.stdout.is_empty())
+}
+
 /// Run a command, quietly, and say whether it succeeded. With `sudo`, only
 /// non-interactively: `-n` fails rather than asking for a password.
-fn run(program: &str, args: &[&str], with_sudo: bool) -> bool {
+fn run<S: AsRef<std::ffi::OsStr>>(program: &str, args: &[S], with_sudo: bool) -> bool {
     let mut cmd = if with_sudo {
         let mut c = Command::new("sudo");
         c.arg("-n").arg(program);
