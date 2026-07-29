@@ -2079,9 +2079,24 @@ fn run_on_hardware(
         exits_seen = exits_now;
 
         if let Some(text) = &keys_text {
-            if idle_rounds >= KEYS_IDLE_ROUNDS && keys_sent < KEYS_MAX {
+            // Settling is the signal, and a deadline is the backstop.
+            //
+            // "Idle" only ever meant "has stopped touching devices", which an
+            // installed system never quite does: sshd, crond and acpid keep a
+            // trickle going for ever, so a machine sitting at a login prompt
+            // waiting to be typed at looked busy and was never typed at. The
+            // deadline makes the harness deterministic on any guest rather
+            // than only on the quiet ones.
+            const KEYS_DEADLINE: Duration = Duration::from_secs(75);
+            let settled = idle_rounds >= KEYS_IDLE_ROUNDS;
+            let overdue = keys_sent == 0 && start.elapsed() >= KEYS_DEADLINE;
+            if (settled || overdue) && keys_sent < KEYS_MAX {
                 keys_sent += 1;
-                println!("beemu: guest idle — typing {} keystrokes", text.chars().count());
+                println!(
+                    "beemu: {} — typing {} keystrokes",
+                    if settled { "guest idle" } else { "waited long enough" },
+                    text.chars().count()
+                );
                 type_text(&kbc, text);
                 idle_rounds = 0;
             }
