@@ -195,6 +195,18 @@ impl MemoryDisk {
             bytes: vec![0; (sectors * SECTOR) as usize],
         }
     }
+
+    /// Wrap bytes that are already in hand — an optical image read from a
+    /// file, which is read in its entirety anyway and never written.
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self { bytes }
+    }
+
+    /// The bytes themselves, for a caller that has to look at the image
+    /// rather than read it a sector at a time — parsing a boot record, say.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 impl Disk for MemoryDisk {
