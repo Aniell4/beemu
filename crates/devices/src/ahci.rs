@@ -107,7 +107,26 @@ const SIG_SATA_DISK: u32 = 0x0000_0101;
 
 /// `PxSSTS`: device present and communication established, at generation one,
 /// and the interface active rather than asleep.
-const SSTS_PRESENT: u32 = 0x3 | (0x1 << 4) | (0x1 << 8);
+const SSTS_PRESENT: u32 = SSTS_DET_ESTABLISHED | (0x1 << 4) | (0x1 << 8);
+
+/// `PxSSTS` device detection, in the low four bits.
+const SSTS_DET_NONE: u32 = 0;
+/// Something is there but the link has not been established — what a port
+/// looks like while software is holding it in reset.
+const SSTS_DET_PRESENT: u32 = 1;
+const SSTS_DET_ESTABLISHED: u32 = 3;
+
+/// `PxSCTL` device detection, which is software's side of the same
+/// conversation: what it wants the link to do.
+const SCTL_DET: u32 = 0xF;
+/// Begin initialisation — hold the link in reset until this goes back to zero.
+const SCTL_DET_INIT: u32 = 1;
+/// Take the interface down and leave it down.
+const SCTL_DET_DISABLE: u32 = 4;
+
+/// `PxSERR` diagnostics: the link changed, which is what a completed reset
+/// looks like from software's side. It clears it by writing it back.
+const SERR_DIAG_EXCHANGE: u32 = 1 << 26;
 
 /// How many slots a port's command list has. Thirty-two is the maximum and
 /// what every real controller reports.
@@ -139,12 +158,30 @@ struct Port {
     sact: u32,
     ci: u32,
     tfd: u32,
+    /// What software last asked the link to do. Read back as written, because
+    /// that is how software checks the controller heard it: libata writes this
+    /// and reads it again, and a register that always answers zero makes it
+    /// report "failed to resume link" for a link that is perfectly fine.
+    sctl: u32,
+    /// What the link is actually doing, which follows from the above rather
+    /// than being fixed.
+    ssts: u32,
     disk: Option<Box<dyn Disk>>,
 }
 
 impl Port {
     fn new(disk: Option<Box<dyn Disk>>) -> Self {
+        // A port comes up with its link already established if something is on
+        // it. There is no wire to negotiate over, and a driver that finds a
+        // device present can get on with it.
+        let ssts = if disk.is_some() {
+            SSTS_PRESENT
+        } else {
+            SSTS_DET_NONE
+        };
         Self {
+            ssts,
+            sctl: 0,
             clb: 0,
             fb: 0,
             is: 0,
@@ -495,13 +532,8 @@ impl Ahci {
                     0xFFFF_FFFF
                 }
             }
-            P_SSTS => {
-                if p.present() {
-                    SSTS_PRESENT
-                } else {
-                    0
-                }
-            }
+            P_SSTS => p.ssts,
+            P_SCTL => p.sctl,
             P_SERR => p.serr,
             P_SACT => p.sact,
             P_CI => p.ci,
@@ -542,7 +574,29 @@ impl Ahci {
             }
             P_SERR => p.serr &= !v,
             P_SACT => p.sact |= v,
-            P_SCTL => {}
+            // Software drives the link through this: it asks for a reset, sees
+            // the link go down, then releases it and waits for it to come back
+            // up. Answering nothing at all leaves it waiting through every
+            // timeout it has before deciding to carry on anyway.
+            P_SCTL => {
+                p.sctl = v;
+                p.ssts = match (v & SCTL_DET, p.present()) {
+                    // Held in reset: something is there, but nothing is
+                    // talking to it.
+                    (SCTL_DET_INIT, true) => SSTS_DET_PRESENT,
+                    (SCTL_DET_INIT, false) | (SCTL_DET_DISABLE, _) => SSTS_DET_NONE,
+                    // Released, or never asked for: the link is up as fast as
+                    // there is anything to bring up, since there is no wire.
+                    (_, true) => {
+                        // The link changed, which software is told about here
+                        // and acknowledges by writing it back. Reporting a
+                        // reset that left no trace makes it doubt the reset.
+                        p.serr |= SERR_DIAG_EXCHANGE;
+                        SSTS_PRESENT
+                    }
+                    (_, false) => SSTS_DET_NONE,
+                };
+            }
             P_CI => {
                 p.ci |= v;
                 if v != 0 {
@@ -717,6 +771,60 @@ mod tests {
         c.mmio_write(port0(P_CMD), 4, 0);
         let cmd = c.mmio_read(port0(P_CMD), 4) as u32;
         assert_eq!(cmd & CMD_LIST_RUNNING, 0, "and they stop when it stops");
+    }
+
+    /// Software resets a link by asking for it, watching it go down, then
+    /// releasing it and watching it come back. Every step has to be visible,
+    /// including the register reading back what was written — libata writes
+    /// this and reads it again, and a register that always answers zero has
+    /// it report "failed to resume link" for a link that is perfectly fine.
+    #[test]
+    fn the_link_can_be_reset_and_says_so_at_every_step() {
+        let mut c = controller();
+        assert_eq!(
+            c.mmio_read(port0(P_SSTS), 4) as u32 & 0xF,
+            SSTS_DET_ESTABLISHED,
+            "up to begin with"
+        );
+
+        // Hold it in reset: the device is still there, the link is not.
+        c.mmio_write(port0(P_SCTL), 4, u64::from(SCTL_DET_INIT));
+        assert_eq!(
+            c.mmio_read(port0(P_SCTL), 4) as u32 & SCTL_DET,
+            SCTL_DET_INIT,
+            "read back as written"
+        );
+        assert_eq!(
+            c.mmio_read(port0(P_SSTS), 4) as u32 & 0xF,
+            SSTS_DET_PRESENT,
+            "present, not communicating"
+        );
+
+        // Release it.
+        c.mmio_write(port0(P_SCTL), 4, 0);
+        assert_eq!(
+            c.mmio_read(port0(P_SSTS), 4) as u32 & 0xF,
+            SSTS_DET_ESTABLISHED,
+            "and it comes back"
+        );
+        assert_ne!(
+            c.mmio_read(port0(P_SERR), 4) as u32 & SERR_DIAG_EXCHANGE,
+            0,
+            "with the change recorded, so the reset left a trace"
+        );
+
+        // Which software acknowledges by writing it back.
+        c.mmio_write(port0(P_SERR), 4, u64::from(SERR_DIAG_EXCHANGE));
+        assert_eq!(c.mmio_read(port0(P_SERR), 4) as u32 & SERR_DIAG_EXCHANGE, 0);
+    }
+
+    /// Disabling the interface takes the link down and leaves it down — an
+    /// empty port must not come back as a disk.
+    #[test]
+    fn disabling_the_interface_keeps_the_link_down() {
+        let mut c = controller();
+        c.mmio_write(port0(P_SCTL), 4, u64::from(SCTL_DET_DISABLE));
+        assert_eq!(c.mmio_read(port0(P_SSTS), 4) as u32 & 0xF, SSTS_DET_NONE);
     }
 
     /// Set a port up the way a driver does, and issue one command.
