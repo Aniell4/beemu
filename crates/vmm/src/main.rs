@@ -53,6 +53,28 @@ fn read_prefix(path: &str, n: usize) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// The disk on the SATA controller, if one was asked for.
+fn sata_disk() -> Option<Box<dyn beemu_devices::disk::Disk>> {
+    use beemu_devices::disk::{Disk, SparseImage, SECTOR};
+    let path = env::var("BEEMU_SATA").ok()?;
+    let gib: u64 = env::var("BEEMU_SATA_GIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_DISK_GIB);
+    match SparseImage::open(std::path::Path::new(&path), gib * 1024 * 1024 * 1024 / SECTOR) {
+        Ok(image) => {
+            let have = image.sectors() * SECTOR / (1024 * 1024 * 1024);
+            let used = image.allocated_bytes().unwrap_or(0) / (1024 * 1024);
+            println!("beemu: sata {path} ({have} GiB, {used} MiB in use)");
+            Some(Box::new(image))
+        }
+        Err(e) => {
+            eprintln!("beemu: cannot open the SATA image {path}: {e}");
+            None
+        }
+    }
+}
+
 /// The machine's hard disk, on the secondary IDE channel.
 ///
 /// `BEEMU_DISK` names the image; without it the machine has no hard disk at
@@ -611,6 +633,25 @@ fn main() {
         0x3F6,
         1,
         Rc::new(RefCell::new(beemu_devices::ide::IdeControlPort::new(ide.clone()))),
+    );
+
+    // The SATA controller, which is what a machine of this decade has and
+    // what Windows' installer looks for. `BEEMU_SATA` names an image for it;
+    // the IDE channels below stay fitted, because the firmware boots through
+    // them and a chipset with both is an ordinary thing.
+    let sata = sata_disk();
+    let ahci = Rc::new(RefCell::new(
+        // Bus 0, device 5, function 0.
+        beemu_devices::ahci::Ahci::new(5 << 11, vec![sata])
+            .with_irq(pic.clone(), beemu_devices::ahci::DEFAULT_IRQ),
+    ));
+    pci_hb
+        .borrow_mut()
+        .register(Box::new(beemu_devices::ahci::AhciPci(ahci.clone())));
+    bus.register_mmio(
+        beemu_devices::ahci::DEFAULT_BAR,
+        beemu_devices::ahci::BAR_LEN,
+        ahci.clone(),
     );
 
     // The secondary channel, carrying a hard disk that outlives the run.

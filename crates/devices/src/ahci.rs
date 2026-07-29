@@ -1,0 +1,868 @@
+//! A SATA controller, in AHCI mode.
+//!
+//! # Why, when the IDE controller already works
+//!
+//! It does, and an operating system installs onto it. But a machine built in
+//! this decade does not have a parallel ATA controller, and this one is not
+//! supposed to read as a virtual machine — the same reason the input devices
+//! are USB rather than PS/2. Windows' installer expects `storahci`, which is
+//! the driver it ships and the one it looks for; Linux binds `ahci` to the
+//! same class code without being told anything.
+//!
+//! It is also faster by construction. IDE moves a sector by having the
+//! processor read it a word at a time out of a port, which under hardware
+//! virtualisation is an exit per word. Here the driver describes where the
+//! data goes in a table in its own memory and rings a doorbell; the transfer
+//! is one pass over guest memory and the only thing that traps is the
+//! doorbell. That is the same arrangement as the network card's rings and the
+//! framebuffer, for the same reason.
+//!
+//! # Shape
+//!
+//! One register window. The first 0x100 bytes are the host bus adapter's own
+//! registers — what it can do, which ports exist, which of them are asking for
+//! attention. After that, 0x80 bytes per port.
+//!
+//! Everything else is in guest memory: a *command list* of thirty-two slots
+//! per port, each naming a *command table* that holds the ATA command and a
+//! scatter-gather list of where the data belongs. The driver sets a bit in
+//! `PxCI` to say a slot is ready, and clearing that bit is how the controller
+//! says it is done.
+
+use crate::disk::{Disk, SECTOR};
+use crate::pci::PciDevice;
+use beemu_mem::{Bus, Mmio};
+
+/// PCI identity. `010601` is a mass-storage controller, SATA, AHCI — the
+/// class code is what both Linux and Windows dispatch on.
+const CLASS_AHCI: u32 = 0x0106_0100;
+const VENDOR: u32 = 0x8086;
+const DEVICE: u32 = 0x2922;
+
+pub const DEFAULT_BAR: u64 = 0xFE90_0000;
+pub const BAR_LEN: u64 = 0x2000;
+pub const DEFAULT_IRQ: u8 = 9;
+
+/// Host registers.
+const REG_CAP: u64 = 0x00;
+const REG_GHC: u64 = 0x04;
+const REG_IS: u64 = 0x08;
+const REG_PI: u64 = 0x0C;
+const REG_VS: u64 = 0x10;
+const REG_CAP2: u64 = 0x24;
+
+/// Where the per-port registers begin, and how far apart they are.
+const PORT_BASE: u64 = 0x100;
+const PORT_STRIDE: u64 = 0x80;
+
+/// Port registers, as offsets from a port's own base.
+const P_CLB: u64 = 0x00;
+const P_CLBU: u64 = 0x04;
+const P_FB: u64 = 0x08;
+const P_FBU: u64 = 0x0C;
+const P_IS: u64 = 0x10;
+const P_IE: u64 = 0x14;
+const P_CMD: u64 = 0x18;
+const P_TFD: u64 = 0x20;
+const P_SIG: u64 = 0x24;
+const P_SSTS: u64 = 0x28;
+const P_SCTL: u64 = 0x2C;
+const P_SERR: u64 = 0x30;
+const P_SACT: u64 = 0x34;
+const P_CI: u64 = 0x38;
+
+/// `GHC` bits.
+const GHC_RESET: u32 = 1 << 0;
+const GHC_INTERRUPT_ENABLE: u32 = 1 << 1;
+const GHC_AHCI_ENABLE: u32 = 1 << 31;
+
+/// `PxCMD` bits.
+const CMD_START: u32 = 1 << 0;
+const CMD_FIS_RECEIVE_ENABLE: u32 = 1 << 4;
+const CMD_FIS_RECEIVE_RUNNING: u32 = 1 << 14;
+const CMD_LIST_RUNNING: u32 = 1 << 15;
+
+/// `PxIS` / `PxIE`: the only cause raised here is "a register FIS arrived",
+/// which is what completing a command produces.
+const INT_D2H_REGISTER_FIS: u32 = 1 << 0;
+
+/// `PxTFD` status bits, which are the ATA status register.
+/// Never set: a command here completes within the register write that issued
+/// it, so there is no window in which the drive is working and software could
+/// observe it. Kept named because a driver polls for its absence, and the
+/// reason it is always absent is worth stating.
+#[allow(dead_code)]
+const ATA_BUSY: u32 = 1 << 7;
+const ATA_READY: u32 = 1 << 6;
+/// Likewise never set: data moves through the descriptors rather than a data
+/// register, so there is nothing for software to be asked to transfer.
+#[allow(dead_code)]
+const ATA_DRQ: u32 = 1 << 3;
+const ATA_ERR: u32 = 1 << 0;
+
+/// The signature a plain SATA disk reports. A driver reads this to learn what
+/// is on the port; an optical drive answers `0xEB140101` instead and is driven
+/// completely differently.
+const SIG_SATA_DISK: u32 = 0x0000_0101;
+
+/// `PxSSTS`: device present and communication established, at generation one,
+/// and the interface active rather than asleep.
+const SSTS_PRESENT: u32 = 0x3 | (0x1 << 4) | (0x1 << 8);
+
+/// How many slots a port's command list has. Thirty-two is the maximum and
+/// what every real controller reports.
+const COMMAND_SLOTS: u32 = 32;
+
+/// ATA commands this controller answers.
+const ATA_READ_DMA_EXT: u8 = 0x25;
+const ATA_WRITE_DMA_EXT: u8 = 0x35;
+const ATA_READ_DMA: u8 = 0xC8;
+const ATA_WRITE_DMA: u8 = 0xCA;
+const ATA_IDENTIFY: u8 = 0xEC;
+const ATA_FLUSH_CACHE: u8 = 0xE7;
+const ATA_FLUSH_CACHE_EXT: u8 = 0xEA;
+const ATA_SET_FEATURES: u8 = 0xEF;
+const ATA_VERIFY_EXT: u8 = 0x42;
+
+/// The largest transfer one command may ask for, as a guard on descriptors the
+/// guest writes. Well past what any driver issues in one go.
+const MAX_TRANSFER: usize = 8 * 1024 * 1024;
+
+/// One port, and the disk on it.
+struct Port {
+    clb: u64,
+    fb: u64,
+    is: u32,
+    ie: u32,
+    cmd: u32,
+    serr: u32,
+    sact: u32,
+    ci: u32,
+    tfd: u32,
+    disk: Option<Box<dyn Disk>>,
+}
+
+impl Port {
+    fn new(disk: Option<Box<dyn Disk>>) -> Self {
+        Self {
+            clb: 0,
+            fb: 0,
+            is: 0,
+            ie: 0,
+            cmd: 0,
+            serr: 0,
+            sact: 0,
+            ci: 0,
+            // Ready, not busy: a driver waits for exactly this before it will
+            // issue anything.
+            tfd: ATA_READY,
+            disk,
+        }
+    }
+
+    fn present(&self) -> bool {
+        self.disk.is_some()
+    }
+}
+
+pub struct Ahci {
+    bdf: u32,
+    config: [u32; 64],
+    sizing: bool,
+    ghc: u32,
+    is: u32,
+    ports: Vec<Port>,
+    pic: Option<std::rc::Rc<std::cell::RefCell<crate::pic::Pic>>>,
+    irq: u8,
+    /// Commands rung but not yet run: a register write has no bus to walk the
+    /// descriptors with, so it records which port was poked. Same arrangement
+    /// as the network card's doorbell.
+    pending: Vec<usize>,
+}
+
+impl Ahci {
+    pub fn new(bdf: u32, disks: Vec<Option<Box<dyn Disk>>>) -> Self {
+        let mut config = [0u32; 64];
+        config[0] = VENDOR | (DEVICE << 16);
+        config[1] = 0x0000_0006; // memory space, bus master
+        config[2] = CLASS_AHCI;
+        // BAR5 is where AHCI puts its window, and a driver looks there and
+        // nowhere else.
+        config[9] = DEFAULT_BAR as u32;
+        config[15] = u32::from(DEFAULT_IRQ) | (1 << 8);
+
+        Self {
+            bdf,
+            config,
+            sizing: false,
+            ghc: 0,
+            is: 0,
+            ports: disks.into_iter().map(Port::new).collect(),
+            pic: None,
+            irq: DEFAULT_IRQ,
+            pending: Vec::new(),
+        }
+    }
+
+    pub fn with_irq(
+        mut self,
+        pic: std::rc::Rc<std::cell::RefCell<crate::pic::Pic>>,
+        irq: u8,
+    ) -> Self {
+        self.pic = Some(pic);
+        self.irq = irq;
+        self.config[15] = u32::from(irq) | (1 << 8);
+        self
+    }
+
+    /// Which ports have something on them, as `PI` reports it.
+    fn implemented(&self) -> u32 {
+        let mut m = 0;
+        for (i, p) in self.ports.iter().enumerate() {
+            if p.present() {
+                m |= 1 << i;
+            }
+        }
+        m
+    }
+
+    /// Whether the machine has anything to do.
+    pub fn wants_service(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Run the commands whose doorbells have been rung.
+    pub fn service(&mut self, bus: &mut dyn Bus) {
+        for port in std::mem::take(&mut self.pending) {
+            self.run_port(bus, port);
+        }
+    }
+
+    /// Work every issued slot on a port.
+    fn run_port(&mut self, bus: &mut dyn Bus, port: usize) {
+        let Some(p) = self.ports.get(port) else { return };
+        // Nothing runs until the driver has started the port and given the
+        // controller somewhere to put the answers.
+        if p.cmd & CMD_START == 0 || p.clb == 0 {
+            return;
+        }
+        for slot in 0..COMMAND_SLOTS {
+            if self.ports[port].ci & (1 << slot) == 0 {
+                continue;
+            }
+            self.run_slot(bus, port, slot);
+            // Clearing the bit is how the controller says the slot is free
+            // again; a driver polls exactly this to know its command finished.
+            self.ports[port].ci &= !(1 << slot);
+        }
+        self.complete(bus, port);
+    }
+
+    /// Execute one command slot.
+    fn run_slot(&mut self, bus: &mut dyn Bus, port: usize, slot: u32) {
+        let header = self.ports[port].clb + u64::from(slot) * 32;
+        let dw0 = bus.read32(header);
+        let prdt_len = (dw0 >> 16) as usize;
+        let table = u64::from(bus.read32(header + 8)) | (u64::from(bus.read32(header + 12)) << 32);
+        if table == 0 {
+            return;
+        }
+
+        // The command FIS sits at the front of the table. Byte 2 is the ATA
+        // command, and the address is spread across three registers plus their
+        // "expanded" halves, which is how 48-bit addressing was bolted on.
+        let command = bus.read8(table + 2);
+        let lba = u64::from(bus.read8(table + 4))
+            | (u64::from(bus.read8(table + 5)) << 8)
+            | (u64::from(bus.read8(table + 6)) << 16)
+            | (u64::from(bus.read8(table + 8)) << 24)
+            | (u64::from(bus.read8(table + 9)) << 32)
+            | (u64::from(bus.read8(table + 10)) << 40);
+        let count = u64::from(bus.read8(table + 12)) | (u64::from(bus.read8(table + 13)) << 8);
+        // A count of zero means the maximum, which for the 48-bit commands is
+        // sixty-five thousand sectors — not "do nothing".
+        let count = if count == 0 { 65536 } else { count };
+
+        // The scatter-gather list follows the command, at a fixed offset.
+        let prdt = table + 0x80;
+
+        let bytes = match command {
+            ATA_IDENTIFY => {
+                let id = self.identify(port);
+                self.scatter(bus, prdt, prdt_len, &id)
+            }
+            ATA_READ_DMA | ATA_READ_DMA_EXT => {
+                let len = (count as usize).saturating_mul(SECTOR as usize);
+                if len > MAX_TRANSFER {
+                    self.fail(port);
+                    return;
+                }
+                let mut buf = vec![0u8; len];
+                let Some(disk) = self.ports[port].disk.as_mut() else {
+                    self.fail(port);
+                    return;
+                };
+                if disk.read(lba, &mut buf).is_err() {
+                    self.fail(port);
+                    return;
+                }
+                self.scatter(bus, prdt, prdt_len, &buf)
+            }
+            ATA_WRITE_DMA | ATA_WRITE_DMA_EXT => {
+                let len = (count as usize).saturating_mul(SECTOR as usize);
+                if len > MAX_TRANSFER {
+                    self.fail(port);
+                    return;
+                }
+                let data = self.gather(bus, prdt, prdt_len, len);
+                let Some(disk) = self.ports[port].disk.as_mut() else {
+                    self.fail(port);
+                    return;
+                };
+                if disk.write(lba, &data).is_err() {
+                    self.fail(port);
+                    return;
+                }
+                data.len()
+            }
+            ATA_FLUSH_CACHE | ATA_FLUSH_CACHE_EXT => {
+                if let Some(disk) = self.ports[port].disk.as_mut() {
+                    // A guest asking for this is about to depend on the
+                    // answer — a journal commit, or an installer saying it has
+                    // finished.
+                    let _ = disk.flush();
+                }
+                0
+            }
+            // Accepted and does nothing: a driver sets transfer modes and
+            // waits for the acknowledgement before going on.
+            ATA_SET_FEATURES | ATA_VERIFY_EXT => 0,
+            _ => {
+                self.fail(port);
+                return;
+            }
+        };
+
+        // How much was moved goes back in the command header, which is what a
+        // driver checks to see it got everything it asked for.
+        bus.write32(header + 4, bytes as u32);
+        self.ports[port].tfd = ATA_READY;
+    }
+
+    fn fail(&mut self, port: usize) {
+        self.ports[port].tfd = ATA_READY | ATA_ERR;
+    }
+
+    /// Write `data` out across the descriptors the driver provided.
+    ///
+    /// Each names an address and a length, and together they are where the
+    /// data belongs — which need not be one contiguous span, because the
+    /// guest's own buffer rarely is.
+    fn scatter(&self, bus: &mut dyn Bus, prdt: u64, entries: usize, data: &[u8]) -> usize {
+        let mut done = 0usize;
+        for i in 0..entries.min(0xFFFF) {
+            if done >= data.len() {
+                break;
+            }
+            let e = prdt + (i as u64) * 16;
+            let addr = u64::from(bus.read32(e)) | (u64::from(bus.read32(e + 4)) << 32);
+            // The length is stored one less than it is, so a descriptor can
+            // describe four megabytes in twenty-two bits and none can describe
+            // nothing.
+            let len = ((bus.read32(e + 12) & 0x3F_FFFF) + 1) as usize;
+            let n = len.min(data.len() - done);
+            bus.write_bytes(addr, &data[done..done + n]);
+            done += n;
+        }
+        done
+    }
+
+    /// Collect `want` bytes from the descriptors, for a write.
+    fn gather(&self, bus: &dyn Bus, prdt: u64, entries: usize, want: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(want.min(MAX_TRANSFER));
+        for i in 0..entries.min(0xFFFF) {
+            if out.len() >= want {
+                break;
+            }
+            let e = prdt + (i as u64) * 16;
+            let addr = u64::from(bus.read32(e)) | (u64::from(bus.read32(e + 4)) << 32);
+            let len = ((bus.read32(e + 12) & 0x3F_FFFF) + 1) as usize;
+            let n = len.min(want - out.len());
+            let start = out.len();
+            out.resize(start + n, 0);
+            bus.read_bytes(addr, &mut out[start..]);
+        }
+        out
+    }
+
+    /// The identify block: five hundred and twelve bytes describing the drive.
+    ///
+    /// The fields that matter are the ones a driver refuses to go on without:
+    /// that it supports 48-bit addressing, and how many sectors it has both
+    /// ways round. A drive that reports a size only in the 28-bit field is
+    /// capped at 128 GiB however large it really is.
+    fn identify(&self, port: usize) -> Vec<u8> {
+        let sectors = self.ports[port]
+            .disk
+            .as_ref()
+            .map(|d| d.sectors())
+            .unwrap_or(0);
+        let mut w = [0u16; 256];
+        w[0] = 0x0040; // not removable, fixed device
+        w[1] = 16383; // cylinders, as every modern drive lies
+        w[3] = 16; // heads
+        w[6] = 63; // sectors per track
+        // Serial, firmware and model, space-padded and byte-swapped within
+        // each word, which is how ATA has always carried text.
+        put_ata_string(&mut w[10..20], "BEEMU0000000000000001");
+        put_ata_string(&mut w[23..27], "1.0");
+        put_ata_string(&mut w[27..47], "beemu SATA disk");
+        w[47] = 0x8010; // maximum sectors per multiple command
+        w[49] = 0x0300; // LBA and DMA supported
+        w[50] = 0x4000;
+        w[53] = 0x0006; // words 64-70 and 88 are valid
+        let lba28 = sectors.min(0x0FFF_FFFF) as u32;
+        w[60] = lba28 as u16;
+        w[61] = (lba28 >> 16) as u16;
+        w[63] = 0x0007; // multiword DMA modes
+        w[64] = 0x0003; // PIO modes 3 and 4
+        w[75] = 31; // queue depth, one less than the slots
+        w[80] = 0x01F0; // ATA-4 through ATA-8
+        w[82] = 0x0040; // write cache
+        w[83] = 0x5400; // 48-bit addressing supported, flush cache ext
+        w[84] = 0x4000;
+        w[85] = 0x0040;
+        w[86] = 0x1400; // 48-bit addressing enabled
+        w[87] = 0x4000;
+        w[88] = 0x203F; // ultra DMA modes
+        // The 48-bit sector count, which is the one that decides the size.
+        w[100] = sectors as u16;
+        w[101] = (sectors >> 16) as u16;
+        w[102] = (sectors >> 32) as u16;
+        w[103] = (sectors >> 48) as u16;
+        w[106] = 0x4000; // logical sectors are 512 bytes
+        w[217] = 0x0001; // not a rotating drive
+
+        let mut out = Vec::with_capacity(512);
+        for x in w {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        out
+    }
+
+    /// Say a command finished: leave a register FIS where the driver told us
+    /// to, flag the cause, and raise the line if it is listening.
+    fn complete(&mut self, bus: &mut dyn Bus, port: usize) {
+        let p = &self.ports[port];
+        // The received-FIS area has a fixed layout; a device-to-host register
+        // FIS goes at offset 0x40, and a driver reads the drive's status out
+        // of it rather than from a register.
+        if p.fb != 0 && p.cmd & CMD_FIS_RECEIVE_ENABLE != 0 {
+            let at = p.fb + 0x40;
+            bus.write8(at, 0x34); // a device-to-host register FIS
+            bus.write8(at + 1, 0x40); // interrupt
+            bus.write8(at + 2, p.tfd as u8); // status
+            bus.write8(at + 3, 0); // error
+        }
+        self.ports[port].is |= INT_D2H_REGISTER_FIS;
+        self.is |= 1 << port;
+        if self.ghc & GHC_INTERRUPT_ENABLE != 0 && self.ports[port].ie & INT_D2H_REGISTER_FIS != 0 {
+            if let Some(pic) = &self.pic {
+                pic.borrow_mut().raise(self.irq);
+            }
+        }
+    }
+
+    fn port_read(&self, port: usize, off: u64) -> u32 {
+        let Some(p) = self.ports.get(port) else {
+            return 0;
+        };
+        match off {
+            P_CLB => p.clb as u32,
+            P_CLBU => (p.clb >> 32) as u32,
+            P_FB => p.fb as u32,
+            P_FBU => (p.fb >> 32) as u32,
+            P_IS => p.is,
+            P_IE => p.ie,
+            P_CMD => p.cmd,
+            P_TFD => p.tfd,
+            // What is on the port. A driver reads this to decide how to drive
+            // it, and answering for an empty port invents a disk.
+            P_SIG => {
+                if p.present() {
+                    SIG_SATA_DISK
+                } else {
+                    0xFFFF_FFFF
+                }
+            }
+            P_SSTS => {
+                if p.present() {
+                    SSTS_PRESENT
+                } else {
+                    0
+                }
+            }
+            P_SERR => p.serr,
+            P_SACT => p.sact,
+            P_CI => p.ci,
+            _ => 0,
+        }
+    }
+
+    fn port_write(&mut self, port: usize, off: u64, v: u32) {
+        let Some(p) = self.ports.get_mut(port) else {
+            return;
+        };
+        match off {
+            P_CLB => p.clb = (p.clb & !0xFFFF_FFFF) | u64::from(v & !0x3FF),
+            P_CLBU => p.clb = (p.clb & 0xFFFF_FFFF) | (u64::from(v) << 32),
+            P_FB => p.fb = (p.fb & !0xFFFF_FFFF) | u64::from(v & !0xFF),
+            P_FBU => p.fb = (p.fb & 0xFFFF_FFFF) | (u64::from(v) << 32),
+            // Cleared by writing one, like every other "something happened"
+            // register: treating them as ordinary bits means acknowledging a
+            // cause sets it again.
+            P_IS => {
+                p.is &= !v;
+                self.is &= !(1 << port);
+            }
+            P_IE => p.ie = v,
+            P_CMD => {
+                // The running bits are the controller's answer to the start
+                // bits, not something software sets. A driver waits for them
+                // to follow what it asked for, and stopping a port it can no
+                // longer see stopped is how a reset hangs.
+                let mut c = v & !(CMD_LIST_RUNNING | CMD_FIS_RECEIVE_RUNNING);
+                if c & CMD_START != 0 {
+                    c |= CMD_LIST_RUNNING;
+                }
+                if c & CMD_FIS_RECEIVE_ENABLE != 0 {
+                    c |= CMD_FIS_RECEIVE_RUNNING;
+                }
+                p.cmd = c;
+            }
+            P_SERR => p.serr &= !v,
+            P_SACT => p.sact |= v,
+            P_SCTL => {}
+            P_CI => {
+                p.ci |= v;
+                if v != 0 {
+                    self.pending.push(port);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Put text into an identify block the way ATA carries it: fixed width, space
+/// padded, and byte-swapped within each word.
+fn put_ata_string(words: &mut [u16], text: &str) {
+    let b = text.as_bytes();
+    for (i, w) in words.iter_mut().enumerate() {
+        let hi = *b.get(i * 2).unwrap_or(&b' ');
+        let lo = *b.get(i * 2 + 1).unwrap_or(&b' ');
+        *w = (u16::from(hi) << 8) | u16::from(lo);
+    }
+}
+
+impl Mmio for Ahci {
+    fn mmio_read(&self, offset: u64, _len: u8) -> u64 {
+        let v: u32 = if offset >= PORT_BASE {
+            let port = ((offset - PORT_BASE) / PORT_STRIDE) as usize;
+            self.port_read(port, (offset - PORT_BASE) % PORT_STRIDE)
+        } else {
+            match offset {
+                // Slots, ports, 64-bit addressing, and native queueing left
+                // off: a driver that sees it advertised will use it, and
+                // this does not implement it.
+                REG_CAP => {
+                    (COMMAND_SLOTS - 1) << 8
+                        | (self.ports.len().saturating_sub(1) as u32)
+                        | (1 << 31) // 64-bit addressing
+                        | (1 << 18) // AHCI mode only
+                        | (0x3 << 20) // generation 3 speed
+                }
+                REG_GHC => self.ghc,
+                REG_IS => self.is,
+                REG_PI => self.implemented(),
+                REG_VS => 0x0001_0300, // AHCI 1.3
+                REG_CAP2 => 0,
+                _ => 0,
+            }
+        };
+        u64::from(v)
+    }
+
+    fn mmio_write(&mut self, offset: u64, _len: u8, val: u64) {
+        let v = val as u32;
+        if offset >= PORT_BASE {
+            let port = ((offset - PORT_BASE) / PORT_STRIDE) as usize;
+            self.port_write(port, (offset - PORT_BASE) % PORT_STRIDE, v);
+            return;
+        }
+        match offset {
+            REG_GHC => {
+                if v & GHC_RESET != 0 {
+                    // A reset clears everything but what is plugged in. The
+                    // reset bit reads back as zero once it is done, and a
+                    // driver spins on that.
+                    for p in &mut self.ports {
+                        let disk = p.disk.take();
+                        *p = Port::new(disk);
+                    }
+                    self.is = 0;
+                    self.ghc = GHC_AHCI_ENABLE;
+                    return;
+                }
+                self.ghc = v | GHC_AHCI_ENABLE;
+            }
+            REG_IS => self.is &= !v,
+            _ => {}
+        }
+    }
+}
+
+impl PciDevice for Ahci {
+    fn config_read(&self, offset: u8) -> u32 {
+        let i = (offset / 4) as usize;
+        if i == 9 && self.sizing {
+            return !(BAR_LEN as u32 - 1);
+        }
+        self.config.get(i).copied().unwrap_or(0)
+    }
+
+    fn config_write(&mut self, offset: u8, val: u32) {
+        let i = (offset / 4) as usize;
+        match i {
+            1 => self.config[1] = (self.config[1] & 0xFFFF_0000) | (val & 0xFFFF),
+            9 => self.sizing = val == 0xFFFF_FFFF,
+            _ => {}
+        }
+    }
+
+    fn bdf(&self) -> u32 {
+        self.bdf
+    }
+
+    fn name(&self) -> &str {
+        "ahci"
+    }
+}
+
+/// The controller as PCI enumeration sees it, sharing one model with the bus.
+pub struct AhciPci(pub std::rc::Rc<std::cell::RefCell<Ahci>>);
+
+impl PciDevice for AhciPci {
+    fn config_read(&self, offset: u8) -> u32 {
+        self.0.borrow().config_read(offset)
+    }
+    fn config_write(&mut self, offset: u8, val: u32) {
+        self.0.borrow_mut().config_write(offset, val);
+    }
+    fn bdf(&self) -> u32 {
+        self.0.borrow().bdf()
+    }
+    fn name(&self) -> &str {
+        "ahci"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::MemoryDisk;
+    use beemu_mem::PhysBus;
+
+    fn controller() -> Ahci {
+        Ahci::new(5 << 11, vec![Some(Box::new(MemoryDisk::new(2048)))])
+    }
+
+    fn port0(off: u64) -> u64 {
+        PORT_BASE + off
+    }
+
+    /// The class code is what makes an operating system load a SATA driver,
+    /// and `storahci` and `ahci` both dispatch on exactly this.
+    #[test]
+    fn it_is_an_ahci_sata_controller() {
+        let c = controller();
+        assert_eq!(c.config_read(8), CLASS_AHCI, "class 01, subclass 06, AHCI");
+        assert_eq!(c.config_read(0x24) & !0xF, DEFAULT_BAR as u32, "the window is BAR 5");
+    }
+
+    /// A driver reads which ports exist and what is on them before it will
+    /// touch either. An empty port must not answer as a disk.
+    #[test]
+    fn only_populated_ports_report_a_disk() {
+        let c = Ahci::new(0, vec![Some(Box::new(MemoryDisk::new(64))), None]);
+        assert_eq!(c.mmio_read(REG_PI, 4), 0b01, "one port populated");
+        assert_eq!(c.mmio_read(port0(P_SIG), 4), u64::from(SIG_SATA_DISK));
+        assert_ne!(c.mmio_read(port0(P_SSTS), 4) & 0xF, 0, "and present");
+
+        let empty = PORT_BASE + PORT_STRIDE;
+        assert_eq!(c.mmio_read(empty + P_SSTS, 4), 0, "the other is empty");
+        assert_ne!(c.mmio_read(empty + P_SIG, 4), u64::from(SIG_SATA_DISK));
+    }
+
+    /// The running bits are the controller's answer, not something software
+    /// sets. A driver waits for them to follow what it asked for.
+    #[test]
+    fn the_running_bits_follow_the_start_bits() {
+        let mut c = controller();
+        c.mmio_write(port0(P_CMD), 4, u64::from(CMD_START | CMD_FIS_RECEIVE_ENABLE));
+        let cmd = c.mmio_read(port0(P_CMD), 4) as u32;
+        assert_ne!(cmd & CMD_LIST_RUNNING, 0, "the list is running");
+        assert_ne!(cmd & CMD_FIS_RECEIVE_RUNNING, 0, "and so is FIS receive");
+
+        c.mmio_write(port0(P_CMD), 4, 0);
+        let cmd = c.mmio_read(port0(P_CMD), 4) as u32;
+        assert_eq!(cmd & CMD_LIST_RUNNING, 0, "and they stop when it stops");
+    }
+
+    /// Set a port up the way a driver does, and issue one command.
+    fn issue(bus: &mut PhysBus, c: &mut Ahci, command: u8, lba: u64, count: u16, buf: u64, len: u32) {
+        c.mmio_write(REG_GHC, 4, u64::from(GHC_AHCI_ENABLE | GHC_INTERRUPT_ENABLE));
+        c.mmio_write(port0(P_CLB), 4, 0x10000);
+        c.mmio_write(port0(P_FB), 4, 0x20000);
+        c.mmio_write(port0(P_IE), 4, u64::from(INT_D2H_REGISTER_FIS));
+        c.mmio_write(port0(P_CMD), 4, u64::from(CMD_START | CMD_FIS_RECEIVE_ENABLE));
+
+        // Command header for slot 0: one descriptor, table at 0x30000.
+        bus.write32(0x10000, 1 << 16);
+        bus.write32(0x10008, 0x30000);
+        bus.write32(0x1000C, 0);
+
+        // The command itself, at the front of the table.
+        bus.write8(0x30000, 0x27); // host-to-device register FIS
+        bus.write8(0x30001, 0x80); // this is a command
+        bus.write8(0x30002, command);
+        bus.write8(0x30004, lba as u8);
+        bus.write8(0x30005, (lba >> 8) as u8);
+        bus.write8(0x30006, (lba >> 16) as u8);
+        bus.write8(0x30008, (lba >> 24) as u8);
+        bus.write8(0x30009, (lba >> 32) as u8);
+        bus.write8(0x3000A, (lba >> 40) as u8);
+        bus.write8(0x3000C, count as u8);
+        bus.write8(0x3000D, (count >> 8) as u8);
+
+        // One scatter-gather descriptor, at the table's fixed offset.
+        bus.write32(0x30080, buf as u32);
+        bus.write32(0x30084, 0);
+        bus.write32(0x3008C, len - 1); // stored one less than it is
+
+        c.mmio_write(port0(P_CI), 4, 1);
+        c.service(bus);
+    }
+
+    /// The identify block is what a driver sizes the disk from. Reporting a
+    /// size only in the 28-bit field caps the drive at 128 GiB however large
+    /// it is.
+    #[test]
+    fn identify_reports_the_disk_and_its_real_size() {
+        let mut bus = PhysBus::new(1 << 20);
+        let mut c = Ahci::new(0, vec![Some(Box::new(MemoryDisk::new(4096)))]);
+        issue(&mut bus, &mut c, ATA_IDENTIFY, 0, 1, 0x40000, 512);
+
+        let word = |n: u64| bus.read16(0x40000 + n * 2) as u64;
+        let lba48 = word(100) | (word(101) << 16) | (word(102) << 32) | (word(103) << 48);
+        assert_eq!(lba48, 4096, "the 48-bit sector count");
+        assert_ne!(word(83) & 0x0400, 0, "48-bit addressing supported");
+        assert_ne!(word(86) & 0x0400, 0, "and enabled");
+        // The model, byte-swapped within each word as ATA carries text.
+        let mut model = String::new();
+        for i in 27..47u64 {
+            let w = word(i);
+            model.push((w >> 8) as u8 as char);
+            model.push((w & 0xFF) as u8 as char);
+        }
+        assert!(model.starts_with("beemu SATA disk"), "got {model:?}");
+    }
+
+    /// A write followed by a read gives back what was written, through the
+    /// descriptors rather than a port.
+    #[test]
+    fn a_sector_written_comes_back() {
+        let mut bus = PhysBus::new(1 << 20);
+        let mut c = controller();
+
+        let payload: Vec<u8> = (0..512).map(|i| (i % 251) as u8).collect();
+        bus.write_bytes(0x50000, &payload);
+        issue(&mut bus, &mut c, ATA_WRITE_DMA_EXT, 9, 1, 0x50000, 512);
+
+        issue(&mut bus, &mut c, ATA_READ_DMA_EXT, 9, 1, 0x60000, 512);
+        let mut got = vec![0u8; 512];
+        bus.read_bytes(0x60000, &mut got);
+        assert_eq!(got, payload);
+    }
+
+    /// Finishing a command clears the slot's bit — which is what a driver
+    /// polls to know it is done — and leaves a status FIS where it was told.
+    #[test]
+    fn finishing_a_command_clears_the_slot_and_reports_status() {
+        let mut bus = PhysBus::new(1 << 20);
+        let mut c = controller();
+        issue(&mut bus, &mut c, ATA_IDENTIFY, 0, 1, 0x40000, 512);
+
+        assert_eq!(c.mmio_read(port0(P_CI), 4), 0, "the slot is free again");
+        assert_ne!(c.mmio_read(port0(P_IS), 4) as u32 & INT_D2H_REGISTER_FIS, 0);
+        assert_ne!(c.mmio_read(REG_IS, 4), 0, "and the host register agrees");
+        // The received FIS: a device-to-host register FIS carrying the status.
+        assert_eq!(bus.read8(0x20040), 0x34, "a register FIS");
+        assert_ne!(bus.read8(0x20042) & ATA_READY as u8, 0, "drive ready");
+        assert_eq!(bus.read8(0x20042) & ATA_ERR as u8, 0, "no error");
+    }
+
+    /// Interrupt causes are cleared by writing one to them; as ordinary bits
+    /// the acknowledgement would set them again and the driver would service
+    /// the same completion for ever.
+    #[test]
+    fn interrupt_causes_are_cleared_by_writing_one() {
+        let mut bus = PhysBus::new(1 << 20);
+        let mut c = controller();
+        issue(&mut bus, &mut c, ATA_IDENTIFY, 0, 1, 0x40000, 512);
+        assert_ne!(c.mmio_read(port0(P_IS), 4), 0);
+
+        c.mmio_write(port0(P_IS), 4, u64::from(INT_D2H_REGISTER_FIS));
+        assert_eq!(c.mmio_read(port0(P_IS), 4), 0, "acknowledged");
+        assert_eq!(c.mmio_read(REG_IS, 4), 0, "and the host register too");
+    }
+
+    /// A command the controller does not implement is reported as an error
+    /// rather than silently succeeding — a driver that is told a write
+    /// happened when it did not will not write it again.
+    #[test]
+    fn an_unknown_command_is_reported_as_an_error() {
+        let mut bus = PhysBus::new(1 << 20);
+        let mut c = controller();
+        issue(&mut bus, &mut c, 0x99, 0, 1, 0x40000, 512);
+        assert_ne!(
+            c.mmio_read(port0(P_TFD), 4) as u32 & ATA_ERR,
+            0,
+            "the error bit is set"
+        );
+    }
+
+    /// Nothing is executed on a port the driver has not started, whatever is
+    /// written to the issue register: the descriptors it points at are not
+    /// set up yet, and following them reads whatever is in memory.
+    #[test]
+    fn a_stopped_port_runs_nothing() {
+        let mut bus = PhysBus::new(1 << 20);
+        let mut c = controller();
+        c.mmio_write(port0(P_CLB), 4, 0x10000);
+        c.mmio_write(port0(P_CI), 4, 1);
+        c.service(&mut bus);
+        assert_eq!(c.mmio_read(port0(P_CI), 4), 1, "still outstanding");
+        assert_eq!(c.mmio_read(REG_IS, 4), 0, "and nothing was reported");
+    }
+
+    /// A transfer larger than any driver issues is refused rather than
+    /// allocated: the count comes from the guest.
+    #[test]
+    fn an_absurd_transfer_is_refused() {
+        let mut bus = PhysBus::new(1 << 20);
+        let mut c = controller();
+        issue(&mut bus, &mut c, ATA_READ_DMA_EXT, 0, 0, 0x40000, 512);
+        assert_ne!(c.mmio_read(port0(P_TFD), 4) as u32 & ATA_ERR, 0, "refused");
+    }
+}

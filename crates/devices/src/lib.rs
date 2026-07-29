@@ -50,6 +50,9 @@ pub mod e1000;
 /// The storage behind a disk: an image that grows as the guest writes it.
 pub mod disk;
 
+/// The SATA controller, which is what a machine of this decade actually has.
+pub mod ahci;
+
 pub use pic::Pic;
 pub use pit::Pit;
 pub use uart::Uart16550;
