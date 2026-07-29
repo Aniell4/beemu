@@ -798,7 +798,7 @@ int19:
 
     mov eax, [cs:boot_lba]
     mov cx, [cs:boot_sectors]
-    call atapi_read
+    call disk_read
 
     jc .fail
 
@@ -914,7 +914,7 @@ int13:
     mov es, bx
     mov bx, [si + 4]
     mov eax, [si + 8]
-    call atapi_read
+    call disk_read
 
     pop eax
     pop cx
@@ -983,6 +983,82 @@ atapi_reset:
     ret
 
 ; Wait for BSY to clear. Returns with carry set if it never does.
+; ---------------------------------------------------------------------------
+; Read CX sectors from LBA EAX into ES:BX, choosing how by what was booted.
+;
+; Optical media answers packet commands; a hard disk answers plain ATA reads,
+; and nothing answers both. Issuing the wrong one leaves a perfectly good disk
+; reporting "no bootable device" — which is what an installed system did until
+; this told the two apart.
+; ---------------------------------------------------------------------------
+disk_read:
+    cmp byte [cs:boot_drive], 0xE0
+    je atapi_read
+    ; fall through
+
+; ---------------------------------------------------------------------------
+; Plain ATA PIO read. CX sectors from LBA EAX into ES:BX. Carry on failure.
+;
+; Twenty-eight bit addressing, which reaches 128 GiB — past anything a
+; bootloader asks this for, since by then the operating system has its own
+; driver and stops calling here.
+; ---------------------------------------------------------------------------
+ata_read:
+    pushad
+    mov di, bx                  ; `insw` writes to ES:DI, not ES:BX
+    movzx esi, cx               ; sectors still wanted
+    mov ebx, eax                ; the LBA, kept whole across the loop
+.sector:
+    call ata_wait_ready
+    jc .fail
+
+    ; Drive and head: the top four bits of the address, LBA mode, master.
+    mov dx, ATA_DATA + 6
+    mov eax, ebx
+    shr eax, 24
+    and al, 0x0F
+    or al, 0xE0
+    out dx, al
+
+    mov dx, ATA_DATA + 2        ; one sector at a time
+    mov al, 1
+    out dx, al
+
+    mov dx, ATA_DATA + 3        ; address, low to high
+    mov eax, ebx
+    out dx, al
+    mov dx, ATA_DATA + 4
+    mov eax, ebx
+    shr eax, 8
+    out dx, al
+    mov dx, ATA_DATA + 5
+    mov eax, ebx
+    shr eax, 16
+    out dx, al
+
+    mov dx, ATA_DATA + 7
+    mov al, 0x20                ; READ SECTORS
+    out dx, al
+
+    call ata_wait_drq
+    jc .fail
+
+    mov cx, 256                 ; a sector, as words
+    mov dx, ATA_DATA
+    rep insw                    ; ES:DI advances as it goes
+
+    inc ebx
+    dec esi
+    jnz .sector
+
+    popad
+    clc
+    ret
+.fail:
+    popad
+    stc
+    ret
+
 ata_wait_ready:
     push cx
     push dx

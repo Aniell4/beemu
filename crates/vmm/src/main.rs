@@ -31,6 +31,62 @@ const PHASE3_MBR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/phase3.bin")
 /// Real-mode MBR load address.
 const MBR_LOAD: u64 = 0x7C00;
 
+/// How large the hard disk claims to be when one is not sized explicitly.
+/// It costs nothing until written, so the number only has to be big enough
+/// not to get in the way.
+const DEFAULT_DISK_GIB: u64 = 16;
+
+/// Read at most `n` bytes from the front of a file, without minding that it
+/// may be shorter — or very much longer.
+fn read_prefix(path: &str, n: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut buf = vec![0u8; n];
+    let mut got = 0;
+    while got < n {
+        match f.read(&mut buf[got..])? {
+            0 => break,
+            k => got += k,
+        }
+    }
+    buf.truncate(got);
+    Ok(buf)
+}
+
+/// The machine's hard disk, on the secondary IDE channel.
+///
+/// `BEEMU_DISK` names the image; without it the machine has no hard disk at
+/// all, which is the right default for booting a live image and the wrong one
+/// for installing. `BEEMU_DISK_GIB` sizes a new image — an existing one keeps
+/// the size it already has, since the guest has a partition table describing
+/// that size.
+fn ide_hard_disk(
+    pic: &Rc<RefCell<Pic>>,
+) -> Option<Rc<RefCell<IdeController>>> {
+    let path = env::var("BEEMU_DISK").ok()?;
+    let gib: u64 = env::var("BEEMU_DISK_GIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_DISK_GIB);
+    let sectors = gib * 1024 * 1024 * 1024 / beemu_devices::disk::SECTOR;
+
+    match beemu_devices::disk::SparseImage::open(std::path::Path::new(&path), sectors) {
+        Ok(image) => {
+            use beemu_devices::disk::Disk;
+            let have = image.sectors() * beemu_devices::disk::SECTOR / (1024 * 1024 * 1024);
+            let used = image.allocated_bytes().unwrap_or(0) / (1024 * 1024);
+            println!("beemu: disk {path} ({have} GiB, {used} MiB in use)");
+            Some(Rc::new(RefCell::new(
+                IdeController::with_disk(Box::new(image)).with_irq(pic.clone(), 15),
+            )))
+        }
+        Err(e) => {
+            eprintln!("beemu: cannot open the disk image {path}: {e}");
+            None
+        }
+    }
+}
+
 /// What the display adapter says it is.
 ///
 /// The class code is what decides the adapter's *role* — every operating
@@ -225,19 +281,46 @@ fn main() {
     let profile = MachineProfile::intel_q370_coffee_lake();
     println!("beemu: target profile = {}", profile.name);
 
-    // Load disk image if provided.
+    // Load the boot image, if one was given.
+    //
+    // Only optical media is read in full: the boot record has to be parsed out
+    // of it and a disc is small enough to hold. A hard-disk image is left on
+    // the host and opened — reading a sixteen-gigabyte disk into memory to look
+    // at its first sector is exactly what the sparse image exists to avoid, and
+    // it would cost more memory than the machine has.
+    let mut boot_is_optical = false;
     let disk_data: Vec<u8> = if let Some(path) = disk_path {
         println!("beemu: loading disk image from {path}");
-        match std::fs::read(path) {
-            Ok(data) => {
-                println!("beemu: disk image loaded ({} bytes, {} sectors)",
-                    data.len(), data.len() / 512);
-                data
-            }
+        // Enough to recognise the medium: the primary volume descriptor of an
+        // ISO 9660 image sits at sector sixteen.
+        let head = match read_prefix(path, 64 * 1024) {
+            Ok(h) => h,
             Err(e) => {
                 eprintln!("beemu: failed to read disk image: {e}");
                 std::process::exit(1);
             }
+        };
+        boot_is_optical = is_iso9660(&head);
+        if boot_is_optical {
+            match std::fs::read(path) {
+                Ok(data) => {
+                    println!(
+                        "beemu: disk image loaded ({} bytes, {} sectors)",
+                        data.len(),
+                        data.len() / 512
+                    );
+                    data
+                }
+                Err(e) => {
+                    eprintln!("beemu: failed to read disk image: {e}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            // Not read: the controller opens it below. What is kept is the
+            // first sector, which is the part the firmware looks at.
+            println!("beemu: opening {path} as a hard disk");
+            head
         }
     } else {
         println!("beemu: no disk image specified, booting built-in Phase 3 kernel");
@@ -502,11 +585,20 @@ fn main() {
     // contents, 2048-byte blocks) instead of treating the image as a hard
     // disk it could write to.
     let ide: Rc<RefCell<IdeController>> = if booting_disk {
-        let controller = if is_iso9660(&disk_data) {
+        let controller = if boot_is_optical {
             println!("beemu: attaching the image as an ATAPI CD-ROM");
             IdeController::cdrom(disk_data)
         } else {
-            IdeController::primary(disk_data)
+            // Opened rather than loaded, and writable: booting from an
+            // installed system means writing to it as it runs.
+            let path = disk_path.expect("a disk path, since one was read");
+            match beemu_devices::disk::SparseImage::open(std::path::Path::new(path), 0) {
+                Ok(image) => IdeController::with_disk(Box::new(image)),
+                Err(e) => {
+                    eprintln!("beemu: cannot open {path}: {e}");
+                    std::process::exit(1);
+                }
+            }
         };
         Rc::new(RefCell::new(controller.with_irq(pic.clone(), 14)))
     } else {
@@ -520,6 +612,24 @@ fn main() {
         1,
         Rc::new(RefCell::new(beemu_devices::ide::IdeControlPort::new(ide.clone()))),
     );
+
+    // The secondary channel, carrying a hard disk that outlives the run.
+    //
+    // The primary channel has the installation medium on it, and an installer
+    // needs somewhere to install *to*: two drives, on the two channels a PC
+    // has had since it had any. The image grows as it is written, so asking
+    // for a large disk costs nothing until something is put on it.
+    let hdd = ide_hard_disk(&pic);
+    if let Some(hdd) = &hdd {
+        pio.register(0x170, 8, hdd.clone());
+        pio.register(
+            0x376,
+            1,
+            Rc::new(RefCell::new(beemu_devices::ide::IdeControlPort::new(
+                hdd.clone(),
+            ))),
+        );
+    }
     // Bus-master register block advertised by the controller's BAR 4. Both
     // channels live here; unimplemented ports would read as all-ones and make
     // the engine look permanently busy.
