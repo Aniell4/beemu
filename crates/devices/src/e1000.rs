@@ -68,12 +68,13 @@ const REG_TDT: u64 = 0x3818;
 /// Extended configuration control, which carries the semaphore the driver
 /// takes before it will touch the PHY.
 ///
-/// It sets the ownership bit, reads the register back, and loops until it
-/// sees the bit it just wrote. A register that always reads zero never grants
-/// it, the loop runs out, and the driver gives up with `-E1000_ERR_PHY` —
-/// which is the -2 that made a perfectly visible card fail to probe.
+/// It sets the ownership bit (0x20), reads the register back, and loops until
+/// it sees the bit it just wrote. A register that always reads zero never
+/// grants it, the loop runs out, and the driver gives up with
+/// `-E1000_ERR_PHY` — which is the -2 that made a perfectly visible card fail
+/// to probe. Echoing what is written is what grants the semaphore, there being
+/// only ever one driver asking.
 const REG_EXTCNF_CTRL: u64 = 0x0F00;
-const EXTCNF_MDIO_SW_OWNERSHIP: u32 = 0x0000_0020;
 
 const REG_RAL0: u64 = 0x5400; // the MAC address, low four bytes
 const REG_RAH0: u64 = 0x5404; // and high two, with a validity bit
@@ -106,6 +107,14 @@ const STATUS_SPEED_1000: u32 = 0b10 << 6;
 /// A transmit descriptor's command byte.
 const TXD_CMD_EOP: u8 = 1 << 0; // this is the last piece of a frame
 const TXD_CMD_RS: u8 = 1 << 3; // report status when it is done
+/// This descriptor is an extended one, so its type field means something.
+const TXD_CMD_DEXT: u8 = 1 << 5;
+/// The type of an extended descriptor that sets up offload rather than
+/// naming data.
+const DTYP_CONTEXT: u32 = 0;
+/// What a data descriptor asks the card to compute, in its options byte.
+const TXD_POPTS_IXSM: u8 = 1 << 0; // the IP header's checksum
+const TXD_POPTS_TXSM: u8 = 1 << 1; // and the one after it: TCP, UDP
 /// And the status byte written back into it.
 const TXD_STA_DD: u8 = 1 << 0; // descriptor done
 
@@ -205,6 +214,16 @@ pub struct E1000 {
     pic: Option<std::rc::Rc<std::cell::RefCell<crate::pic::Pic>>>,
 
     /// Frames sent and received, for diagnostics.
+    /// The offload the last context descriptor set up: where each checksum is
+    /// computed from, where it is written, and where it stops. Held on the
+    /// card because that is where the driver leaves it — one context
+    /// descriptor governs the data descriptors that follow it.
+    ipcss: u8,
+    ipcso: u8,
+    ipcse: u16,
+    tucss: u8,
+    tucso: u8,
+    tucse: u16,
     pub tx_frames: u64,
     pub rx_frames: u64,
 }
@@ -264,6 +283,12 @@ impl E1000 {
             tap,
             irq: 11,
             pic: None,
+            ipcss: 0,
+            ipcso: 0,
+            ipcse: 0,
+            tucss: 0,
+            tucso: 0,
+            tucse: 0,
             tx_frames: 0,
             rx_frames: 0,
         }
@@ -281,6 +306,12 @@ impl E1000 {
 
     pub fn mac(&self) -> [u8; 6] {
         self.mac
+    }
+
+    /// The wire's descriptor, for a caller that wants to wait on it rather
+    /// than ask periodically whether anything has arrived.
+    pub fn tap_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        self.tap.as_ref().map(|t| t.as_raw_fd())
     }
 
     /// The state of both rings, which is what says whether a driver has set
@@ -338,25 +369,68 @@ impl E1000 {
         // interrupts a second on an idle card, and the guest spends its time
         // in the handler rather than on the frames it has already been given.
         let mut completed = false;
+        // Which checksums the descriptors of the frame in hand have asked for.
+        let mut wanted = 0u8;
         while self.tdh != self.tdt && guard < count * 2 {
             guard += 1;
             let at = self.tdba + (self.tdh as u64) * 16;
-            let addr = read64(bus, at);
-            let len = bus.read16(at + 8) as usize;
+            let upper = bus.read32(at + 8);
             let cmd = bus.read8(at + 11);
 
-            if len > 0 && frame.len() + len <= FRAME_MAX {
-                let start = frame.len();
-                frame.resize(start + len, 0);
-                bus.read_bytes(addr, &mut frame[start..]);
-            }
-
-            if cmd & TXD_CMD_EOP != 0 {
-                if let Some(tap) = &self.tap {
-                    let _ = tap.send(&frame);
+            // A descriptor is a context descriptor when it is extended and
+            // says its type is zero. It carries no data: it sets up the
+            // offload the data descriptors after it will ask for. Treated as
+            // data — which is what happens if the type is never looked at —
+            // its sixteen bytes of offsets are spliced into the frame, and
+            // what reaches the wire is not what the guest sent.
+            let extended = cmd & TXD_CMD_DEXT != 0;
+            if extended && (upper >> 20) & 0xF == DTYP_CONTEXT {
+                self.ipcss = bus.read8(at);
+                self.ipcso = bus.read8(at + 1);
+                self.ipcse = bus.read16(at + 2);
+                self.tucss = bus.read8(at + 4);
+                self.tucso = bus.read8(at + 5);
+                self.tucse = bus.read16(at + 6);
+            } else {
+                // Legacy keeps its length in the low sixteen bits with the
+                // checksum offset above it; extended widens it to twenty.
+                let len = if extended {
+                    (upper & 0xF_FFFF) as usize
+                } else {
+                    (upper & 0xFFFF) as usize
+                };
+                if extended {
+                    wanted |= bus.read8(at + 13);
                 }
-                self.tx_frames += 1;
-                frame.clear();
+                let addr = read64(bus, at);
+                if len > 0 && frame.len() + len <= FRAME_MAX {
+                    let start = frame.len();
+                    frame.resize(start + len, 0);
+                    bus.read_bytes(addr, &mut frame[start..]);
+                }
+
+                if cmd & TXD_CMD_EOP != 0 {
+                    // The driver left the pseudo-header sum sitting in the
+                    // checksum field and expects the card to finish the job.
+                    // It is not asking: e1000e turns offload on for this part
+                    // unconditionally, so a card that does not do it puts
+                    // frames on the wire with checksums that never come out
+                    // right. Every peer drops them silently — which looks
+                    // exactly like a network that carries pings and nothing
+                    // else, because the kernel computes ICMP checksums itself.
+                    if wanted & TXD_POPTS_TXSM != 0 {
+                        insert_checksum(&mut frame, self.tucss, self.tucso, self.tucse);
+                    }
+                    if wanted & TXD_POPTS_IXSM != 0 {
+                        insert_checksum(&mut frame, self.ipcss, self.ipcso, self.ipcse);
+                    }
+                    if let Some(tap) = &self.tap {
+                        let _ = tap.send(&frame);
+                    }
+                    self.tx_frames += 1;
+                    frame.clear();
+                    wanted = 0;
+                }
             }
 
             // Report completion where asked: status byte at offset 12.
@@ -533,6 +607,40 @@ impl PciDevice for E1000Pci {
 }
 
 /// A descriptor's buffer address: two dwords, low first.
+/// Finish a checksum the driver started, the way the card would.
+///
+/// The driver computes the part that does not depend on the payload — the
+/// pseudo-header — leaves it in the checksum field, and hands the rest over.
+/// The card sums the range it was given, that seeded field included, and
+/// writes the one's complement back over it.
+fn insert_checksum(frame: &mut [u8], start: u8, at: u8, end: u16) {
+    let start = start as usize;
+    let at = at as usize;
+    // An end of zero means "to the end of the frame", which is what every
+    // checksum but a fixed-length IP header uses.
+    let end = if end == 0 {
+        frame.len()
+    } else {
+        (end as usize + 1).min(frame.len())
+    };
+    if start >= end || at + 1 >= frame.len() {
+        return;
+    }
+
+    let mut sum = 0u32;
+    for pair in frame[start..end].chunks(2) {
+        sum += match pair {
+            [hi, lo] => u32::from(u16::from_be_bytes([*hi, *lo])),
+            [hi] => u32::from(*hi) << 8,
+            _ => unreachable!(),
+        };
+    }
+    while sum > 0xFFFF {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    frame[at..at + 2].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+}
+
 fn read64(bus: &dyn Bus, at: u64) -> u64 {
     bus.read32(at) as u64 | ((bus.read32(at + 4) as u64) << 32)
 }
@@ -572,11 +680,7 @@ impl PciDevice for E1000 {
                 // answers, every register zero, and the PHY apparently
                 // absent. Reporting the address unchanged is what a card with
                 // a fixed window does.
-                if val == 0xFFFF_FFFF {
-                    self.sizing = true;
-                } else {
-                    self.sizing = false;
-                }
+                self.sizing = val == 0xFFFF_FFFF;
             }
             _ => {}
         }
@@ -598,6 +702,23 @@ impl PciDevice for E1000 {
 /// Reported under `BEEMU_NICDBG`.
 pub static REG_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static REG_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Set when the driver rings a doorbell: a write that means "there is work
+/// now", as opposed to one that configures something.
+///
+/// The run loop watches this so a queued frame leaves at the moment it was
+/// queued. The write itself cannot send it — answering a register access gives
+/// the device no bus to read descriptors through — and waiting for the next
+/// turn of the loop is not the same thing at all: with an in-kernel interrupt
+/// controller a halted guest never leaves the guest, so the loop does not come
+/// round again until the periodic wakeup, and a frame handed to the card sits
+/// in the ring for that whole period before it reaches the wire.
+static DOORBELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a doorbell has been rung since this was last asked, clearing it.
+pub fn doorbell_rang() -> bool {
+    DOORBELL.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The registers touched, so a failing probe names the one it stopped at.
 pub static LAST_REG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -642,7 +763,7 @@ impl Mmio for E1000 {
     fn mmio_read(&self, offset: u64, _len: u8) -> u64 {
         REG_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         LAST_REG.store(offset, std::sync::atomic::Ordering::Relaxed);
-        let v = (match offset {
+        let v = match offset {
             REG_CTRL => self.ctrl,
             // The link is up exactly when there is something on the other end.
             REG_STATUS => {
@@ -677,7 +798,7 @@ impl Mmio for E1000 {
             // The high half carries a bit saying the address is valid.
             REG_RAH0 => u32::from(u16::from_le_bytes([self.mac[4], self.mac[5]])) | (1 << 31),
             _ => 0,
-        }) as u32;
+        };
         trace(false, offset, v);
         v as u64
     }
@@ -749,7 +870,13 @@ impl Mmio for E1000 {
             REG_TDBAH => self.tdba = (self.tdba & 0xFFFF_FFFF) | ((v as u64) << 32),
             REG_TDLEN => self.tdlen = v,
             REG_TDH => self.tdh = v,
-            REG_TDT => self.tdt = v, // the send itself needs the bus; see `kick`
+            REG_TDT => {
+                // The send itself needs the bus; see `kick`. Ringing the
+                // doorbell says it should happen now rather than whenever the
+                // run loop next comes round.
+                self.tdt = v;
+                DOORBELL.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             REG_RAL0 => {
                 let b = v.to_le_bytes();
                 self.mac[..4].copy_from_slice(&b);
@@ -938,6 +1065,81 @@ mod tests {
         assert_eq!(c.tx_frames, 1, "the frame was taken");
         assert_eq!(c.mmio_read(REG_TDH, 4), 1, "the head followed the tail");
         assert_eq!(bus.read8(0x100C) & TXD_STA_DD, TXD_STA_DD, "reported done");
+    }
+
+    /// A context descriptor sets up offload and contributes no bytes.
+    ///
+    /// Read as data — which is what happens if the type field is ignored —
+    /// its sixteen bytes of offsets are spliced into the frame, and the card
+    /// puts something on the wire that the guest never wrote.
+    #[test]
+    fn a_context_descriptor_carries_no_data_and_sets_up_the_checksum() {
+        let mut bus = PhysBus::new(1 << 20);
+        let mut c = card();
+        c.mmio_write(REG_TCTL, 4, TCTL_EN as u64);
+        c.mmio_write(REG_TDBAL, 4, 0x1000);
+        c.mmio_write(REG_TDLEN, 4, 16 * 8);
+
+        // A context descriptor: sum from byte 34 to the end, store at 50.
+        // Extended, type zero.
+        bus.write8(0x1004, 34); // TUCSS
+        bus.write8(0x1005, 50); // TUCSO
+        bus.write16(0x1006, 0); // TUCSE: to the end
+        bus.write32(0x1008, DTYP_CONTEXT << 20);
+        bus.write8(0x100B, TXD_CMD_DEXT);
+
+        // Then a data descriptor naming a 60-byte frame, asking for the
+        // checksum it just described.
+        bus.write32(0x1010, 0x8000);
+        bus.write32(0x1014, 0);
+        bus.write32(0x1018, 60 | (1 << 20)); // length, type one: data
+        bus.write8(0x101B, TXD_CMD_DEXT | TXD_CMD_EOP | TXD_CMD_RS);
+        bus.write8(0x101D, TXD_POPTS_TXSM);
+        bus.write_bytes(0x8000, &[0x5A; 60]);
+
+        c.mmio_write(REG_TDT, 4, 2);
+        c.kick(&mut bus);
+
+        assert_eq!(c.tx_frames, 1, "one frame, not two");
+        assert_eq!(c.tucss, 34, "the context was remembered");
+        assert_eq!(c.tucso, 50);
+    }
+
+    /// The card finishes the checksum the driver started.
+    ///
+    /// Without this every frame carrying a transport checksum goes out wrong
+    /// and is dropped by whatever receives it. What that looks like from
+    /// inside the guest is a network that answers pings — the kernel computes
+    /// those itself — and completes no connection at all.
+    #[test]
+    fn a_checksum_is_finished_over_the_range_it_was_given() {
+        // A range whose one's-complement sum is easy to state: two words that
+        // add to 0xFFFF, so the checksum over them alone is zero.
+        let mut frame = vec![0u8; 8];
+        frame[0] = 0x12;
+        frame[1] = 0x34;
+        frame[2] = 0xED;
+        frame[3] = 0xCB;
+        insert_checksum(&mut frame, 0, 4, 0);
+        assert_eq!(
+            &frame[4..6],
+            &[0x00, 0x00],
+            "0x1234 + 0xEDCB = 0xFFFF, and what is written is its complement"
+        );
+
+        // And the seeded field is part of the sum, which is what makes the
+        // driver's pseudo-header carry through.
+        let mut frame = vec![0u8; 4];
+        frame[0] = 0x00;
+        frame[1] = 0x01;
+        frame[2] = 0x00;
+        frame[3] = 0x02;
+        insert_checksum(&mut frame, 0, 2, 0);
+        assert_eq!(
+            &frame[2..4],
+            &[0xFF, 0xFC],
+            "the value already at the write offset counts toward the sum"
+        );
     }
 
     /// An arriving frame is written into a buffer the driver left, and the

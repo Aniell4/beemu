@@ -58,6 +58,16 @@ pub const KVM_CREATE_IRQCHIP: u64 = io(0x60);
 pub const KVM_IRQ_LINE: u64 = iow(0x61, std::mem::size_of::<KvmIrqLevel>());
 pub const KVM_CREATE_PIT2: u64 = iow(0x77, std::mem::size_of::<KvmPitConfig>());
 pub const KVM_RUN: u64 = io(0x80);
+
+/// Hand KVM a signal mask to install for the span the guest is running, and
+/// restore afterwards. The argument is a `struct kvm_signal_mask`: a length
+/// followed by that many bytes of set, so the request's own size is just the
+/// four-byte header.
+pub const KVM_SET_SIGNAL_MASK: u64 = iow(0x8B, 4);
+
+/// The kernel's `sigset_t` is eight bytes — sixty-four signals — regardless of
+/// the much larger one the C library exposes.
+pub const KERNEL_SIGSET_LEN: usize = 8;
 pub const KVM_GET_REGS: u64 = ior(0x81, std::mem::size_of::<KvmRegs>());
 pub const KVM_SET_REGS: u64 = iow(0x82, std::mem::size_of::<KvmRegs>());
 pub const KVM_GET_SREGS: u64 = ior(0x83, std::mem::size_of::<KvmSregs>());

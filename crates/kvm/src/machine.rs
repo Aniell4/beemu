@@ -54,6 +54,7 @@ impl Machine {
         bus: &mut dyn Bus,
         pio: &mut dyn PioBus,
         max_exits: u64,
+        serviced: &mut dyn FnMut(&mut dyn Bus),
     ) -> io::Result<Stop> {
         for _ in 0..max_exits {
             match self.vcpu.run()? {
@@ -66,10 +67,12 @@ impl Machine {
                 } => {
                     self.pio_exits += 1;
                     self.service_pio(pio, out, size, port, count, data_offset);
+                    serviced(bus);
                 }
                 Exit::Mmio { addr, len, write } => {
                     self.mmio_exits += 1;
                     self.service_mmio(bus, addr, len, write);
+                    serviced(bus);
                 }
                 Exit::Hlt => {
                     self.halts += 1;

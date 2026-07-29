@@ -123,19 +123,28 @@ impl Tap {
     }
 
     /// Send a frame the guest transmitted.
+    ///
+    /// Retried when a signal cuts it short. The vCPU is interrupted by signals
+    /// deliberately — that is how it is pulled out of `KVM_RUN` — and those
+    /// signals arrive without `SA_RESTART`, so an unretried write loses a
+    /// frame every time one lands in this window.
     pub fn send(&self, frame: &[u8]) -> io::Result<usize> {
-        // SAFETY: writing `frame.len()` bytes from a slice we hold.
-        let n = unsafe {
-            libc::write(
-                self.fd.as_raw_fd(),
-                frame.as_ptr() as *const libc::c_void,
-                frame.len(),
-            )
-        };
-        if n < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(n as usize)
+        loop {
+            // SAFETY: writing `frame.len()` bytes from a slice we hold.
+            let n = unsafe {
+                libc::write(
+                    self.fd.as_raw_fd(),
+                    frame.as_ptr() as *const libc::c_void,
+                    frame.len(),
+                )
+            };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EINTR) {
+                return Err(e);
+            }
         }
     }
 

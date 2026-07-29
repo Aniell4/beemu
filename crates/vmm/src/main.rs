@@ -369,7 +369,8 @@ fn main() {
     };
     let nic = Rc::new(RefCell::new(
         beemu_devices::e1000::E1000::new(
-            (0 << 16) | (3 << 11),
+            // Bus 0, device 3, function 0.
+            3 << 11,
             // Locally administered, so it cannot collide with a real card.
             [0x52, 0x54, 0x00, 0xBE, 0xEE, 0x00],
             tap,
@@ -1631,6 +1632,17 @@ fn run_on_hardware(
         beemu_kvm::interrupt_periodically(100_000).expect("periodic wakeup");
     }
 
+    // A frame arriving on the wire wakes the machine rather than waiting for
+    // the next turn of the run loop. Without this the card is looked at once
+    // per periodic wakeup, and the guest's round trip to its own host is the
+    // wakeup period rather than the microsecond the wire actually costs.
+    //
+    // The thread only *waits*; it never touches the card. Reading a frame
+    // means writing it into a descriptor the guest owns, which needs the bus,
+    // and the bus belongs to the thread running the machine. So this waits for
+    // readability, pulls the vCPU out of its guest, and parks until that
+    // thread has drained the wire — which stops it spinning on a descriptor
+    // that stays readable until someone reads it.
     let vcpu = vm.create_vcpu(0).expect("create vcpu");
     // A vCPU starts with no CPUID at all, and a kernel that asks what it is
     // running on is told so little that it concludes i486 and refuses to
@@ -1639,6 +1651,25 @@ fn run_on_hardware(
         Ok(leaves) => vcpu.set_cpuid2(&leaves).expect("set cpuid"),
         Err(e) => eprintln!("beemu: could not read supported CPUID: {e}"),
     }
+
+    // A frame arriving on the wire wakes the machine, rather than being found
+    // on the next turn of the run loop. Without this the card is looked at
+    // once per periodic wakeup, and the guest's round trip to its own host
+    // costs the wakeup period rather than the microseconds the wire does.
+    //
+    // The watching thread never touches the card: a frame has to be written
+    // into a descriptor the guest owns, and guest memory belongs to the thread
+    // running the machine. It waits for readability, pulls the vCPU out, and
+    // parks until that thread has drained the wire.
+    if let Err(e) = vcpu.allow_wakeups() {
+        eprintln!("beemu: could not arrange vCPU wakeups: {e}");
+    }
+    let net_waker = nic.borrow().tap_fd().and_then(|fd| {
+        beemu_kvm::VcpuWaker::for_current_thread()
+            .wake_on_readable(fd)
+            .map_err(|e| eprintln!("beemu: could not watch the network: {e}"))
+            .ok()
+    });
     reset_vcpu(&vcpu).expect("reset state");
     let mut machine = beemu_kvm::machine::Machine::new(vcpu);
 
@@ -1670,8 +1701,9 @@ fn run_on_hardware(
             let t = start.elapsed().as_secs_f64();
             let ex = machine.pio_exits + machine.mmio_exits;
             eprintln!(
-                "beemu: kvm {t:.1}s {ex} exits ({:.0}/s)",
-                ex as f64 / t.max(1e-9)
+                "beemu: kvm {t:.1}s {ex} exits ({:.0}/s) {rounds} rounds ({:.0}/s)",
+                ex as f64 / t.max(1e-9),
+                rounds as f64 / t.max(1e-9)
             );
         }
         if dbg && (rounds < 8 || rounds.is_multiple_of(64)) {
@@ -1696,7 +1728,19 @@ fn run_on_hardware(
         // A budget rather than an unbounded run: the host still has a screen
         // to draw and keys to deliver, and a guest that touches no device
         // would otherwise never come back.
-        match machine.run(bus, pio, 4096) {
+        // A doorbell means the guest has queued a frame and expects it to go
+        // now. Servicing it inside the round matters because the guest halts
+        // immediately afterwards, and a halted guest under an in-kernel
+        // interrupt controller does not leave the guest at all — so the next
+        // chance to look would be the periodic wakeup, a hundred milliseconds
+        // later, which is what the round trip to the host used to cost.
+        let nic_for_service = std::rc::Rc::clone(&nic);
+        let mut serviced = move |bus: &mut dyn beemu_mem::Bus| {
+            if beemu_devices::e1000::doorbell_rang() {
+                nic_for_service.borrow_mut().kick(bus);
+            }
+        };
+        match machine.run(bus, pio, 4096, &mut serviced) {
             Ok(Stop::Halted) => {
                 // Halted with interrupts enabled: the guest is idle until a
                 // timer tick, which the kernel's PIT will deliver. Nothing to
@@ -1749,6 +1793,10 @@ fn run_on_hardware(
         // answers a register access and has no bus to read descriptors
         // through.
         nic.borrow_mut().kick(bus);
+        // The wire has been drained, so whoever is watching it may wait again.
+        if let Some(t) = &net_waker {
+            t.unpark();
+        }
         if dbg && rounds.is_multiple_of(16) {
             use std::sync::atomic::Ordering::Relaxed;
             eprintln!(
@@ -1759,6 +1807,7 @@ fn run_on_hardware(
                 nic.borrow().tx_frames,
                 nic.borrow().rx_frames,
             );
+            eprintln!("beemu: net wakes {}", beemu_kvm::VcpuWaker::wakes());
             eprintln!("beemu: nic {}", nic.borrow().ring_state());
         }
         if screen.quit.load(std::sync::atomic::Ordering::Relaxed) {

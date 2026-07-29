@@ -320,6 +320,89 @@ pub struct Vcpu {
 }
 
 impl Vcpu {
+    /// Make [`VcpuWaker::wake`] able to interrupt this vCPU without losing
+    /// wakeups. Call from the thread that will run it.
+    ///
+    /// The signal is blocked on this thread and handed to KVM, which unblocks
+    /// it for exactly the span the guest is executing and restores the mask on
+    /// the way out. That handover is the whole point: a signal delivered while
+    /// the run loop is between guest entries — servicing a device, drawing,
+    /// draining the wire — runs a handler that does nothing and is then gone,
+    /// and the thread proceeds into the guest and stays there until the next
+    /// periodic wakeup. Blocked instead, it stays pending and is delivered the
+    /// instant the guest is entered, which turns it back into the immediate
+    /// return it was meant to be.
+    pub fn allow_wakeups(&self) -> io::Result<()> {
+        extern "C" fn on_wake(_: libc::c_int) {}
+
+        // SAFETY: the handler is async-signal-safe: it has no body. The masks
+        // are live, correctly sized structures for the calls they are given
+        // to, and the ioctl argument is the layout the request documents.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_wake as extern "C" fn(libc::c_int) as usize;
+            // Deliberately not SA_RESTART: the return is the point.
+            sa.sa_flags = 0;
+            if libc::sigaction(WAKE_SIGNAL, &sa, std::ptr::null_mut()) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            let mut wake_only: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut wake_only);
+            libc::sigaddset(&mut wake_only, WAKE_SIGNAL);
+            if libc::pthread_sigmask(libc::SIG_BLOCK, &wake_only, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            // What the mask should be *inside* the guest: whatever it is now,
+            // less the one signal that is allowed to cut the guest short.
+            let mut in_guest: libc::sigset_t = std::mem::zeroed();
+            if libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut in_guest) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            libc::sigdelset(&mut in_guest, WAKE_SIGNAL);
+
+            let mut arg = [0u8; 4 + KERNEL_SIGSET_LEN];
+            arg[0..4].copy_from_slice(&(KERNEL_SIGSET_LEN as u32).to_le_bytes());
+            // The C library's set is larger than the kernel's, but the low
+            // eight bytes are the same sixty-four signals in the same order.
+            std::ptr::copy_nonoverlapping(
+                &in_guest as *const libc::sigset_t as *const u8,
+                arg[4..].as_mut_ptr(),
+                KERNEL_SIGSET_LEN,
+            );
+            ioctl(
+                self.fd.as_raw_fd(),
+                KVM_SET_SIGNAL_MASK,
+                arg.as_ptr() as u64,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Consume any wake signal left pending by an interrupted entry.
+    ///
+    /// The signal is blocked on this thread, which is what stops a wakeup
+    /// being lost — but it also means its handler never runs, so the kernel
+    /// holds it pending indefinitely. KVM unblocks it for the guest, finds it
+    /// already pending, and returns straight back out. Left undrained it turns
+    /// every subsequent entry into an instant return and the guest never
+    /// executes another instruction.
+    fn drain_wake_signal(&self) {
+        // SAFETY: a zero timeout makes this a non-blocking check of this
+        // thread's pending set, and both structures are live and owned here.
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, WAKE_SIGNAL);
+            let now = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            while libc::sigtimedwait(&set, std::ptr::null_mut(), &now) > 0 {}
+        }
+    }
+
     /// Enter the guest. Returns when the guest exits to userspace.
     pub fn run(&mut self) -> io::Result<Exit> {
         // SAFETY: KVM_RUN takes no argument.
@@ -329,7 +412,10 @@ impl Vcpu {
             // back from a guest that would otherwise never return — one that
             // has halted, or is simply running. The exit description belongs
             // to the *previous* exit and must not be read as if it were new.
-            Err(e) if e.raw_os_error() == Some(libc::EINTR) => return Ok(Exit::Interrupted),
+            Err(e) if e.raw_os_error() == Some(libc::EINTR) => {
+                self.drain_wake_signal();
+                return Ok(Exit::Interrupted);
+            }
             Err(e) => return Err(e),
         }
         Ok(self.exit())
@@ -500,6 +586,99 @@ pub enum Exit {
     /// its own. Nothing happened; the caller may look around and re-enter.
     Interrupted,
     Other(u32),
+}
+
+/// A handle that pulls a vCPU out of `KVM_RUN` from another thread.
+///
+/// Hardware does not wait to be asked. A frame lands on the wire, the card
+/// raises its interrupt, and the processor leaves what it was doing to deal
+/// with it. A device that is instead serviced once per turn of the run loop
+/// answers at the run loop's pace rather than the wire's — with a hundred
+/// millisecond wakeup that is a hundred millisecond ping, on a link where the
+/// two ends are the same machine.
+///
+/// This is a targeted wakeup, not the periodic one: see [`WAKE_SIGNAL`] for
+/// why it uses a signal of its own, and [`Vcpu::allow_wakeups`], which must be
+/// called on the vCPU's thread before a wakeup can be relied on to arrive.
+/// The signal that pulls a vCPU out of its guest.
+///
+/// Not `SIGALRM`: that one is the process-wide periodic wakeup, delivered by
+/// an interval timer to whichever thread will take it. This one is aimed at a
+/// specific thread and is blocked everywhere it is not wanted, which is what
+/// makes the handover in [`Vcpu::allow_wakeups`] work.
+pub const WAKE_SIGNAL: libc::c_int = libc::SIGUSR1;
+
+static WAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+pub struct VcpuWaker(libc::pthread_t);
+
+// SAFETY: a thread handle is an opaque id, and `pthread_kill` is specified to
+// be safe to call from any thread.
+unsafe impl Send for VcpuWaker {}
+unsafe impl Sync for VcpuWaker {}
+
+impl VcpuWaker {
+    /// Make a waker for the calling thread, which must be the one that runs
+    /// the vCPU.
+    pub fn for_current_thread() -> Self {
+        // SAFETY: takes no arguments and cannot fail.
+        Self(unsafe { libc::pthread_self() })
+    }
+
+    /// How many times a vCPU has been pulled out of its guest this way, so
+    /// that a device serviced by a waker can be told apart from one serviced
+    /// by the periodic wakeup it was meant to replace.
+    pub fn wakes() -> u64 {
+        WAKES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Interrupt the vCPU so the run loop gets control.
+    ///
+    /// Only reliable once [`Vcpu::allow_wakeups`] has been called on the
+    /// target thread; without it a signal that arrives while the thread is
+    /// outside the guest is discarded.
+    pub fn wake(&self) {
+        WAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the thread is alive for as long as the machine is, and the
+        // signal has a handler that does nothing beyond causing the return.
+        unsafe {
+            libc::pthread_kill(self.0, WAKE_SIGNAL);
+        }
+    }
+
+    /// Wake the vCPU whenever `fd` has something to read.
+    ///
+    /// The returned handle is the watcher, which parks itself after each
+    /// wakeup and must be unparked once the descriptor has been drained.
+    /// Without that handshake it would wake the vCPU again immediately, since
+    /// a descriptor with unread data stays readable — the park is how the
+    /// watcher is told the run loop has caught up.
+    ///
+    /// The watcher deliberately does no reading of its own: what arrives has
+    /// to be written into guest memory, and guest memory belongs to the thread
+    /// running the machine.
+    pub fn wake_on_readable(self, fd: RawFd) -> io::Result<std::thread::Thread> {
+        let handle = std::thread::Builder::new()
+            .name("beemu-wake".into())
+            .spawn(move || {
+                loop {
+                    let mut p = libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: one descriptor, which outlives this thread.
+                    let r = unsafe { libc::poll(&mut p, 1, -1) };
+                    if r < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                        return;
+                    }
+                    self.wake();
+                    std::thread::park();
+                }
+            })?;
+        Ok(handle.thread().clone())
+    }
 }
 
 /// Arrange for a signal to interrupt `KVM_RUN` periodically.
