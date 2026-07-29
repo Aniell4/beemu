@@ -76,6 +76,23 @@ const REG_TDT: u64 = 0x3818;
 /// only ever one driver asking.
 const REG_EXTCNF_CTRL: u64 = 0x0F00;
 
+// The statistics block. The driver sweeps all of these every couple of
+// seconds and adds what it finds to its own running totals.
+const REG_GPRC: u64 = 0x4074; // good packets received
+const REG_BPRC: u64 = 0x4078; // of which broadcast
+const REG_MPRC: u64 = 0x407C; // and multicast
+const REG_GPTC: u64 = 0x4080; // good packets transmitted
+const REG_GORCL: u64 = 0x4088; // good octets received, low half
+const REG_GORCH: u64 = 0x408C; // and high, the read that clears the pair
+const REG_GOTCL: u64 = 0x4090; // good octets transmitted, likewise
+const REG_GOTCH: u64 = 0x4094;
+const REG_TORL: u64 = 0x40C0; // total octets received, good or not
+const REG_TORH: u64 = 0x40C4;
+const REG_TOTL: u64 = 0x40C8; // total octets transmitted
+const REG_TOTH: u64 = 0x40CC;
+const REG_TPR: u64 = 0x40D0; // total packets received
+const REG_TPT: u64 = 0x40D4; // total packets transmitted
+
 const REG_RAL0: u64 = 0x5400; // the MAC address, low four bytes
 const REG_RAH0: u64 = 0x5404; // and high two, with a validity bit
 
@@ -226,6 +243,67 @@ pub struct E1000 {
     tucse: u16,
     pub tx_frames: u64,
     pub rx_frames: u64,
+    stats: Stats,
+}
+
+/// The counters a driver reads to fill in the interface's statistics.
+///
+/// Every one of them is cleared by being read: the register reports what has
+/// happened since the last time it was asked and is emptied by answering. The
+/// driver polls them and accumulates them into its own totals, which is why
+/// registers that always read zero leave `rx_packets` and `tx_packets` at zero
+/// however much traffic crosses the card — the counters are the card's to keep
+/// and the driver has no other source for them.
+///
+/// The reads happen through `&self`, as any register read does, so these hold
+/// their values in cells.
+#[derive(Default)]
+struct Stats {
+    /// Good packets received and transmitted, which is what becomes
+    /// `rx_packets` and `tx_packets`.
+    gprc: std::cell::Cell<u32>,
+    gptc: std::cell::Cell<u32>,
+    /// And their octets, which become `rx_bytes` and `tx_bytes`. These are
+    /// sixty-four bit counters split across two registers.
+    gorc: std::cell::Cell<u64>,
+    gotc: std::cell::Cell<u64>,
+    /// Totals, which count everything rather than only what was good.
+    tpr: std::cell::Cell<u32>,
+    tpt: std::cell::Cell<u32>,
+    tor: std::cell::Cell<u64>,
+    tot: std::cell::Cell<u64>,
+    /// Broadcast and multicast received, counted separately because the
+    /// driver reports multicast on its own.
+    bprc: std::cell::Cell<u32>,
+    mprc: std::cell::Cell<u32>,
+}
+
+impl Stats {
+    /// Read a counter and clear it, which is what reading one does.
+    fn take(c: &std::cell::Cell<u32>) -> u32 {
+        c.replace(0)
+    }
+
+    /// The low half of a sixty-four bit counter. Reading it does *not* clear:
+    /// the driver reads the low register for the value and the high one to
+    /// clear, so clearing on the low read would throw the count away before
+    /// the second read could see it.
+    fn low(c: &std::cell::Cell<u64>) -> u32 {
+        c.get() as u32
+    }
+
+    /// The high half, which clears the whole counter.
+    fn high(c: &std::cell::Cell<u64>) -> u32 {
+        (c.replace(0) >> 32) as u32
+    }
+
+    fn add(c: &std::cell::Cell<u32>, n: u32) {
+        c.set(c.get().wrapping_add(n));
+    }
+
+    fn add64(c: &std::cell::Cell<u64>, n: u64) {
+        c.set(c.get().wrapping_add(n));
+    }
 }
 
 impl E1000 {
@@ -291,6 +369,7 @@ impl E1000 {
             tucse: 0,
             tx_frames: 0,
             rx_frames: 0,
+            stats: Stats::default(),
         }
     }
 
@@ -428,6 +507,10 @@ impl E1000 {
                         let _ = tap.send(&frame);
                     }
                     self.tx_frames += 1;
+                    Stats::add(&self.stats.gptc, 1);
+                    Stats::add(&self.stats.tpt, 1);
+                    Stats::add64(&self.stats.gotc, frame.len() as u64);
+                    Stats::add64(&self.stats.tot, frame.len() as u64);
                     frame.clear();
                     wanted = 0;
                 }
@@ -484,6 +567,19 @@ impl E1000 {
         bus.write32(at + 8, u32::from(RXD_STAT_DD | RXD_STAT_EOP));
         self.rdh = next;
         self.rx_frames += 1;
+        Stats::add(&self.stats.gprc, 1);
+        Stats::add(&self.stats.tpr, 1);
+        Stats::add64(&self.stats.gorc, frame.len() as u64);
+        Stats::add64(&self.stats.tor, frame.len() as u64);
+        // The first byte of the destination address says how it was sent: the
+        // low bit marks a group address, and all ones is the broadcast.
+        match frame.first() {
+            Some(_) if frame[..6.min(frame.len())] == [0xFF; 6] => {
+                Stats::add(&self.stats.bprc, 1)
+            }
+            Some(first) if first & 1 != 0 => Stats::add(&self.stats.mprc, 1),
+            _ => {}
+        }
         self.raise(ICR_RXT0);
         true
     }
@@ -794,6 +890,20 @@ impl Mmio for E1000 {
             REG_TDLEN => self.tdlen,
             REG_TDH => self.tdh,
             REG_TDT => self.tdt,
+            REG_GPRC => Stats::take(&self.stats.gprc),
+            REG_BPRC => Stats::take(&self.stats.bprc),
+            REG_MPRC => Stats::take(&self.stats.mprc),
+            REG_GPTC => Stats::take(&self.stats.gptc),
+            REG_TPR => Stats::take(&self.stats.tpr),
+            REG_TPT => Stats::take(&self.stats.tpt),
+            REG_GORCL => Stats::low(&self.stats.gorc),
+            REG_GORCH => Stats::high(&self.stats.gorc),
+            REG_GOTCL => Stats::low(&self.stats.gotc),
+            REG_GOTCH => Stats::high(&self.stats.gotc),
+            REG_TORL => Stats::low(&self.stats.tor),
+            REG_TORH => Stats::high(&self.stats.tor),
+            REG_TOTL => Stats::low(&self.stats.tot),
+            REG_TOTH => Stats::high(&self.stats.tot),
             REG_RAL0 => u32::from_le_bytes([self.mac[0], self.mac[1], self.mac[2], self.mac[3]]),
             // The high half carries a bit saying the address is valid.
             REG_RAH0 => u32::from(u16::from_le_bytes([self.mac[4], self.mac[5]])) | (1 << 31),
@@ -1065,6 +1175,46 @@ mod tests {
         assert_eq!(c.tx_frames, 1, "the frame was taken");
         assert_eq!(c.mmio_read(REG_TDH, 4), 1, "the head followed the tail");
         assert_eq!(bus.read8(0x100C) & TXD_STA_DD, TXD_STA_DD, "reported done");
+    }
+
+    /// The statistics registers count what crosses the card, and are emptied
+    /// by being read.
+    ///
+    /// The driver has no other source for `rx_packets` and `tx_packets`: it
+    /// sweeps these every couple of seconds and adds what it finds to its own
+    /// totals. Registers that always answer zero leave the guest reporting an
+    /// interface that has never carried anything, however much it has.
+    #[test]
+    fn the_statistics_count_traffic_and_clear_when_read() {
+        let mut bus = PhysBus::new(1 << 20);
+        let mut c = card();
+        c.mmio_write(REG_RCTL, 4, RCTL_EN as u64);
+        c.mmio_write(REG_RDBAL, 4, 0x2000);
+        c.mmio_write(REG_RDLEN, 4, 16 * 8);
+        c.mmio_write(REG_RDT, 4, 4);
+        for i in 0..4u64 {
+            bus.write32(0x2000 + i * 16, 0x9000 + (i as u32) * 0x100);
+            bus.write32(0x2004 + i * 16, 0);
+        }
+
+        // One addressed to us, one broadcast.
+        let mut unicast = [0x11u8; 60];
+        unicast[..6].copy_from_slice(&c.mac());
+        assert!(c.receive(&mut bus, &unicast));
+        assert!(c.receive(&mut bus, &[0xFFu8; 60]));
+
+        assert_eq!(c.mmio_read(REG_TPR, 4), 2, "both were counted");
+        assert_eq!(c.mmio_read(REG_TPR, 4), 0, "and reading emptied the count");
+        assert_eq!(c.mmio_read(REG_BPRC, 4), 1, "one of them was a broadcast");
+
+        // The octet counters are sixty-four bit and split. Reading the low
+        // half must not clear, or the driver — which reads low for the value
+        // and high to clear — throws the count away before it can use it.
+        c.stats.gprc.set(0);
+        assert_eq!(c.mmio_read(REG_GORCL, 4), 120, "two sixty-byte frames");
+        assert_eq!(c.mmio_read(REG_GORCL, 4), 120, "still there for the driver");
+        c.mmio_read(REG_GORCH, 4);
+        assert_eq!(c.mmio_read(REG_GORCL, 4), 0, "the high read cleared the pair");
     }
 
     /// A context descriptor sets up offload and contributes no bytes.
