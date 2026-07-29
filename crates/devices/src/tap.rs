@@ -57,9 +57,28 @@ impl Tap {
             Err(e) => return Err(e),
         };
         tap.ensure_up();
-        tap.ensure_address();
-        tap.ensure_route_outward();
         Ok(tap)
+    }
+
+    /// Set the host end up as the guest's way onto the network: give it the
+    /// address the guest talks to, allow forwarding, and translate the guest's
+    /// addresses on the way out.
+    ///
+    /// Deliberately *not* part of opening the interface. Attaching to a TAP
+    /// and claiming a subnet on the host are different things, and conflating
+    /// them means anything that opens one for any reason reconfigures the
+    /// host's routing. That is not hypothetical: the test that checks a frame
+    /// reaches the kernel opens an interface of its own, and while this ran
+    /// from `open` every test run gave that interface the guest's address —
+    /// two routes to the same subnet, with the wrong one winning. The guest's
+    /// pings arrived on one interface and the host answered out of the other,
+    /// which looks exactly like a network that drops everything.
+    ///
+    /// Only the machine calls this, and only for the interface it is actually
+    /// putting a guest behind.
+    pub fn provision_host(&self) {
+        self.ensure_address();
+        self.ensure_route_outward();
     }
 
     /// Give the host end an address on the guest's link, if it has none.

@@ -242,6 +242,8 @@ pub struct E1000 {
     tucso: u8,
     tucse: u16,
     pub tx_frames: u64,
+    /// Frames the card accepted and then could not put on the wire.
+    pub tx_dropped: u64,
     pub rx_frames: u64,
     stats: Stats,
 }
@@ -368,6 +370,7 @@ impl E1000 {
             tucso: 0,
             tucse: 0,
             tx_frames: 0,
+            tx_dropped: 0,
             rx_frames: 0,
             stats: Stats::default(),
         }
@@ -504,7 +507,18 @@ impl E1000 {
                         insert_checksum(&mut frame, self.ipcss, self.ipcso, self.ipcse);
                     }
                     if let Some(tap) = &self.tap {
-                        let _ = tap.send(&frame);
+                        // A write that fails means the frame is gone and the
+                        // guest will never hear about it — the card reports
+                        // the descriptor done either way. Discarding the error
+                        // silently makes that indistinguishable from a network
+                        // that simply has nobody on it, so it is counted and
+                        // the first one is named.
+                        if let Err(e) = tap.send(&frame) {
+                            self.tx_dropped += 1;
+                            if self.tx_dropped == 1 {
+                                eprintln!("beemu: nic: cannot write to the wire: {e}");
+                            }
+                        }
                     }
                     self.tx_frames += 1;
                     Stats::add(&self.stats.gptc, 1);

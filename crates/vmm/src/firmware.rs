@@ -47,6 +47,17 @@ pub struct E820Entry {
 pub const E820_USABLE: u32 = 1;
 pub const E820_RESERVED: u32 = 2;
 
+/// Where the 32-bit hole for memory-mapped devices begins.
+///
+/// RAM stops here and resumes above 4 GiB, which is what a real machine does
+/// with more than about three gigabytes fitted. Every device window lives
+/// between here and 4 GiB — the framebuffer, the network card, the local
+/// APIC, the structures KVM keeps for itself — so nothing may be mapped as
+/// RAM across it. The memory map handed to the guest and the mapping actually
+/// installed have to agree about this, which is why the constant is shared
+/// rather than written down twice.
+pub const PCI_HOLE: u64 = 0xC000_0000;
+
 /// Describe a machine with `ram_bytes` of RAM.
 ///
 /// The VMM authors this rather than the firmware deriving it, because the VMM
@@ -73,7 +84,6 @@ pub fn memory_map(ram_bytes: u64) -> Vec<E820Entry> {
     // Extended memory, stopping below the 32-bit PCI hole. Anything that does
     // not fit reappears above 4 GiB, which is what a real machine does with
     // more than about 3 GiB fitted.
-    const PCI_HOLE: u64 = 0xC000_0000;
     let low_len = ram_bytes.saturating_sub(0x10_0000).min(PCI_HOLE - 0x10_0000);
     if low_len > 0 {
         map.push(E820Entry {

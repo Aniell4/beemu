@@ -443,6 +443,9 @@ fn main() {
     // whose network mysteriously does not exist.
     let tap = match beemu_devices::tap::Tap::open("beemu0") {
         Ok(t) => {
+            // This is the interface the guest sits behind, so it is the one
+            // that gets an address, forwarding and translation.
+            t.provision_host();
             println!("beemu: network on {}", t.name());
             Some(t)
         }
@@ -1679,9 +1682,41 @@ fn run_on_hardware(
     // memory here; the display is drawn by copying it out before a frame.
     // SAFETY: `mem` outlives the VM — both are dropped when this returns, and
     // the vCPU cannot run after that.
+    //
+    // RAM stops at the 32-bit device hole and resumes above 4 GiB, which is
+    // what the memory map handed to the guest already says and what a real
+    // machine with more than about three gigabytes does. Mapping it as one
+    // flat span instead put guest RAM straight through the device windows: the
+    // framebuffer's slot then overlapped it and the kernel refused the second
+    // region outright, which is the honest failure — the quiet version would
+    // have been RAM and a device answering for the same address.
+    let low_len = ram_size.min(beemu::firmware::PCI_HOLE);
+    // SAFETY: `mem` outlives the VM — both are dropped when this returns, and
+    // the vCPU cannot run after that.
     unsafe {
-        vm.set_user_memory_region(0, ram_size, mem.as_ptr())
+        vm.set_user_memory_region(0, low_len, mem.as_ptr())
             .expect("map guest memory");
+        if ram_size > low_len {
+            vm.set_user_memory_region(
+                0x1_0000_0000,
+                ram_size - low_len,
+                mem.as_ptr().add(low_len as usize),
+            )
+            .expect("map guest memory above 4 GiB");
+        }
+    }
+    if ram_size > low_len {
+        // The bus reaches guest RAM by treating a physical address as an
+        // offset into one mapping, which stops being true once memory is
+        // split. The guest itself is unaffected — it runs on the mappings
+        // above — but everything that reaches into its memory from outside
+        // does so through the bus: device transfers, and the debug reads.
+        // Rather than let those quietly read the wrong bytes, say so.
+        eprintln!(
+            "beemu: {} MiB is above the 4 GiB line; device transfers to it are \
+             not addressable yet and may fail",
+            (ram_size - low_len) / (1024 * 1024)
+        );
     }
 
     // Video memory, on the same terms and for the same reason. A framebuffer
@@ -1873,17 +1908,25 @@ fn run_on_hardware(
         }
         clock.advance_instructions(4096);
 
-        // "Settled" means the guest has stopped touching devices, not that it
-        // stopped for any particular reason. The periodic wakeup makes every
-        // round end the same way whether the guest is busy or idle, so the
-        // stop reason says nothing; the exit count does.
+        // "Settled" means the guest has stopped *working*, not that it has gone
+        // completely silent. The periodic wakeup makes every round end the same
+        // way whether the guest is busy or idle, so the stop reason says
+        // nothing and the exit count has to.
+        //
+        // It is a rate rather than a total. Requiring absolute silence worked
+        // only while the machine had no display: a console with a blinking
+        // cursor damages a region twice a second, and the driver answers each
+        // one by writing the panning registers, so an idle prompt now ticks
+        // along at a couple of exits per round forever and never once looks
+        // still. A real machine at an idle prompt does the same.
+        const IDLE_EXITS_PER_ROUND: u64 = 8;
         let exits_now = machine.pio_exits + machine.mmio_exits;
-        if exits_now == exits_seen {
+        if exits_now - exits_seen <= IDLE_EXITS_PER_ROUND {
             idle_rounds += 1;
         } else {
             idle_rounds = 0;
-            exits_seen = exits_now;
         }
+        exits_seen = exits_now;
 
         if let Some(text) = &keys_text {
             if idle_rounds >= KEYS_IDLE_ROUNDS && keys_sent < KEYS_MAX {
@@ -1918,6 +1961,9 @@ fn run_on_hardware(
                 nic.borrow().tx_frames,
                 nic.borrow().rx_frames,
             );
+            if nic.borrow().tx_dropped > 0 {
+                eprintln!("beemu: nic dropped {} frames on write", nic.borrow().tx_dropped);
+            }
             eprintln!("beemu: net wakes {}", beemu_kvm::VcpuWaker::wakes());
             eprintln!("beemu: nic {}", nic.borrow().ring_state());
         }
