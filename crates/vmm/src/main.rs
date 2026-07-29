@@ -635,6 +635,28 @@ fn main() {
         Rc::new(RefCell::new(beemu_devices::ide::IdeControlPort::new(ide.clone()))),
     );
 
+    // The sound card. Its samples go to the host's speakers if there are any;
+    // if there are not, the card still works — streams run, positions advance,
+    // interrupts fire — which is a machine with nothing plugged into the jack
+    // rather than a machine with no sound card.
+    let hda = Rc::new(RefCell::new(
+        // Bus 0, device 6, function 0.
+        beemu_devices::hda::Hda::new(6 << 11)
+            .with_irq(pic.clone(), beemu_devices::hda::DEFAULT_IRQ),
+    ));
+    if env::var("BEEMU_HEADLESS").is_err() {
+        hda.borrow_mut()
+            .set_sink(Box::new(beemu::audio::HostSink::new()));
+    }
+    pci_hb
+        .borrow_mut()
+        .register(Box::new(beemu_devices::hda::HdaPci(hda.clone())));
+    bus.register_mmio(
+        beemu_devices::hda::DEFAULT_BAR,
+        beemu_devices::hda::BAR_LEN,
+        hda.clone(),
+    );
+
     // The SATA controller, which is what a machine of this decade has and
     // what Windows' installer looks for. `BEEMU_SATA` names an image for it;
     // the IDE channels below stay fitted, because the firmware boots through
@@ -1062,6 +1084,7 @@ fn main() {
             vram_mem,
             gpu.clone(),
             usb.clone(),
+            hda.clone(),
             ahci.clone(),
         );
         return;
@@ -1843,6 +1866,7 @@ fn run_on_hardware(
     vram: beemu_kvm::GuestMemory,
     gpu: Rc<RefCell<beemu_gpu::vbe::Display>>,
     usb: Rc<RefCell<beemu_devices::xhci::Xhci>>,
+    hda: Rc<RefCell<beemu_devices::hda::Hda>>,
     ahci: Rc<RefCell<beemu_devices::ahci::Ahci>>,
 ) {
     use beemu_kvm::machine::{reset_vcpu, Stop};
@@ -2069,6 +2093,7 @@ fn run_on_hardware(
         let nic_for_service = std::rc::Rc::clone(&nic);
         let usb_for_service = std::rc::Rc::clone(&usb);
         let ahci_for_service = std::rc::Rc::clone(&ahci);
+        let hda_for_service = std::rc::Rc::clone(&hda);
         let mut serviced = move |bus: &mut dyn beemu_mem::Bus| {
             if beemu_devices::e1000::doorbell_rang() {
                 nic_for_service.borrow_mut().kick(bus);
@@ -2086,6 +2111,13 @@ fn run_on_hardware(
             // stopped dead while probing storage.
             if ahci_for_service.borrow().wants_service() {
                 ahci_for_service.borrow_mut().service(bus);
+            }
+            // And the sound card, which owes samples whenever a stream is
+            // running — that is a debt to the wall clock rather than to
+            // anything the guest did, so nothing else would bring the machine
+            // round to pay it.
+            if hda_for_service.borrow().wants_service() {
+                hda_for_service.borrow_mut().service(bus);
             }
         };
         match machine.run(bus, pio, 4096, &mut serviced) {
@@ -2185,6 +2217,9 @@ fn run_on_hardware(
             );
             if nic.borrow().tx_dropped > 0 {
                 eprintln!("beemu: nic dropped {} frames on write", nic.borrow().tx_dropped);
+            }
+            if hda.borrow().played_bytes > 0 {
+                eprintln!("beemu: audio {} bytes played", hda.borrow().played_bytes);
             }
             if std::env::var("BEEMU_USBDBG").is_ok() {
                 eprintln!("beemu: usb {}", beemu_devices::xhci::trace_text());

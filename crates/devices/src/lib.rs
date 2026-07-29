@@ -53,6 +53,9 @@ pub mod disk;
 /// The SATA controller, which is what a machine of this decade actually has.
 pub mod ahci;
 
+/// The sound card: an Intel HD Audio controller with one codec on its link.
+pub mod hda;
+
 pub use pic::Pic;
 pub use pit::Pit;
 pub use uart::Uart16550;

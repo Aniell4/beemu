@@ -4,6 +4,9 @@
 /// variables — the definition a manager edits.
 pub mod config;
 
+/// Joining the guest's sound card to the host's speakers.
+pub mod audio;
+
 pub mod bios;
 
 /// The guest's firmware: real 16-bit x86 code the guest executes, and the

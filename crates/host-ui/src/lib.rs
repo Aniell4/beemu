@@ -11,6 +11,9 @@
 //! program run, we leak the SDL and TTF contexts to obtain `'static` lifetimes,
 //! avoiding complex self-referential struct gymnastics.
 
+/// Playing the guest's samples on the host.
+pub mod audio;
+
 use beemu_gpu::{VgaText, VGA_TEXT_COLS, VGA_TEXT_ROWS};
 
 /// The standard VGA 16-color palette (indices 0..16).
