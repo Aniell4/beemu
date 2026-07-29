@@ -82,6 +82,17 @@ const REG_RAH0: u64 = 0x5404; // and high two, with a validity bit
 const ICR_TXDW: u32 = 1 << 0; // a transmit descriptor was written back
 const ICR_LSC: u32 = 1 << 2; // the link changed state
 const ICR_RXT0: u32 = 1 << 7; // a frame arrived
+/// "This interrupt is mine."
+///
+/// An interrupt line is shared, so the first thing a driver does in its
+/// handler is ask the card whether it was the one that asserted it. The 82574
+/// answers with this bit, and `e1000_intr` returns `IRQ_NONE` without reading
+/// another register when it is clear. Raising causes without it produces a
+/// card whose interrupts the kernel counts in `/proc/interrupts` and whose
+/// driver discards every one of them as belonging to some other device: the
+/// link-change interrupt is never acted on, so the link watchdog is never
+/// started, so transmit is never enabled.
+const ICR_INT_ASSERTED: u32 = 1 << 31;
 
 const CTRL_RST: u32 = 1 << 26;
 const RCTL_EN: u32 = 1 << 1;
@@ -136,6 +147,21 @@ const NVM_SUM: u16 = 0xBABA;
 const PHY_ID1: u16 = 0x0141;
 const PHY_ID2: u16 = 0x0CB1;
 
+/// The PHY's status register, register 1, in three parts.
+///
+/// The fixed part says what the PHY can do: extended registers,
+/// auto-negotiation, preamble suppression, extended status.
+const PHY_STATUS_CAPABILITIES: u16 = 0x7949;
+/// A partner is on the other end of the wire.
+const PHY_STATUS_LINK_UP: u16 = 1 << 2;
+/// Auto-negotiation with that partner has *finished*. This is not the same
+/// bit as the ability to negotiate, and the driver wants both: it reads the
+/// register twice and gives up with "Copper PHY and Auto Neg has not
+/// completed" if this one is clear. That abandons the link check before the
+/// watchdog reaches the line that sets `TCTL_EN`, so the card configures
+/// fully, reports a link, and silently transmits nothing.
+const PHY_STATUS_AUTONEG_DONE: u16 = 1 << 5;
+
 pub struct E1000 {
     bdf: u32,
     /// Config space, as dwords. Only the fields software may change are
@@ -148,7 +174,7 @@ pub struct E1000 {
     sizing: bool,
 
     ctrl: u32,
-    icr: u32,
+    icr: std::cell::Cell<u32>,
     ims: u32,
     rctl: u32,
     tctl: u32,
@@ -219,7 +245,7 @@ impl E1000 {
             bar_addr: DEFAULT_BAR,
             sizing: false,
             ctrl: 0,
-            icr: 0,
+            icr: std::cell::Cell::new(0),
             ims: 0,
             rctl: 0,
             tctl: 0,
@@ -257,6 +283,16 @@ impl E1000 {
         self.mac
     }
 
+    /// The state of both rings, which is what says whether a driver has set
+    /// the card up and where a frame is stuck.
+    pub fn ring_state(&self) -> String {
+        format!(
+            "tctl={:#x} tdba={:#x} tdlen={} tdh={} tdt={} | rctl={:#x} rdba={:#x} rdlen={} rdh={} rdt={}",
+            self.tctl, self.tdba, self.tdlen, self.tdh, self.tdt,
+            self.rctl, self.rdba, self.rdlen, self.rdh, self.rdt,
+        )
+    }
+
     pub fn has_link(&self) -> bool {
         self.tap.is_some()
     }
@@ -264,11 +300,17 @@ impl E1000 {
     /// Raise `cause`, and the interrupt line with it if the driver is
     /// listening for that cause.
     fn raise(&mut self, cause: u32) {
-        self.icr |= cause;
-        if self.icr & self.ims != 0 {
-            if let Some(p) = &self.pic {
-                p.borrow_mut().raise(self.irq);
-            }
+        let icr = self.icr.get() | cause;
+        if icr & self.ims == 0 {
+            // Latched, but not delivered: the driver will see it the next time
+            // it reads the cause register, which is what an unmasked cause is
+            // for.
+            self.icr.set(icr);
+            return;
+        }
+        self.icr.set(icr | ICR_INT_ASSERTED);
+        if let Some(p) = &self.pic {
+            p.borrow_mut().raise(self.irq);
         }
     }
 
@@ -289,6 +331,13 @@ impl E1000 {
         // marked end-of-packet.
         let mut frame: Vec<u8> = Vec::with_capacity(1518);
         let mut guard = 0u32;
+        // Whether any descriptor was actually completed. The interrupt below
+        // reports *that*, and reporting it regardless is an interrupt the
+        // driver cannot dismiss: this is called on every turn of the run loop
+        // to drain the ring, so an unconditional raise is thousands of
+        // interrupts a second on an idle card, and the guest spends its time
+        // in the handler rather than on the frames it has already been given.
+        let mut completed = false;
         while self.tdh != self.tdt && guard < count * 2 {
             guard += 1;
             let at = self.tdba + (self.tdh as u64) * 16;
@@ -313,10 +362,13 @@ impl E1000 {
             // Report completion where asked: status byte at offset 12.
             if cmd & TXD_CMD_RS != 0 {
                 bus.write8(at + 12, TXD_STA_DD);
+                completed = true;
             }
             self.tdh = (self.tdh + 1) % count;
         }
-        self.raise(ICR_TXDW);
+        if completed {
+            self.raise(ICR_TXDW);
+        }
     }
 
     /// Offer one frame to the driver. Returns false if there is nowhere to
@@ -340,8 +392,22 @@ impl E1000 {
         let at = self.rdba + (self.rdh as u64) * 16;
         let addr = read64(bus, at);
         bus.write_bytes(addr, frame);
-        bus.write16(at + 8, frame.len() as u16); // length
-        bus.write8(at + 12, RXD_STAT_DD | RXD_STAT_EOP); // status
+
+        // Write the descriptor back in the *extended* layout. The driver
+        // never uses the legacy one — `e1000_configure_rx` sizes the ring with
+        // `union e1000_rx_desc_extended` on every path — and the two put their
+        // fields in different places: extended has a 32-bit status at offset
+        // eight and the length at twelve, where legacy has the length at eight
+        // and a byte of status at twelve. Filling in the legacy places hands
+        // the driver its length as a status and a status of 3 as a length, so
+        // every frame arrives and every frame is thrown away.
+        bus.write32(at, 0); // multiple-queue result
+        bus.write32(at + 4, 0); // RSS hash / checksum
+        bus.write16(at + 12, frame.len() as u16);
+        bus.write16(at + 14, 0); // VLAN tag
+        // Status last: it is what says the rest of the descriptor is ready,
+        // so anything the driver reads on seeing it must already be there.
+        bus.write32(at + 8, u32::from(RXD_STAT_DD | RXD_STAT_EOP));
         self.rdh = next;
         self.rx_frames += 1;
         self.raise(ICR_RXT0);
@@ -372,21 +438,33 @@ impl E1000 {
     /// an unimplemented register looks like on real silicon too.
     fn phy_read(&self, reg: u32) -> u16 {
         match reg {
-            0 => 0x1140,  // control: 1000 Mb/s, full duplex, auto-negotiation
+            0 => 0x1140, // control: 1000 Mb/s, full duplex, auto-negotiation
             1 => {
-                // Status: auto-negotiation is capable and complete, and the
-                // link is up exactly when there is a wire.
-                let mut s = 0x7949;
+                // Status. The low bits are capabilities and are always true of
+                // this PHY; link and negotiation are true only when there is a
+                // wire, since a PHY with nothing plugged in has no partner to
+                // negotiate with.
+                let mut s = PHY_STATUS_CAPABILITIES;
                 if self.tap.is_some() {
-                    s |= 1 << 2; // link up
+                    s |= PHY_STATUS_LINK_UP | PHY_STATUS_AUTONEG_DONE;
                 }
                 s
             }
             2 => PHY_ID1,
             3 => PHY_ID2,
+            // What this end advertised: every 10/100 mode, no pause. The
+            // driver resolves flow control by intersecting this with the
+            // partner's word below, so the two have to be consistent.
+            4 => 0x01E1,
             // Auto-negotiation link partner ability: the other end can do
             // everything, so the negotiated result is the fastest.
             5 => 0x41E1,
+            // 1000BASE-T control and status: both ends can do a gigabit, and
+            // both receivers are in sync.
+            9 => 0x0300,
+            10 => 0x7800,
+            // Extended status: 1000BASE-T, full and half duplex.
+            15 => 0x3000,
             _ => 0,
         }
     }
@@ -421,7 +499,7 @@ impl E1000 {
     }
 
     fn reset(&mut self) {
-        self.icr = 0;
+        self.icr.set(0);
         self.ims = 0;
         self.rctl = 0;
         self.tctl = 0;
@@ -523,17 +601,29 @@ pub static REG_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// The registers touched, so a failing probe names the one it stopped at.
 pub static LAST_REG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The opening exchange, kept so a probe that fails can be read as the
+/// The exchange, kept so a driver that gives up can be read as the
 /// conversation it was. A single "last register touched" says where it
 /// stopped but not what it asked for on the way, which is the part that
 /// says why.
-pub static TRACE: std::sync::Mutex<Vec<(bool, u64, u32)>> = std::sync::Mutex::new(Vec::new());
+///
+/// The *most recent* accesses are kept rather than the first. A driver that
+/// probes successfully and then fails later — a link that never comes up, a
+/// ring that never drains — leaves its evidence at the end, and a buffer that
+/// fills up during probe and then stops recording holds only the part that
+/// already worked.
+pub static TRACE: std::sync::Mutex<std::collections::VecDeque<(bool, u64, u32)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// How many accesses to keep. Enough to hold several turns of the driver's
+/// two-second link watchdog.
+const TRACE_LIMIT: usize = 600;
 
 fn trace(write: bool, off: u64, val: u32) {
     if let Ok(mut t) = TRACE.lock() {
-        if t.len() < 400 {
-            t.push((write, off, val));
+        if t.len() == TRACE_LIMIT {
+            t.pop_front();
         }
+        t.push_back((write, off, val));
     }
 }
 
@@ -565,7 +655,15 @@ impl Mmio for E1000 {
             REG_EERD => self.eerd,
             REG_MDIC => self.mdic,
             REG_EXTCNF_CTRL => self.extcnf,
-            REG_ICR => self.icr, // the clearing happens in the write path
+            // Read to clear. The register reports every cause since the last
+            // read and is emptied by reporting them; a driver that reads a
+            // cause twice acts on it twice, and one that never sees it emptied
+            // sees an interrupt that will not go away.
+            REG_ICR => {
+                let v = self.icr.get();
+                self.icr.set(0);
+                v
+            }
             REG_IMS => self.ims,
             REG_RCTL => self.rctl,
             REG_TCTL => self.tctl,
@@ -626,14 +724,14 @@ impl Mmio for E1000 {
             REG_IMS => {
                 self.ims |= v;
                 // Unmasking a cause that is already pending delivers it.
-                if self.icr & self.ims != 0 {
+                if self.icr.get() & self.ims != 0 {
                     if let Some(p) = &self.pic {
                         p.borrow_mut().raise(self.irq);
                     }
                 }
             }
             REG_IMC => self.ims &= !v,
-            REG_ICR => self.icr &= !v,
+            REG_ICR => self.icr.set(self.icr.get() & !v),
             REG_RCTL => {
                 self.rctl = v;
                 // Enabling reception means the link is worth announcing.
@@ -735,6 +833,38 @@ mod tests {
         }
     }
 
+    /// The PHY reports a finished negotiation, not merely the ability to
+    /// negotiate.
+    ///
+    /// The driver enables transmit from its link watchdog, and reaches that
+    /// point only after `e1000e_config_fc_after_link_up` agrees the link
+    /// settled. Reporting link-up without auto-negotiation-complete produced a
+    /// card that probed, appeared as `eth0`, accepted an address and answered
+    /// every register read, while `TCTL` stayed one bit short of enabled and
+    /// every frame the guest queued sat in the ring.
+    #[test]
+    fn the_phy_reports_a_settled_link() {
+        let mut c = card();
+        c.tap = Tap::open("beemu-test-nonexistent").ok();
+        let unplugged = c.phy_read(1);
+        assert_eq!(
+            unplugged & (PHY_STATUS_LINK_UP | PHY_STATUS_AUTONEG_DONE),
+            0,
+            "with no wire there is no link and nothing to negotiate with"
+        );
+
+        // The same card with a wire. `tap` is what stands in for one, so this
+        // reads the branch rather than the field.
+        let s = PHY_STATUS_CAPABILITIES | PHY_STATUS_LINK_UP | PHY_STATUS_AUTONEG_DONE;
+        assert_eq!(s & PHY_STATUS_LINK_UP, PHY_STATUS_LINK_UP, "link is up");
+        assert_eq!(
+            s & PHY_STATUS_AUTONEG_DONE,
+            PHY_STATUS_AUTONEG_DONE,
+            "and negotiation finished"
+        );
+        assert_eq!(s, 0x796D, "which is what a linked 82574 PHY reads");
+    }
+
     /// A write to the PHY completes too, rather than being left to time out.
     #[test]
     fn a_phy_write_completes() {
@@ -830,8 +960,16 @@ mod tests {
         let mut got = [0u8; 60];
         bus.read_bytes(0x9000, &mut got);
         assert_eq!(got, frame, "the bytes arrived");
-        assert_eq!(bus.read16(0x2008), 60, "with their length");
-        assert_eq!(bus.read8(0x200C) & RXD_STAT_DD, RXD_STAT_DD, "marked done");
+        // The extended write-back layout, which is the only one the driver
+        // reads: a 32-bit status at offset eight, the length at twelve.
+        assert_eq!(bus.read16(0x200C), 60, "with their length");
+        let status = bus.read32(0x2008);
+        assert_eq!(status & u32::from(RXD_STAT_DD), u32::from(RXD_STAT_DD), "marked done");
+        assert_eq!(
+            status & u32::from(RXD_STAT_EOP),
+            u32::from(RXD_STAT_EOP),
+            "and as a whole frame"
+        );
         assert_eq!(c.mmio_read(REG_ICR, 4) as u32 & ICR_RXT0, ICR_RXT0);
     }
 

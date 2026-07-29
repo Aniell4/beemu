@@ -1759,7 +1759,7 @@ fn run_on_hardware(
                 nic.borrow().tx_frames,
                 nic.borrow().rx_frames,
             );
-            eprintln!("beemu: nic trace {}", beemu_devices::e1000::trace_text());
+            eprintln!("beemu: nic {}", nic.borrow().ring_state());
         }
         if screen.quit.load(std::sync::atomic::Ordering::Relaxed) {
             break;

@@ -40,16 +40,44 @@ pub struct Tap {
 impl Tap {
     /// Attach to `name`, creating it first if it is not there.
     pub fn open(name: &str) -> io::Result<Self> {
-        match Self::attach(name) {
-            Ok(t) => Ok(t),
+        let tap = match Self::attach(name) {
+            Ok(t) => t,
             // Not there yet: make it, then attach. Anything else is a real
             // error and is reported as it is.
             Err(e) if e.kind() == io::ErrorKind::NotFound || is_no_device(&e) => {
                 create(name)?;
-                Self::attach(name)
+                Self::attach(name)?
             }
-            Err(e) => Err(e),
+            Err(e) => return Err(e),
+        };
+        tap.ensure_up();
+        Ok(tap)
+    }
+
+    /// Bring the host end up if it is not already.
+    ///
+    /// An interface that exists but is administratively down carries nothing.
+    /// The guest transmits into it and the host never answers, which from
+    /// inside the guest is indistinguishable from a card that does not work —
+    /// frames leave, replies never come, and every counter on the card looks
+    /// healthy. Creating an interface brings it up, but one left over from an
+    /// earlier run is attached to rather than created, so the state is checked
+    /// every time rather than only on the path that makes it.
+    fn ensure_up(&self) {
+        if is_up(&self.name) {
+            return;
         }
+        let args = ["link", "set", &self.name, "up"];
+        if run("ip", &args, false) || run("ip", &args, true) {
+            return;
+        }
+        println!(
+            "beemu: the network interface {0} is down, and bringing it up needs \
+             a password.\n\
+             beemu: THE GUEST WILL SEE A CABLE BUT GET NO ANSWERS. To fix it:\n\
+             \x20   sudo ip link set {0} up",
+            self.name
+        );
     }
 
     fn attach(name: &str) -> io::Result<Self> {
@@ -146,6 +174,17 @@ impl Tap {
 /// so "not permitted" is what a missing interface actually reports, and
 /// reading it as a hard failure meant the setup this module exists to perform
 /// was never attempted.
+/// Whether the interface is administratively up, read from the flags the
+/// kernel publishes for it. A missing interface is not up.
+fn is_up(name: &str) -> bool {
+    let Ok(s) = std::fs::read_to_string(format!("/sys/class/net/{name}/flags")) else {
+        return false;
+    };
+    let s = s.trim();
+    u32::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16)
+        .is_ok_and(|flags| flags & libc::IFF_UP as u32 != 0)
+}
+
 fn is_no_device(e: &io::Error) -> bool {
     matches!(
         e.raw_os_error(),
