@@ -58,3 +58,6 @@ pub use ioapic::IoApic;
 pub use hpet::Hpet;
 pub use port61::Port61;
 pub use rtc::Rtc;
+
+/// The USB host controller, and the devices on it.
+pub mod xhci;
