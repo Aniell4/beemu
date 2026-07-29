@@ -287,7 +287,16 @@ impl IdeController {
 
     /// Attach an optical drive holding `image` instead of a fixed disk.
     pub fn cdrom(image: Vec<u8>) -> Self {
-        let mut dev = Self::primary(image);
+        Self::cdrom_disk(Box::new(crate::disk::MemoryDisk::from_bytes(image)))
+    }
+
+    /// An optical drive backed by whatever the caller has.
+    ///
+    /// Worth having separately because installation media are large: a
+    /// Windows image is five gigabytes, and holding it in memory to read a
+    /// few hundred megabytes off it costs more than the machine's own RAM.
+    pub fn cdrom_disk(disk: Box<dyn crate::disk::Disk>) -> Self {
+        let mut dev = Self::with_disk(disk);
         dev.medium = Medium::Cdrom;
         dev
     }

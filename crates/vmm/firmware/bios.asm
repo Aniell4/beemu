@@ -68,6 +68,9 @@ init:
     call vga_init
     call init_pic
     call init_pit
+    ; Ask the SATA controller whether anything is on it, before anything can
+    ; ask us. A loader wants to know what drives exist almost immediately.
+    call ahci_probe
 
     mov si, msg_banner
     call print_string
@@ -123,6 +126,9 @@ install_ivt:
     mov word [es:di + 2], ROM_SEG
     mov di, 0x19 * 4
     mov word [es:di], int19
+    mov word [es:di + 2], ROM_SEG
+    mov di, 0x1A * 4
+    mov word [es:di], int1a
     mov word [es:di + 2], ROM_SEG
 
     ; The hardware interrupts. Every one of these must acknowledge the
@@ -314,6 +320,23 @@ init_bda:
 ; INT 10h — video.
 ; ===========================================================================
 int10:
+    ; Counted, like the disk service below it: when a guest stops making
+    ; progress the only thing that says why is which service it is asking for.
+    push ds
+    push bx
+    xor bx, bx
+    mov ds, bx
+    mov bx, [0x5F8]
+    cmp bx, 16
+    jae .no_room
+    shl bx, 1
+    add bx, 0x640
+    mov [bx], ax
+.no_room:
+    inc word [0x5F8]
+    mov [0x5FE], ax
+    pop bx
+    pop ds
     cmp ah, 0x00
     je .set_mode
     cmp ah, 0x0E
@@ -332,6 +355,8 @@ int10:
     je .scroll
     cmp ah, 0x0F
     je .get_mode
+    cmp ah, 0x4F
+    je vbe
     iret
 
 .get_mode:
@@ -580,6 +605,13 @@ int15_err:
     iret
 
 int15:
+    push ds
+    push bx
+    xor bx, bx
+    mov ds, bx
+    inc word [0x5FA]
+    pop bx
+    pop ds
     cmp ax, 0xE820
     je e820
     cmp ah, 0x88
@@ -681,7 +713,109 @@ e820:
 ; ===========================================================================
 ; INT 16h — keyboard, through the controller's own ports.
 ; ===========================================================================
+; ===========================================================================
+; INT 1Ah — the system clock.
+;
+; Small, and its absence is not. A loader that waits for anything measures the
+; wait against this: it reads the tick, does its work, reads again, and gives
+; up when enough have passed. Left unimplemented the vector lands on a bare
+; IRET, the count never changes, and "enough time" never arrives — so a boot
+; manager sits in a timing loop for ever, having asked the firmware nothing at
+; all and touched no device, which is exactly as invisible as it sounds.
+; ===========================================================================
+int1a:
+    cmp ah, 0x00
+    je .get_ticks
+    cmp ah, 0x01
+    je .set_ticks
+    cmp ah, 0x02
+    je .get_time
+    cmp ah, 0x04
+    je .get_date
+    stc
+    iret
+
+.get_ticks:
+    push ds
+    push bx
+    mov bx, BDA_SEG
+    mov ds, bx
+    mov dx, [0x6C]              ; the count the timer handler maintains
+    mov cx, [0x6E]
+    mov al, [0x70]              ; whether it has passed midnight since asked
+    mov byte [0x70], 0          ; which is reported once and then cleared
+    pop bx
+    pop ds
+    clc
+    iret
+
+.set_ticks:
+    push ds
+    push bx
+    mov bx, BDA_SEG
+    mov ds, bx
+    mov [0x6C], dx
+    mov [0x6E], cx
+    mov byte [0x70], 0
+    pop bx
+    pop ds
+    clc
+    iret
+
+; The wall clock, from the same CMOS registers a real machine reads. Answered
+; in the binary-coded decimal those registers hold, because that is what every
+; caller unpacks.
+.get_time:
+    push ax
+    mov al, 0x04                ; hours
+    call cmos_read
+    mov ch, al
+    mov al, 0x02                ; minutes
+    call cmos_read
+    mov cl, al
+    mov al, 0x00                ; seconds
+    call cmos_read
+    mov dh, al
+    pop ax
+    mov dl, 0                   ; no daylight saving in force
+    mov ah, 0
+    clc
+    iret
+
+.get_date:
+    push ax
+    mov al, 0x09                ; year within the century
+    call cmos_read
+    mov cl, al
+    mov al, 0x08                ; month
+    call cmos_read
+    mov dh, al
+    mov al, 0x07                ; day
+    call cmos_read
+    mov dl, al
+    pop ax
+    mov ch, 0x20                ; the century, which CMOS does not carry
+    mov ah, 0
+    clc
+    iret
+
+; Read CMOS register AL into AL.
+cmos_read:
+    push dx
+    out 0x70, al
+    mov dx, 0x71
+    in al, dx
+    pop dx
+    ret
+
 int16:
+    push ds
+    push bx
+    xor bx, bx
+    mov ds, bx
+    inc word [0x5FC]
+    pop bx
+    pop ds
     cmp ah, 0x00
     je .getkey
     cmp ah, 0x10
@@ -820,17 +954,53 @@ int19:
 ; INT 13h — disk, through the ATAPI controller.
 ; ===========================================================================
 int13:
+    ; Record the call, so a guest that is not getting what it wants can be
+    ; seen asking. There is no other way to watch this from outside: a
+    ; rejected call touches no device, so it leaves no trace anywhere the
+    ; machine can see.
+    push ds
+    push bx
+    xor bx, bx
+    mov ds, bx
+    mov [0x5F0], ax             ; the function asked for
+    mov [0x5F2], dx             ; and the drive it was asked of
+    ; The first several calls, in order. The last one alone says what a guest
+    ; ended up doing and not how it got there, and the sequence is the part
+    ; that shows which answer sent it wrong.
+    mov bx, [0x5F4]
+    cmp bx, 24
+    jae .no_room
+    shl bx, 2
+    add bx, 0x600
+    mov [bx], ax
+    mov [bx + 2], dx
+.no_room:
+    inc word [0x5F4]            ; how many times
+    mov bl, [cs:hd_present]
+    mov [0x5F6], bl             ; and whether a hard disk was found at all
+    pop bx
+    pop ds
+
     ; One drive exists, and it is the one the machine booted from. Answering
     ; for every number a caller tries is not harmless: a loader probes
     ; downwards to find its own device, and a BIOS that says yes to all of
     ; them sends it round that loop for ever.
     cmp ah, 0x00                ; reset is accepted for any drive
     je .reset
+    ; Two drives may exist: the one this booted from, and a hard disk if one
+    ; is fitted. Everything else is refused — a loader probes downwards to
+    ; find its own device, and a BIOS that says yes to all of them sends it
+    ; round that loop for ever.
     push ax
     mov al, [cs:boot_drive]
     cmp dl, al
     pop ax
+    je .known_drive
+    cmp dl, 0x80
     jne .no_such_drive
+    cmp byte [cs:hd_present], 0
+    je .no_such_drive
+.known_drive:
 
     cmp ah, 0x00
     je .reset
@@ -856,16 +1026,27 @@ int13:
     jnz .et_ok                  ; 1 and 2 are catalogue/terminate: nothing to do
     push di
     push eax
-    mov byte [es:di], 13        ; packet size
-    mov byte [es:di + 1], 0     ; no emulation
-    mov eax, [cs:boot_catalog]
-    mov [es:di + 2], eax
+    ; The layout is fixed by the specification and every field matters. The
+    ; one that matters most is the drive number at offset two: a CD loader
+    ; reads it and then calls INT 13h with it, so anything else there sends
+    ; every subsequent read to a drive that does not exist. Windows' loader
+    ; does exactly that, and a wrong byte here left it retrying a drive it
+    ; had invented, for ever, without ever touching the disc.
+    mov byte [es:di + 0x00], 0x13       ; packet size, nineteen bytes
+    mov byte [es:di + 0x01], 0          ; media type: no emulation
+    mov al, [cs:boot_drive]
+    mov [es:di + 0x02], al              ; the drive this booted from
+    mov byte [es:di + 0x03], 0          ; controller number
     mov eax, [cs:boot_lba]
-    mov [es:di + 6], ax         ; the image's sector, low sixteen bits
+    mov [es:di + 0x04], eax             ; where the image starts, as a dword
+    mov word [es:di + 0x08], 0          ; device specification: master
+    mov word [es:di + 0x0A], 0          ; cached buffer segment: none
+    mov word [es:di + 0x0C], 0x07C0     ; where it was loaded
     mov ax, [cs:boot_virt_sec]
-    mov [es:di + 8], ax         ; length, in 512-byte virtual sectors
-    mov word [es:di + 10], 0x07C0   ; where it was loaded
-    mov byte [es:di + 12], 0    ; non-emulation boot
+    mov [es:di + 0x0E], ax              ; length, in 512-byte virtual sectors
+    mov byte [es:di + 0x10], 0          ; cylinders, low
+    mov byte [es:di + 0x11], 0          ; sectors, and the cylinders' top bits
+    mov byte [es:di + 0x12], 0          ; heads
     pop eax
     pop di
 .et_ok:
@@ -926,10 +1107,60 @@ int13:
     jmp int13_ret
 
 .chs_read:
-    ; The loader reaches for LBA on an ATAPI device; CHS is refused rather
-    ; than guessed at, which is what a real ATAPI BIOS does too.
+    ; A hard disk must answer these. A loader reads the master boot record by
+    ; cylinder zero, head zero, sector one — the oldest call there is — and a
+    ; disk that refuses it may as well not be fitted. Windows' CD loader asks
+    ; exactly this of drive 0x80 and stops dead when told no.
+    cmp dl, 0x80
+    je .chs_hard_disk
+    ; Optical media genuinely has no geometry, so there it is still refused
+    ; rather than guessed at, which is what a real ATAPI BIOS does too.
     stc
     mov ah, 0x01
+    jmp int13_ret
+
+.chs_hard_disk:
+    push es
+    pushad
+
+    movzx ebp, al               ; how many sectors, before anything moves
+
+    ; Cylinder, head and sector, unpacked. The cylinder's top two bits are
+    ; carried in the sector byte, which is where a ten-bit number was fitted
+    ; into eight when the call was defined.
+    movzx esi, ch
+    movzx edi, cl
+    mov eax, edi
+    and eax, 0x00C0
+    shl eax, 2
+    add esi, eax                ; the whole cylinder
+    and edi, 0x3F               ; the sector, numbered from one
+    movzx eax, dh               ; the head
+
+    ; LBA = (C * heads + H) * sectors + (S - 1), with the geometry AH=08h
+    ; reports below: two hundred and fifty-six heads, sixty-three sectors.
+    ; The two must agree, or every read lands somewhere other than where the
+    ; caller meant.
+    imul esi, esi, 256
+    add esi, eax
+    imul esi, esi, 63
+    add esi, edi
+    dec esi
+
+    mov eax, esi
+    mov cx, bp                  ; ES:BX still point at the caller's buffer
+    call disk_read
+    jc .chs_hd_fail
+    popad
+    pop es
+    clc
+    mov ah, 0
+    jmp int13_ret
+.chs_hd_fail:
+    popad
+    pop es
+    stc
+    mov ah, 0x04
     jmp int13_ret
 
 .read_fail:
@@ -983,6 +1214,519 @@ atapi_reset:
     ret
 
 ; Wait for BSY to clear. Returns with carry set if it never does.
+; ===========================================================================
+; VBE — the graphics service.
+;
+; This is how anything that is not Linux gets a framebuffer. Linux has an
+; in-tree driver for the display adapter and never asks; Windows' boot manager
+; asks for this and nothing else, and when it is missing it falls back to text,
+; finds no font it likes, and sits polling the keyboard for ever.
+;
+; The adapter's own registers do the work — see the DISPI ports below. What
+; this adds is the interface every operating system already knows how to call:
+; the guest asks in VESA's terms and the firmware translates. Keeping the two
+; apart is the point, because the guest must never need to know what is behind
+; it.
+; ===========================================================================
+
+%define DISPI_INDEX 0x01CE
+%define DISPI_DATA  0x01CF
+%define LFB_BASE    0xFD000000
+
+; Each entry: mode number, width, height, bits. Terminated by 0xFFFF.
+; These numbers are VESA's, and software looks for them by value.
+align 2
+vbe_modes:
+    dw 0x0111, 640,  480,  16
+    dw 0x0114, 800,  600,  16
+    dw 0x0117, 1024, 768,  16
+    dw 0x011A, 1280, 1024, 16
+    dw 0x0142, 640,  480,  32
+    dw 0x0145, 800,  600,  32
+    dw 0x0148, 1024, 768,  32
+    dw 0x014B, 1280, 1024, 32
+    dw 0xFFFF
+VBE_ENTRY equ 8
+
+; The list of numbers alone, which the information block points at.
+align 2
+vbe_mode_list:
+    dw 0x0111, 0x0114, 0x0117, 0x011A
+    dw 0x0142, 0x0145, 0x0148, 0x014B
+    dw 0xFFFF
+
+vbe_oem:     db "beemu", 0
+vbe_vendor:  db "beemu", 0
+vbe_product: db "beemu display", 0
+vbe_rev:     db "1.0", 0
+
+; The mode currently set, answered by 4F03.
+vbe_current: dw 0
+
+; ---------------------------------------------------------------------------
+; Find a mode. CX = number (already masked). Returns SI at its entry, carry
+; clear; carry set if this adapter has no such mode.
+; ---------------------------------------------------------------------------
+vbe_find:
+    push ax
+    mov si, vbe_modes
+.next:
+    mov ax, [cs:si]
+    cmp ax, 0xFFFF
+    je .missing
+    cmp ax, cx
+    je .found
+    add si, VBE_ENTRY
+    jmp .next
+.found:
+    pop ax
+    clc
+    ret
+.missing:
+    pop ax
+    stc
+    ret
+
+; ---------------------------------------------------------------------------
+; Write AX to DISPI register DX.
+; ---------------------------------------------------------------------------
+dispi_write:
+    push dx
+    push ax
+    mov ax, dx
+    mov dx, DISPI_INDEX
+    out dx, ax
+    pop ax
+    mov dx, DISPI_DATA
+    out dx, ax
+    pop dx
+    ret
+
+; ---------------------------------------------------------------------------
+; AH=4Fh — the VBE entry point. AL selects the call.
+; ---------------------------------------------------------------------------
+vbe:
+    cmp al, 0x00
+    je vbe_info
+    cmp al, 0x01
+    je vbe_mode_info
+    cmp al, 0x02
+    je vbe_set_mode
+    cmp al, 0x03
+    je vbe_get_mode
+    ; Anything else is refused in VESA's own terms: AL says the call was
+    ; understood, AH says it did not work.
+    mov ax, 0x014F
+    iret
+
+; --- 4F00: what this adapter is -------------------------------------------
+vbe_info:
+    push es
+    push di
+    pusha
+    mov word [es:di + 0], 'VE'
+    mov word [es:di + 2], 'SA'
+    mov word [es:di + 4], 0x0200        ; VBE 2.0
+    mov word [es:di + 6], vbe_oem
+    mov word [es:di + 8], ROM_SEG
+    mov dword [es:di + 10], 1           ; capabilities: an eight-bit DAC
+    mov word [es:di + 14], vbe_mode_list
+    mov word [es:di + 16], ROM_SEG
+    ; Video memory, in sixty-four kilobyte blocks, asked of the adapter
+    ; rather than written down twice.
+    mov ax, 10                          ; DISPI: video memory
+    mov dx, DISPI_INDEX
+    out dx, ax
+    mov dx, DISPI_DATA
+    in ax, dx
+    mov [es:di + 18], ax
+    mov word [es:di + 20], 0x0100       ; OEM software revision
+    mov word [es:di + 22], vbe_vendor
+    mov word [es:di + 24], ROM_SEG
+    mov word [es:di + 26], vbe_product
+    mov word [es:di + 28], ROM_SEG
+    mov word [es:di + 30], vbe_rev
+    mov word [es:di + 32], ROM_SEG
+    popa
+    pop di
+    pop es
+    mov ax, 0x004F
+    iret
+
+; --- 4F01: what one mode is ------------------------------------------------
+vbe_mode_info:
+    push es
+    push di
+    pusha
+    and cx, 0x1FF                       ; the flags above are not part of it
+    call vbe_find
+    jc .bad
+
+    ; Clear the block first: software reads fields this does not fill, and
+    ; whatever was in its buffer would be read as a real answer.
+    push di
+    push cx
+    mov cx, 256
+    xor al, al
+    rep stosb
+    pop cx
+    pop di
+
+    ; Supported, colour, graphics, not VGA-compatible, and reachable as one
+    ; flat span. That last bit is what lets a guest map it and draw.
+    mov word [es:di + 0], 0x00BB
+    mov byte [es:di + 2], 0x07
+    mov word [es:di + 4], 64            ; granularity, in KB
+    mov word [es:di + 6], 64            ; window size
+    mov word [es:di + 8], 0xA000
+
+    mov ax, [cs:si + 2]                 ; width
+    mov [es:di + 18], ax
+    mov bx, [cs:si + 6]                 ; bits per pixel
+    mov [es:di + 25], bl
+    ; Bytes per line: width times the bytes a pixel takes.
+    push dx
+    mov dx, bx
+    add dx, 7
+    shr dx, 3                           ; bits to bytes, rounded up
+    mul dx
+    pop dx
+    mov [es:di + 16], ax
+    mov [es:di + 50], ax                ; and again, for the linear mode
+
+    mov ax, [cs:si + 4]                 ; height
+    mov [es:di + 20], ax
+
+    mov byte [es:di + 22], 8            ; character cell, which text uses
+    mov byte [es:di + 23], 16
+    mov byte [es:di + 24], 1            ; one plane: this is not planar
+    mov byte [es:di + 26], 1            ; one bank
+    mov byte [es:di + 27], 6            ; direct colour
+    mov byte [es:di + 29], 0            ; one page
+
+    ; Where the colours sit in a pixel. Getting these wrong does not stop a
+    ; guest drawing — it draws in the wrong colours, which is harder to
+    ; notice and harder to explain.
+    cmp bl, 32
+    je .direct32
+    ; Five-six-five.
+    mov byte [es:di + 31], 5
+    mov byte [es:di + 32], 11
+    mov byte [es:di + 33], 6
+    mov byte [es:di + 34], 5
+    mov byte [es:di + 35], 5
+    mov byte [es:di + 36], 0
+    jmp .base
+.direct32:
+    mov byte [es:di + 31], 8
+    mov byte [es:di + 32], 16
+    mov byte [es:di + 33], 8
+    mov byte [es:di + 34], 8
+    mov byte [es:di + 35], 8
+    mov byte [es:di + 36], 0
+    mov byte [es:di + 37], 8
+    mov byte [es:di + 38], 24
+.base:
+    mov dword [es:di + 40], LFB_BASE
+    popa
+    pop di
+    pop es
+    mov ax, 0x004F
+    iret
+.bad:
+    popa
+    pop di
+    pop es
+    mov ax, 0x014F
+    iret
+
+; --- 4F02: set a mode ------------------------------------------------------
+vbe_set_mode:
+    pusha
+    ; Bit 14 asks for the flat framebuffer and bit 15 to keep what is on
+    ; screen; the mode itself is the low nine bits.
+    mov cx, bx
+    and cx, 0x1FF
+
+    ; Mode 3 is text, and going back to it is how a guest undoes all this.
+    cmp cx, 0x03
+    je .text
+
+    call vbe_find
+    jc .bad
+
+    ; Off first: the adapter latches the shape when it is switched on, so
+    ; changing the numbers underneath a running mode is not defined.
+    push bx
+    mov dx, 4                           ; enable
+    xor ax, ax
+    call dispi_write
+    mov dx, 1                           ; width
+    mov ax, [cs:si + 2]
+    call dispi_write
+    mov dx, 2                           ; height
+    mov ax, [cs:si + 4]
+    call dispi_write
+    mov dx, 3                           ; depth
+    mov ax, [cs:si + 6]
+    call dispi_write
+    mov dx, 4
+    pop bx
+    mov ax, 0x41                        ; enabled, flat
+    test bx, 0x8000
+    jz .clearing
+    or ax, 0x80                         ; ...and leave memory alone
+.clearing:
+    call dispi_write
+
+    mov [cs:vbe_current], bx
+    popa
+    mov ax, 0x004F
+    iret
+
+.text:
+    mov dx, 4
+    xor ax, ax
+    call dispi_write                    ; back to what the CRTC says
+    mov word [cs:vbe_current], 3
+    popa
+    mov ax, 0x004F
+    iret
+.bad:
+    popa
+    mov ax, 0x014F
+    iret
+
+; --- 4F03: which mode is set ----------------------------------------------
+vbe_get_mode:
+    mov bx, [cs:vbe_current]
+    mov ax, 0x004F
+    iret
+
+; ===========================================================================
+; The SATA controller.
+;
+; A machine of this decade has one, and an operating system installed on it
+; has to be bootable — which means the firmware, not just the guest's driver,
+; has to be able to read it. Windows also wants a hard disk to exist before it
+; will go on: its CD loader asks for drive 0x80's parameters and stops dead
+; when told there is none.
+;
+; The awkward part is that the controller's registers are memory-mapped above
+; the first megabyte, where real mode cannot reach. So the firmware borrows a
+; four-gigabyte segment — see `unreal_init` — and addresses them through FS.
+; ===========================================================================
+
+%define AHCI_ABAR   0xFE900000
+%define AHCI_PORT0  (AHCI_ABAR + 0x100)
+; Where the controller's structures live, in low memory the firmware owns.
+; The command list must be a kilobyte aligned and the received-FIS area two
+; hundred and fifty-six bytes aligned; both are, here.
+%define AHCI_CLB    0x1000
+%define AHCI_FIS    0x1400
+%define AHCI_CT     0x1500
+
+; ---------------------------------------------------------------------------
+; Borrow a segment with a four-gigabyte limit and keep it after returning to
+; real mode — "unreal" mode, which is how a BIOS has reached memory-mapped
+; registers since there were any.
+;
+; FS is used and nothing else may reload it: a segment register keeps its
+; cached descriptor until the selector is written, and writing it in real mode
+; puts the limit back to sixty-four kilobytes.
+; ---------------------------------------------------------------------------
+unreal_init:
+    push eax
+    push bx
+    pushf
+    cli
+
+    ; The table is in the ROM, so its linear address is where the ROM is.
+    xor eax, eax
+    mov ax, cs
+    shl eax, 4
+    add eax, gdt
+    mov [cs:gdt_ptr + 2], eax
+    lgdt [cs:gdt_ptr]
+
+    mov eax, cr0
+    or eax, 1
+    mov cr0, eax
+    jmp short .into_pm           ; flush what was decoded as real mode
+.into_pm:
+    mov bx, 0x08                 ; the four-gigabyte data descriptor
+    mov fs, bx
+    mov eax, cr0
+    and eax, 0xFFFFFFFE
+    mov cr0, eax
+    jmp short .back
+.back:
+    popf
+    pop bx
+    pop eax
+    ret
+
+align 8
+gdt:
+    dq 0                         ; the null descriptor
+    ; Base zero, limit four gigabytes, data, writable, 32-bit, page granular.
+    dw 0xFFFF, 0x0000
+    db 0x00, 0x92, 0xCF, 0x00
+gdt_end:
+gdt_ptr:
+    dw gdt_end - gdt - 1
+    dd 0                         ; filled in above, once the ROM knows where it is
+
+; ---------------------------------------------------------------------------
+; Is there a disk on the SATA controller? Sets `hd_present`.
+;
+; Asked once, at start-up, because everything below assumes the answer and a
+; port with nothing on it must not be presented to a loader as a drive.
+; ---------------------------------------------------------------------------
+ahci_probe:
+    pushad
+    call unreal_init
+    ; The port's status register: device present and communication
+    ; established is a three in the low four bits.
+    mov eax, AHCI_PORT0 + 0x28
+    mov eax, [fs:eax]
+    and eax, 0x0F
+    cmp eax, 3
+    jne .none
+
+    ; Point the controller at the structures below and start it.
+    mov eax, AHCI_PORT0 + 0x00
+    mov dword [fs:eax], AHCI_CLB
+    mov eax, AHCI_PORT0 + 0x04
+    mov dword [fs:eax], 0
+    mov eax, AHCI_PORT0 + 0x08
+    mov dword [fs:eax], AHCI_FIS
+    mov eax, AHCI_PORT0 + 0x0C
+    mov dword [fs:eax], 0
+    ; Receive FISes, and run the command list.
+    mov eax, AHCI_PORT0 + 0x18
+    mov dword [fs:eax], 0x11
+
+    mov byte [cs:hd_present], 1
+    popad
+    ret
+.none:
+    mov byte [cs:hd_present], 0
+    popad
+    ret
+
+; ---------------------------------------------------------------------------
+; Read CX sectors from LBA EAX into ES:BX over SATA. Carry set on failure.
+;
+; One command in slot zero, with a single scatter-gather entry pointing at the
+; caller's buffer. That is all a firmware ever needs: it reads a boot sector
+; and then a loader, and by the time anything wants depth the operating
+; system has its own driver.
+; ---------------------------------------------------------------------------
+ahci_read:
+    pushad
+    push es
+    push ds
+
+    cmp byte [cs:hd_present], 0
+    je .fail
+
+    mov esi, eax                 ; the LBA, kept whole
+    movzx edi, cx                ; how many sectors
+
+    ; The buffer, as a linear address: a real-mode pair is base times sixteen
+    ; plus offset, and the controller works in linear addresses only.
+    xor eax, eax
+    mov ax, es
+    shl eax, 4
+    and ebx, 0xFFFF
+    add eax, ebx
+    mov ebp, eax                 ; the buffer
+
+    ; The structures are written through a normal real-mode segment; they are
+    ; in the first megabyte, which is the whole reason they were put there.
+    push 0x0100                  ; 0x1000 >> 4
+    pop ds
+
+    ; Command header, slot zero: a five-dword command FIS, one region.
+    mov dword [0x00], 5 | (1 << 16)
+    mov dword [0x04], 0          ; bytes transferred, filled in by the card
+    mov dword [0x08], AHCI_CT
+    mov dword [0x0C], 0
+
+    ; The command itself, at the front of the command table.
+    mov bx, AHCI_CT - 0x1000
+    mov byte [bx + 0x00], 0x27   ; host-to-device register FIS
+    mov byte [bx + 0x01], 0x80   ; ...carrying a command
+    mov byte [bx + 0x02], 0x25   ; READ DMA EXT
+    mov byte [bx + 0x03], 0      ; features
+    mov eax, esi
+    mov [bx + 0x04], al          ; LBA 0..7
+    shr eax, 8
+    mov [bx + 0x05], al          ; 8..15
+    shr eax, 8
+    mov [bx + 0x06], al          ; 16..23
+    mov byte [bx + 0x07], 0x40   ; device: LBA addressing
+    mov eax, esi
+    shr eax, 24
+    mov [bx + 0x08], al          ; 24..31
+    mov byte [bx + 0x09], 0      ; 32..39, which a firmware never reaches
+    mov byte [bx + 0x0A], 0
+    mov byte [bx + 0x0B], 0      ; features, high
+    mov eax, edi
+    mov [bx + 0x0C], al          ; sector count, low
+    shr eax, 8
+    mov [bx + 0x0D], al          ; and high
+    mov byte [bx + 0x0E], 0
+    mov byte [bx + 0x0F], 0
+
+    ; The one region: where the data goes, and how much of it. The length is
+    ; stored one less than it is, so a region can never describe nothing.
+    mov bx, AHCI_CT + 0x80 - 0x1000
+    mov [bx + 0x00], ebp
+    mov dword [bx + 0x04], 0
+    mov dword [bx + 0x08], 0
+    mov eax, edi
+    shl eax, 9                   ; sectors to bytes
+    dec eax
+    mov [bx + 0x0C], eax
+
+    pop ds
+    push ds
+
+    ; Ring the doorbell for slot zero, then wait for the card to clear it.
+    mov eax, AHCI_PORT0 + 0x38
+    mov dword [fs:eax], 1
+
+    mov ecx, 0x01000000          ; a bound, so a card that never answers
+.wait:                           ; does not hang the machine for ever
+    mov eax, AHCI_PORT0 + 0x38
+    mov eax, [fs:eax]
+    test eax, 1
+    jz .done
+    dec ecx
+    jnz .wait
+    jmp .fail
+
+.done:
+    ; The task file: an error here means the command was refused.
+    mov eax, AHCI_PORT0 + 0x20
+    mov eax, [fs:eax]
+    test eax, 0x01               ; ERR
+    jnz .fail
+
+    pop ds
+    pop es
+    popad
+    clc
+    ret
+.fail:
+    pop ds
+    pop es
+    popad
+    stc
+    ret
+
 ; ---------------------------------------------------------------------------
 ; Read CX sectors from LBA EAX into ES:BX, choosing how by what was booted.
 ;
@@ -992,6 +1736,10 @@ atapi_reset:
 ; this told the two apart.
 ; ---------------------------------------------------------------------------
 disk_read:
+    ; The hard disk is a different controller entirely, so which drive was
+    ; asked for decides more than which sector to fetch.
+    cmp dl, 0x80
+    je ahci_read
     cmp byte [cs:boot_drive], 0xE0
     je atapi_read
     ; fall through
@@ -1429,6 +2177,9 @@ boot_drive:    db 0xE0
                db 0
 boot_catalog:  dd 0
 boot_virt_sec: dw 0
+; Whether the SATA controller has a disk on it. Discovered at start-up rather
+; than told to us, because the firmware can simply ask.
+hd_present:    db 0
 
 ; ---------------------------------------------------------------------------
 ; The reset vector: the last sixteen bytes of the segment.

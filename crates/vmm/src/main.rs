@@ -36,6 +36,29 @@ const MBR_LOAD: u64 = 0x7C00;
 /// not to get in the way.
 const DEFAULT_DISK_GIB: u64 = 16;
 
+/// Read `n` bytes from `offset` in a file, without reading anything else.
+///
+/// Used to look at the handful of structures on an installation medium that
+/// say where its boot image is. Those are sixteen bytes in a file that may be
+/// five gigabytes, and reading the file to find them is the difference
+/// between a machine that starts at once and one that spends a minute and
+/// five gigabytes of memory before it begins.
+fn read_at(path: &str, offset: u64, n: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    f.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; n];
+    let mut got = 0;
+    while got < n {
+        match f.read(&mut buf[got..])? {
+            0 => break,
+            k => got += k,
+        }
+    }
+    buf.truncate(got);
+    Ok(buf)
+}
+
 /// Read at most `n` bytes from the front of a file, without minding that it
 /// may be shorter — or very much longer.
 fn read_prefix(path: &str, n: usize) -> std::io::Result<Vec<u8>> {
@@ -339,20 +362,13 @@ fn main() {
         };
         boot_is_optical = is_iso9660(&head);
         if boot_is_optical {
-            match std::fs::read(path) {
-                Ok(data) => {
-                    println!(
-                        "beemu: disk image loaded ({} bytes, {} sectors)",
-                        data.len(),
-                        data.len() / 512
-                    );
-                    data
-                }
-                Err(e) => {
-                    eprintln!("beemu: failed to read disk image: {e}");
-                    std::process::exit(1);
-                }
-            }
+            let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            println!(
+                "beemu: optical image, {} MiB ({} sectors) — opened, not loaded",
+                size / (1024 * 1024),
+                size / 2048
+            );
+            head
         } else {
             // Not read: the controller opens it below. What is kept is the
             // first sector, which is the part the firmware looks at.
@@ -624,7 +640,16 @@ fn main() {
     let ide: Rc<RefCell<IdeController>> = if booting_disk {
         let controller = if boot_is_optical {
             println!("beemu: attaching the image as an ATAPI CD-ROM");
-            IdeController::cdrom(disk_data)
+            // Opened, not loaded: a disc is read a few hundred megabytes at a
+            // time out of something that may be five gigabytes.
+            let path = disk_path.expect("a disk path, since one was read");
+            match beemu_devices::disk::SparseImage::open_read_only(std::path::Path::new(path)) {
+                Ok(image) => IdeController::cdrom_disk(Box::new(image)),
+                Err(e) => {
+                    eprintln!("beemu: cannot open {path}: {e}");
+                    std::process::exit(1);
+                }
+            }
         } else {
             // Opened rather than loaded, and writable: booting from an
             // installed system means writing to it as it runs.
@@ -815,8 +840,8 @@ fn main() {
         }
     } else if booting_disk {
         // Detect ISO 9660 images (El Torito boot) vs raw disk images.
-        let disk_file = std::fs::read(disk_path.unwrap()).unwrap();
-        is_iso = is_iso9660(&disk_file);
+        let image_path = disk_path.unwrap();
+        is_iso = boot_is_optical;
 
         // Resolve where the boot image lives — but do not load it. Reading it
         // in is the firmware's job, through the disk controller, exactly as
@@ -828,17 +853,37 @@ fn main() {
         let mut boot_virt_sectors: u16 = 0;
         let (boot_image_sector, boot_sector_count) = if is_iso {
             println!("beemu: ISO 9660 image detected, parsing El Torito boot record");
+            // Read the two places that matter rather than the whole disc.
+            // An installation medium is gigabytes; reading it to look at
+            // sixteen bytes is the same mistake the hard-disk path used to
+            // make, and on a Windows image it is five gigabytes of it.
+            //
             // The Boot Record Volume Descriptor is at sector 17 (0x8800), and
             // names the boot catalogue; the initial entry is 0x20 into that.
-            let boot_catalog_sector =
-                u32::from_le_bytes(disk_file[0x8800 + 0x47..0x8800 + 0x4B].try_into().unwrap());
-            let init_off = boot_catalog_sector as usize * 0x800 + 0x20;
-            let sector =
-                u32::from_le_bytes(disk_file[init_off + 0x08..init_off + 0x0C].try_into().unwrap());
+            let brvd = read_at(image_path, 0x8800, 0x50).unwrap_or_default();
+            let boot_catalog_sector = brvd
+                .get(0x47..0x4B)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_le_bytes)
+                .unwrap_or(0);
+            let entry = read_at(
+                image_path,
+                boot_catalog_sector as u64 * 0x800 + 0x20,
+                0x20,
+            )
+            .unwrap_or_default();
+            let sector = entry
+                .get(0x08..0x0C)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_le_bytes)
+                .unwrap_or(0);
             // The count is in 512-byte virtual sectors; the medium's own
             // sectors are 2048, which is what the firmware reads.
-            let virtual_sectors =
-                u16::from_le_bytes(disk_file[init_off + 0x06..init_off + 0x08].try_into().unwrap());
+            let virtual_sectors = entry
+                .get(0x06..0x08)
+                .and_then(|b| b.try_into().ok())
+                .map(u16::from_le_bytes)
+                .unwrap_or(0);
             let iso_sectors = (virtual_sectors as u32 * 512).div_ceil(0x800).max(1) as u16;
             println!(
                 "beemu: El Torito boot image at ISO sector {sector}, \
@@ -2093,6 +2138,43 @@ fn run_on_hardware(
                     machine.mmio_exits,
                     machine.halts
                 );
+                // The bytes under the instruction pointer. A guest that is
+                // spinning tells you almost nothing from its registers and
+                // everything from the loop it is spinning in, and there is no
+                // other way to see that from outside.
+                let at = s.cs.base + r.rip;
+                let code = bus.ram_view(at, 16);
+                let hex: Vec<String> = code.iter().map(|b| format!("{b:02x}")).collect();
+                eprintln!("beemu: kvm code @{at:#x} {}", hex.join(" "));
+                // What the guest last asked the disk service for. A rejected
+                // call touches no device, so this is the only place it shows.
+                let t = bus.ram_view(0x5F0, 6);
+                let calls = u16::from_le_bytes([t[4], t[5]]);
+                let log = bus.ram_view(0x600, 96);
+                let seq: Vec<String> = (0..calls.min(24) as usize)
+                    .map(|i| {
+                        format!(
+                            "{:04x}/{:02x}",
+                            u16::from_le_bytes([log[i * 4], log[i * 4 + 1]]),
+                            log[i * 4 + 2]
+                        )
+                    })
+                    .collect();
+                let c = bus.ram_view(0x5F8, 8);
+                eprintln!(
+                    "beemu: int13={calls} hd={} int10={} int15={} int16={} lastvideo={:#06x}",
+                    bus.ram_view(0x5F6, 1)[0],
+                    u16::from_le_bytes([c[0], c[1]]),
+                    u16::from_le_bytes([c[2], c[3]]),
+                    u16::from_le_bytes([c[4], c[5]]),
+                    u16::from_le_bytes([c[6], c[7]]),
+                );
+                let v = bus.ram_view(0x640, 32);
+                let vseq: Vec<String> = (0..u16::from_le_bytes([c[0], c[1]]).min(16) as usize)
+                    .map(|i| format!("{:04x}", u16::from_le_bytes([v[i * 2], v[i * 2 + 1]])))
+                    .collect();
+                eprintln!("beemu: int10 seq [{}]", vseq.join(" "));
+                eprintln!("beemu: int13 seq [{}]", seq.join(" "));
             }
         }
         rounds += 1;
