@@ -25,6 +25,38 @@ pub enum Stop {
     Failed(&'static str),
 }
 
+/// What a model-specific register holds, for the registers the kernel has no
+/// model of.
+///
+/// What reaches this function is chipset territory: the architectural set is
+/// answered in the kernel and never exits. These are the registers a real
+/// Coffee Lake board answers about itself — thread counts, power units,
+/// thermal targets — and software that reads them was written against
+/// machines where they exist, so the default here is a zero and a log line
+/// rather than the fault a missing register would earn. The fault is the one
+/// answer known to be wrong: Windows reads several of these before it has an
+/// exception handler it can survive, and the result was not an error message
+/// but a kernel frozen at its boot logo waiting for a debugger.
+fn msr_read(index: u32) -> Option<u64> {
+    match index {
+        // MSR_CORE_THREAD_COUNT: threads in the package, then cores. This one
+        // must not be zero — it is a divisor in anything that partitions work
+        // by core.
+        0x35 => Some((1 << 16) | 1),
+        // MSR_PLATFORM_INFO: the non-turbo ratio in bits 15:8. A ratio of
+        // zero is a processor that runs at zero hertz, so it has to carry
+        // something plausible: 24, for the 2.4 GHz a modest part ships at.
+        0xCE => Some(24 << 8),
+        // MSR_RAPL_POWER_UNIT: the energy/power/time units the power meters
+        // are denominated in. The customary value on client parts.
+        0x606 => Some(0x000A_0E03),
+        // MSR_TEMPERATURE_TARGET: TjMax in bits 23:16. A hundred degrees, as
+        // client silicon reports.
+        0x1A2 => Some(100 << 16),
+        _ => None,
+    }
+}
+
 /// A vCPU bound to a bus, run until something needs the caller's attention.
 pub struct Machine {
     pub vcpu: Vcpu,
@@ -33,6 +65,8 @@ pub struct Machine {
     pub pio_exits: u64,
     pub mmio_exits: u64,
     pub halts: u64,
+    /// Whether to report every device access made by address.
+    trace_mmio: bool,
 }
 
 impl Machine {
@@ -42,6 +76,7 @@ impl Machine {
             pio_exits: 0,
             mmio_exits: 0,
             halts: 0,
+            trace_mmio: std::env::var_os("BEEMU_MMIODBG").is_some(),
         }
     }
 
@@ -71,8 +106,51 @@ impl Machine {
                 }
                 Exit::Mmio { addr, len, write } => {
                     self.mmio_exits += 1;
+                    // There are very few of these compared with port accesses,
+                    // and each one is a guest reaching for a device by
+                    // address. When a guest stops making progress, the last
+                    // one it made is usually the device it is waiting on.
                     self.service_mmio(bus, addr, len, write);
+                    if self.trace_mmio {
+                        // Reported after servicing, so a read shows what the
+                        // device answered rather than only that it was asked.
+                        // SAFETY: still the buffer of the exit just handled.
+                        let d = unsafe { self.vcpu.mmio_data(len as usize) };
+                        let mut v = 0u64;
+                        for (i, b) in d.iter().take(8).enumerate() {
+                            v |= u64::from(*b) << (i * 8);
+                        }
+                        eprintln!(
+                            "beemu: mmio {} {addr:#x} = {v:#x} ({len})",
+                            if write { "write" } else { "read " }
+                        );
+                    }
                     serviced(bus);
+                }
+                Exit::Rdmsr { index } => {
+                    // A register nothing here models is worth a line even
+                    // without tracing on: each one is a fact about the
+                    // machine that software wanted and this file does not yet
+                    // state.
+                    match msr_read(index) {
+                        Some(v) if self.trace_mmio => {
+                            eprintln!("beemu: rdmsr {index:#x} -> {v:#x}")
+                        }
+                        Some(_) => {}
+                        None => eprintln!("beemu: rdmsr {index:#x} unmodeled, answering 0"),
+                    }
+                    self.vcpu.complete_msr(Some(msr_read(index).unwrap_or(0)));
+                }
+                Exit::Wrmsr { index, data } => {
+                    if self.trace_mmio {
+                        eprintln!("beemu: wrmsr {index:#x} = {data:#x}");
+                    }
+                    // Accepted and discarded. The registers that land here
+                    // are knobs — power limits, prefetcher control — and a
+                    // knob with no mechanism behind it still has to turn:
+                    // software sets them and checks nothing, but a fault
+                    // becomes an exception the guest never expected to handle.
+                    self.vcpu.complete_msr(Some(0));
                 }
                 Exit::Hlt => {
                     self.halts += 1;
@@ -144,6 +222,26 @@ impl Machine {
                 1 => bus.write8(addr, data[0]),
                 2 => bus.write16(addr, u16::from_le_bytes([data[0], data[1]])),
                 4 => bus.write32(addr, u32::from_le_bytes([data[0], data[1], data[2], data[3]])),
+                // A sixty-four bit access, as one instruction. Devices here
+                // model their wide registers as two halves — that is how a
+                // driver without 64-bit stores has to write them — so it is
+                // delivered as the two halves, low first.
+                //
+                // The alternative is what this used to do: fall through to a
+                // byte-by-byte copy. A device asked for byte three of a
+                // register has no such register, so seven of the eight bytes
+                // went nowhere and the eighth was taken for the whole value.
+                // Windows writes the xHCI's event ring address with one
+                // instruction; the controller recorded a ring at address zero
+                // and dropped every event it ever raised, so no USB device
+                // was ever announced and the machine had no mouse.
+                8 => {
+                    let w = |i: usize| {
+                        u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]])
+                    };
+                    bus.write32(addr, w(0));
+                    bus.write32(addr + 4, w(4));
+                }
                 _ => bus.write_bytes(addr, &data[..len as usize]),
             }
         } else {
@@ -151,6 +249,10 @@ impl Machine {
                 1 => data[0] = bus.read8(addr),
                 2 => data[..2].copy_from_slice(&bus.read16(addr).to_le_bytes()),
                 4 => data[..4].copy_from_slice(&bus.read32(addr).to_le_bytes()),
+                8 => {
+                    data[..4].copy_from_slice(&bus.read32(addr).to_le_bytes());
+                    data[4..8].copy_from_slice(&bus.read32(addr + 4).to_le_bytes());
+                }
                 _ => {
                     let mut tmp = [0u8; 8];
                     bus.read_bytes(addr, &mut tmp[..len as usize]);

@@ -76,10 +76,22 @@ pub const KVM_INTERRUPT: u64 = iow(0x86, 4);
 pub const KVM_SET_CPUID2: u64 = iow(0x90, std::mem::size_of::<KvmCpuid2Header>());
 pub const KVM_GET_SUPPORTED_CPUID: u64 = iowr(0x05, std::mem::size_of::<KvmCpuid2Header>());
 
+/// Turn a capability on, for capabilities that are switches rather than
+/// facts. The argument names the capability and gives it four words of
+/// configuration.
+pub const KVM_ENABLE_CAP: u64 = iow(0xA3, std::mem::size_of::<KvmEnableCap>());
+
 /// Capabilities worth asking about before relying on them.
 pub const KVM_CAP_USER_MEMORY: u64 = 3;
 pub const KVM_CAP_SET_TSS_ADDR: u64 = 4;
 pub const KVM_CAP_IRQCHIP: u64 = 0;
+/// Model-specific registers the kernel has no model of are turned into exits
+/// rather than faults, so the machine can decide what they hold.
+pub const KVM_CAP_X86_USER_SPACE_MSR: u64 = 188;
+
+/// Which classes of access `KVM_CAP_X86_USER_SPACE_MSR` should hand over:
+/// this one is "the ones the kernel would otherwise refuse".
+pub const KVM_MSR_EXIT_REASON_UNKNOWN: u64 = 1 << 0;
 
 /// `kvm_run.exit_reason` values this backend handles.
 pub const KVM_EXIT_UNKNOWN: u32 = 0;
@@ -90,6 +102,8 @@ pub const KVM_EXIT_IRQ_WINDOW_OPEN: u32 = 7;
 pub const KVM_EXIT_SHUTDOWN: u32 = 8;
 pub const KVM_EXIT_FAIL_ENTRY: u32 = 9;
 pub const KVM_EXIT_INTERNAL_ERROR: u32 = 17;
+pub const KVM_EXIT_X86_RDMSR: u32 = 29;
+pub const KVM_EXIT_X86_WRMSR: u32 = 30;
 
 pub const KVM_EXIT_IO_IN: u8 = 0;
 pub const KVM_EXIT_IO_OUT: u8 = 1;
@@ -118,6 +132,29 @@ pub struct KvmIrqLevel {
 pub struct KvmPitConfig {
     pub flags: u32,
     pub pad: [u32; 15],
+}
+
+/// The argument of `KVM_ENABLE_CAP`. The padding is part of the ABI: the
+/// request size is baked into the ioctl number, and a shorter structure is a
+/// different request the kernel does not answer.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KvmEnableCap {
+    pub cap: u32,
+    pub flags: u32,
+    pub args: [u64; 4],
+    pub pad: [u8; 64],
+}
+
+impl Default for KvmEnableCap {
+    fn default() -> Self {
+        Self {
+            cap: 0,
+            flags: 0,
+            args: [0; 4],
+            pad: [0; 64],
+        }
+    }
 }
 
 /// The general-purpose registers, in the kernel's order — not x86's encoding
@@ -240,6 +277,14 @@ pub mod run {
     pub const MMIO_DATA: usize = 8;
     pub const MMIO_LEN: usize = 16;
     pub const MMIO_IS_WRITE: usize = 20;
+
+    /// `KVM_EXIT_X86_RDMSR` and `WRMSR`, relative to `UNION`. `MSR_ERROR` and
+    /// (for a read) `MSR_DATA` are the answer: they are written back into the
+    /// page before re-entering, and a non-zero error becomes the fault the
+    /// kernel would otherwise have injected on its own.
+    pub const MSR_ERROR: usize = 0;
+    pub const MSR_INDEX: usize = 12;
+    pub const MSR_DATA: usize = 16;
 }
 
 #[cfg(test)]

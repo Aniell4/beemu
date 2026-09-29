@@ -311,7 +311,15 @@ impl HidDevice {
             0, // bDeviceClass: told by the interface
             0, // bDeviceSubClass
             0, // bDeviceProtocol
-            64,   // bMaxPacketSize0
+            // bMaxPacketSize0. Eight, which is what a full-speed device of
+            // this kind uses and what a host assumes before it has read this
+            // descriptor. Claiming sixty-four is legal and was worse than
+            // useless: a host sets the control endpoint up with its assumed
+            // size, reads this, finds it disagrees, and starts the whole
+            // enumeration again with the corrected value. Windows never got
+            // past that — it enumerated, disagreed, tore the slot down and
+            // began again, for ever, and the machine had no mouse.
+            8,
             0x27, // idVendor: locally administered, no real vendor claimed
             0x27,
             product as u8, // idProduct

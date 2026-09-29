@@ -25,6 +25,53 @@ use beemu_timing::VirtualClock;
 use bios::BiosServices;
 use beemu_cpu::regs::{RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15};
 
+/// How much memory the machine is holding, as opposed to how much the host
+/// has given it.
+///
+/// A machine that grows without bound looks, from outside, exactly like one
+/// whose guest is using its memory — and the guest's memory is supposed to be
+/// large. Counting what this process itself holds separates the two, which is
+/// the difference between "the guest asked for three gigabytes" and "the
+/// emulator is leaking and will be killed in ninety seconds".
+mod heap {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+
+    pub struct Counted;
+
+    // SAFETY: every method forwards to the system allocator unchanged; the
+    // counters are the only addition and do not affect the returned pointers.
+    unsafe impl GlobalAlloc for Counted {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            LIVE.fetch_add(layout.size(), Ordering::Relaxed);
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+            unsafe { System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            LIVE.fetch_add(new_size.wrapping_sub(layout.size()), Ordering::Relaxed);
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            LIVE.fetch_add(layout.size(), Ordering::Relaxed);
+            unsafe { System.alloc_zeroed(layout) }
+        }
+    }
+
+    /// Bytes this process is holding, not counting the guest's own memory —
+    /// that is mapped from the kernel and never passes through here.
+    pub fn live_bytes() -> usize {
+        LIVE.load(Ordering::Relaxed)
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: heap::Counted = heap::Counted;
+
 /// Embedded Phase-3 kernel (fallback when no disk image is provided).
 const PHASE3_MBR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/phase3.bin"));
 
@@ -243,6 +290,49 @@ fn scancode_for(c: char) -> Option<(u8, bool)> {
 mod key_tests {
     use super::scancode_for;
 
+    /// Keys with names, and modifiers on them. Without these a script cannot
+    /// press the ones that have no character, which is how an installer's
+    /// console is opened and how a list is moved through.
+    #[test]
+    fn named_keys_and_modifiers_parse() {
+        use super::parse_keys;
+        let keys = parse_keys("{SHIFT+F10}a{UP}{ENTER}{ALT+N}");
+        assert_eq!(keys.len(), 5);
+        assert_eq!(keys[0].code, 0x44, "F10");
+        assert!(keys[0].shift, "with shift held");
+        assert!(!keys[0].extended);
+        // A plain letter with a modifier on it: how a button named by its own
+        // underlined letter is pressed.
+        assert_eq!(keys[4].code, 0x31, "the letter n");
+        assert!(keys[4].alt, "with alt held");
+        assert_eq!(keys[1].code, 0x1E, "the letter a");
+        assert_eq!(keys[2].code, 0x48, "up");
+        assert!(keys[2].extended, "sent with the prefix byte");
+        assert_eq!(keys[3].code, 0x1C, "enter");
+
+        // A brace that opens nothing is text, not a swallowed key.
+        assert_eq!(parse_keys("a{b").len(), 3);
+        // And an unknown name is dropped rather than typed as its letters.
+        assert!(parse_keys("{NOSUCHKEY}").is_empty());
+    }
+
+    /// Both keyboards have to be able to press the same key, because which one
+    /// the guest is listening to is the guest's choice and not the script's.
+    #[test]
+    fn every_scripted_key_exists_on_both_keyboards() {
+        use super::{parse_keys, usage_for_scancode};
+        let script = "abcz019-=[];',./ \n\t`\\{F1}{F10}{F12}{UP}{DOWN}{LEFT}{RIGHT}{ESC}{TAB}{DEL}{HOME}{END}{BKSP}";
+        let keys = parse_keys(script);
+        assert!(keys.len() > 25, "the script produced keys");
+        for k in keys {
+            assert!(
+                usage_for_scancode(k.code).is_some(),
+                "scan code {:#04x} has no USB equivalent",
+                k.code
+            );
+        }
+    }
+
     /// Every character a test might type has to have a key. One that does not
     /// is dropped in silence, and the command the guest runs is not the one
     /// that was written.
@@ -268,20 +358,265 @@ mod key_tests {
 /// Queue `text` as keystrokes in the keyboard controller: each character as a
 /// make/break pair, shifted where the character needs it.
 fn type_text(kbc: &Rc<RefCell<Kbc8042>>, text: &str) {
+    for k in parse_keys(text) {
+        send_key(kbc, k);
+    }
+}
+
+/// Press and release one key on the keyboard controller.
+fn send_key(kbc: &Rc<RefCell<Kbc8042>>, k: Key) {
     const LEFT_SHIFT: u8 = 0x2A;
+    const EXTENDED: u8 = 0xE0;
+    if k.code == 0 {
+        return; // a wait
+    }
+    const LEFT_ALT: u8 = 0x38;
     let mut kbc = kbc.borrow_mut();
-    for c in text.chars() {
-        let Some((sc, shift)) = scancode_for(c) else {
-            continue;
-        };
-        if shift {
-            kbc.push_scancode(LEFT_SHIFT);
+    if k.shift {
+        kbc.push_scancode(LEFT_SHIFT);
+    }
+    if k.alt {
+        kbc.push_scancode(LEFT_ALT);
+    }
+    // The prefix goes with each half of the key, press and release alike.
+    if k.extended {
+        kbc.push_scancode(EXTENDED);
+    }
+    kbc.push_scancode(k.code);
+    if k.extended {
+        kbc.push_scancode(EXTENDED);
+    }
+    kbc.push_scancode(k.code | 0x80);
+    if k.alt {
+        kbc.push_scancode(LEFT_ALT | 0x80);
+    }
+    if k.shift {
+        kbc.push_scancode(LEFT_SHIFT | 0x80);
+    }
+}
+
+/// One key press, as the keyboard sends it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Key {
+    /// The set-1 scan code.
+    code: u8,
+    /// Whether shift is held for it.
+    shift: bool,
+    /// Whether alt is held for it.
+    ///
+    /// A user interface names its buttons with an underlined letter and
+    /// expects alt and that letter; reaching them by counting tab presses
+    /// instead means knowing the tab order of a window nobody here can see.
+    alt: bool,
+    /// Whether it is one of the keys the original layout had no code for and
+    /// which are sent with a prefix byte.
+    extended: bool,
+}
+
+/// Turn a script into keys.
+///
+/// Plain characters are themselves; anything in braces is a key with a name —
+/// `{F10}`, `{UP}`, `{ESC}` — optionally with modifiers, as `{SHIFT+F10}`.
+/// Without this there is no way to type the keys that have no character, and
+/// those are most of what drives an installer: the function keys that open a
+/// console, the arrows that move a selection.
+fn parse_keys(script: &str) -> Vec<Key> {
+    let mut out = Vec::new();
+    let mut rest = script;
+    while !rest.is_empty() {
+        if let Some(tail) = rest.strip_prefix('{') {
+            if let Some(end) = tail.find('}') {
+                let (name, after) = tail.split_at(end);
+                rest = &after[1..];
+                let mut shift = false;
+                let mut alt = false;
+                let mut key = name;
+                for part in name.split('+') {
+                    if part.eq_ignore_ascii_case("shift") {
+                        shift = true;
+                    } else if part.eq_ignore_ascii_case("alt") {
+                        alt = true;
+                    } else {
+                        key = part;
+                    }
+                }
+                // A named key, or a plain character with modifiers on it —
+                // `{ALT+N}` is how a button gets pressed by its own name.
+                let found = named_key(key).or_else(|| {
+                    let c = key.chars().next()?;
+                    (key.chars().count() == 1)
+                        .then(|| scancode_for(c).map(|(code, _)| (code, false)))
+                        .flatten()
+                });
+                if let Some((code, extended)) = found {
+                    out.push(Key { code, shift, alt, extended });
+                }
+                continue;
+            }
         }
-        kbc.push_scancode(sc);
-        kbc.push_scancode(sc | 0x80);
-        if shift {
-            kbc.push_scancode(LEFT_SHIFT | 0x80);
+        let c = rest.chars().next().expect("not empty");
+        rest = &rest[c.len_utf8()..];
+        if let Some((code, shift)) = scancode_for(c) {
+            out.push(Key { code, shift, alt: false, extended: false });
         }
+    }
+    out
+}
+
+/// The keys that have names rather than characters.
+fn named_key(name: &str) -> Option<(u8, bool)> {
+    let n = name.to_ascii_uppercase();
+    // The function keys, which are numbered but not contiguous: eleven and
+    // twelve were added later and sit apart from the first ten.
+    if let Some(d) = n.strip_prefix('F') {
+        if let Ok(i) = d.parse::<u8>() {
+            return match i {
+                1..=10 => Some((0x3A + i, false)),
+                11 => Some((0x57, false)),
+                12 => Some((0x58, false)),
+                _ => None,
+            };
+        }
+    }
+    match n.as_str() {
+        // Not a key: a round spent pressing nothing. Scripts need it because
+        // what they drive takes time to appear — a console opens, a page
+        // loads — and the alternative is padding with a key that does nothing
+        // *here*, which is a key that does something somewhere else. Padding
+        // with escape, to wait for a console to open, cancelled the dialog
+        // that was going to open it.
+        "WAIT" => Some((0, false)),
+        "ENTER" | "RETURN" => Some((0x1C, false)),
+        "TAB" => Some((0x0F, false)),
+        "ESC" => Some((0x01, false)),
+        "SPACE" => Some((0x39, false)),
+        "BKSP" => Some((0x0E, false)),
+        // The arrows and the block above them: the same codes as the keypad,
+        // told apart by the prefix byte.
+        "UP" => Some((0x48, true)),
+        "DOWN" => Some((0x50, true)),
+        "LEFT" => Some((0x4B, true)),
+        "RIGHT" => Some((0x4D, true)),
+        "HOME" => Some((0x47, true)),
+        "END" => Some((0x4F, true)),
+        "DEL" => Some((0x53, true)),
+        _ => None,
+    }
+}
+
+/// The USB usage code for a set-1 scan code.
+///
+/// The two numberings have no relation to each other, so this is a table and
+/// not a calculation. Only the keys a script can produce are here.
+fn usage_for_scancode(code: u8) -> Option<u8> {
+    // The rows of the main block, in the order the scan codes run.
+    const ROWS: [(u8, &str); 4] = [
+        (0x02, "1234567890-="),
+        (0x10, "qwertyuiop[]"),
+        (0x1E, "asdfghjkl;'"),
+        (0x2C, "zxcvbnm,./"),
+    ];
+    for (base, row) in ROWS {
+        if code >= base && ((code - base) as usize) < row.len() {
+            let c = row.as_bytes()[(code - base) as usize] as char;
+            return usage_for(c).map(|(u, _)| u);
+        }
+    }
+    Some(match code {
+        0x01 => 0x29, // escape
+        0x0E => 0x2A, // backspace
+        0x0F => 0x2B, // tab
+        0x1C => 0x28, // enter
+        0x29 => 0x35, // grave
+        0x2B => 0x31, // backslash
+        0x39 => 0x2C, // space
+        0x3B..=0x44 => 0x3A + (code - 0x3B), // F1 to F10
+        0x57 => 0x44,                        // F11
+        0x58 => 0x45,                        // F12
+        0x47 => 0x4A,                        // home
+        0x48 => 0x52,                        // up
+        0x4B => 0x50,                        // left
+        0x4D => 0x4F,                        // right
+        0x4F => 0x4D,                        // end
+        0x50 => 0x51,                        // down
+        0x53 => 0x4C,                        // delete
+        _ => return None,
+    })
+}
+
+/// The USB usage code for a character, and whether it needs shift.
+///
+/// A different numbering from the scan codes above, and unavoidably so: the
+/// two keyboards this machine has speak different languages, and which one a
+/// guest listens to is the guest's choice.
+fn usage_for(c: char) -> Option<(u8, bool)> {
+    let plain = |u: u8| Some((u, false));
+    match c {
+        'a'..='z' => plain(0x04 + (c as u8 - b'a')),
+        'A'..='Z' => Some((0x04 + (c as u8 - b'A'), true)),
+        '1'..='9' => plain(0x1E + (c as u8 - b'1')),
+        '0' => plain(0x27),
+        '\n' | '\r' => plain(0x28),
+        '\x1b' => plain(0x29),
+        '\x08' => plain(0x2A),
+        '\t' => plain(0x2B),
+        ' ' => plain(0x2C),
+        '-' => plain(0x2D),
+        '=' => plain(0x2E),
+        '[' => plain(0x2F),
+        ']' => plain(0x30),
+        '\\' => plain(0x31),
+        ';' => plain(0x33),
+        '\'' => plain(0x34),
+        '`' => plain(0x35),
+        ',' => plain(0x36),
+        '.' => plain(0x37),
+        '/' => plain(0x38),
+        '!' => Some((0x1E, true)),
+        '@' => Some((0x1F, true)),
+        '#' => Some((0x20, true)),
+        '$' => Some((0x21, true)),
+        '%' => Some((0x22, true)),
+        '^' => Some((0x23, true)),
+        '&' => Some((0x24, true)),
+        '*' => Some((0x25, true)),
+        '(' => Some((0x26, true)),
+        ')' => Some((0x27, true)),
+        '_' => Some((0x2D, true)),
+        '+' => Some((0x2E, true)),
+        ':' => Some((0x33, true)),
+        '"' => Some((0x34, true)),
+        '?' => Some((0x38, true)),
+        _ => None,
+    }
+}
+
+/// Press and release one key on the USB keyboard.
+///
+/// Which keyboard a scripted keystroke goes to has to follow the guest. A
+/// guest that has bound the USB one is not listening to the 8042 at all, and
+/// typing there is not a slow delivery — it is silence, which looks exactly
+/// like input being broken.
+///
+/// The scan code is translated back to a usage code, because the script that
+/// produced it does not know or care which keyboard the guest ended up
+/// listening to.
+fn type_key_usb(usb: &Rc<RefCell<beemu_devices::xhci::Xhci>>, k: Key) {
+    const SHIFT: u8 = 0x02; // left shift, in the report's modifier byte
+    const ALT: u8 = 0x04;
+    if k.code == 0 {
+        return; // a wait
+    }
+    let Some(usage) = usage_for_scancode(k.code) else {
+        return;
+    };
+    let mods = if k.shift { SHIFT } else { 0 } | if k.alt { ALT } else { 0 };
+    let mut usb = usb.borrow_mut();
+    let kbd = usb.keyboard();
+    kbd.push_keyboard(mods, &[usage]);
+    kbd.push_keyboard(mods, &[]);
+    if mods != 0 {
+        kbd.push_keyboard(0, &[]);
     }
 }
 
@@ -303,6 +638,169 @@ fn firmware_pci_post(pio: &mut PioBusImpl) {
         PCI_CONFIG_DATA,
         beemu_devices::pci::PIIX_IDETIM_CHANNEL_ENABLE,
     );
+}
+
+/// Make the processor's identification describe this processor.
+///
+/// The leaves come from the host, and two fields in them are the identity of
+/// the core that answered rather than a property of the model: the initial
+/// APIC identifier in leaf 1, and the wider one leaf 0x0B and 0x1F carry. Left
+/// alone they report whichever host core the thread happened to be running on.
+///
+/// That is wrong twice over. It leaks the host — the value changes between
+/// runs, and between one run and the next scheduling decision, which nothing
+/// on real hardware does. And it is inconsistent with the local APIC, which
+/// answers with the identifier the tables gave it. An operating system that
+/// notices calls it a firmware bug and carries on, then programs its interrupt
+/// routing to deliver to a processor with the identifier CPUID gave — a
+/// processor that does not exist. Every interrupt so routed is simply never
+/// delivered, and the guest reports losing them one device at a time.
+/// Restart the machine, as pressing its reset button would.
+///
+/// The machine is built once, inline, on the way to the run loop, and there is
+/// no way back to the start of that from here — so the process replaces
+/// itself with a fresh copy of itself, which is what a reset does anyway. RAM,
+/// device state and the processor all come back as they were at power-on, and
+/// nothing can be left behind half-configured, because there is nothing left.
+/// The disks persist because they are files.
+///
+/// An operating system that cannot restart the machine cannot finish
+/// installing itself: Windows' installer writes its image, asks for a restart
+/// and, told nothing happened, halts — no output, no interrupts, no exits, a
+/// blank screen that looks exactly like a crash.
+/// Where the firmware keeps what it records about itself, as a linear address.
+///
+/// Inside the extended BIOS data area, because low memory is not the
+/// firmware's: a master boot record relocates itself to 0x0600 and runs from
+/// there, so notes kept at 0x0600 are written over the code that is calling
+/// in. Must match `DBG_SEG` in the firmware.
+const DBG: u64 = 0x9_F800;
+
+fn restart_machine(why: &str) -> ! {
+    use std::os::unix::process::CommandExt;
+    println!("beemu: {why} — restarting the machine");
+    // Anything the run left on the terminal belongs to the run that is over.
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let exe = env::current_exe().unwrap_or_else(|_| "beemu".into());
+    let args: Vec<String> = env::args().skip(1).collect();
+    let e = std::process::Command::new(exe).args(&args).exec();
+    eprintln!("beemu: the machine could not be restarted: {e}");
+    std::process::exit(1);
+}
+
+fn identify_cpu(leaves: &mut Vec<beemu_kvm::ioctl::KvmCpuidEntry2>, id: u8) {
+    for leaf in leaves.iter_mut() {
+        match leaf.function {
+            // Leaf 1: the initial APIC identifier is the top byte of EBX, and
+            // ECX bit 31 says "you are under a hypervisor". Real hardware
+            // never sets that bit, and this machine does not either — the
+            // whole point of these devices being real ones is that nothing a
+            // guest can ask says otherwise.
+            1 => {
+                leaf.ebx = (leaf.ebx & 0x00FF_FFFF) | (u32::from(id) << 24);
+                leaf.ecx &= !(1 << 31);
+            }
+            // The topology leaves carry the full-width identifier in EDX.
+            0x0B | 0x1F => leaf.edx = u32::from(id),
+            _ => {}
+        }
+    }
+    // The paravirtual range, 0x4000_0000 up: the kernel offers its guests a
+    // name and a menu of shortcuts there. Real hardware has nothing at those
+    // leaves, so neither does this machine. Linux loses its paravirtual
+    // clock and takes the timers the machine actually has, which is the
+    // correct trade — a guest that can tell it is being run is a guest that
+    // behaves differently from the machine being modelled.
+    leaves.retain(|l| !(0x4000_0000..0x5000_0000).contains(&l.function));
+}
+
+/// Follow the page tables the guest has installed, from a virtual address to
+/// the physical one it names.
+///
+/// Once a guest is in long mode its instruction pointer says nothing on its
+/// own: the address is virtual, what can be read here is physical, and the
+/// mapping between them is a structure only the guest knows about. A guest
+/// that has stopped making progress has stopped at some particular
+/// instruction, and without this there is no way to see which — the address
+/// alone is a number with no memory behind it.
+fn walk_page_tables(bus: &beemu_mem::PhysBus, cr3: u64, virt: u64) -> Option<u64> {
+    /// The address bits of a table entry: bits 12 through 51.
+    const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
+    const PRESENT: u64 = 1 << 0;
+    /// Set on an entry that maps a large page rather than naming a table.
+    const LARGE: u64 = 1 << 7;
+
+    let read64 = |at: u64| -> u64 {
+        match bus.ram_view(at, 8).try_into() {
+            Ok(b) => u64::from_le_bytes(b),
+            // Off the end of the window this can reach. Reading zero says
+            // "not present", which stops the walk rather than following a
+            // table entry invented out of nothing.
+            Err(_) => 0,
+        }
+    };
+
+    let mut table = cr3 & ADDR;
+    for level in (0..4).rev() {
+        let index = (virt >> (12 + level * 9)) & 0x1FF;
+        let entry = read64(table + index * 8);
+        if entry & PRESENT == 0 {
+            return None;
+        }
+        // A large page ends the walk early, and the leftover address bits are
+        // the offset into it rather than into a 4 KiB page.
+        if level > 0 && entry & LARGE != 0 {
+            let mask = (1u64 << (12 + level * 9)) - 1;
+            return Some((entry & ADDR & !mask) | (virt & mask));
+        }
+        table = entry & ADDR;
+    }
+    Some(table | (virt & 0xFFF))
+}
+
+/// The machine, as the ACPI tables will describe it.
+///
+/// The routing is read back out of the devices rather than written down
+/// beside them, because a list kept by hand is a second statement of the same
+/// fact and the two drift. It drifted immediately: a hand-written table that
+/// omitted the disk controller left Linux reporting `can't derive routing for
+/// PCI INT A`, refusing the interrupt, and booting to an emergency shell with
+/// no disk — the machine was correct, the description of it was not.
+///
+/// Asking through the configuration ports is also exactly what firmware does,
+/// and means anything fitted later is described without this being touched.
+fn machine_description(pio: &mut PioBusImpl) -> beemu::acpi::Machine {
+    let mut pci_irqs = Vec::new();
+    for slot in 0..32u8 {
+        let at = |off: u8| 0x8000_0000u32 | (u32::from(slot) << 11) | u32::from(off & 0xFC);
+
+        pio.pio_write32(PCI_CONFIG_ADDRESS, at(0x00));
+        if pio.pio_read32(PCI_CONFIG_DATA) == 0xFFFF_FFFF {
+            continue; // nothing in this slot
+        }
+
+        pio.pio_write32(PCI_CONFIG_ADDRESS, at(0x3C));
+        let intr = pio.pio_read32(PCI_CONFIG_DATA);
+        let line = intr as u8;
+        let pin = (intr >> 8) as u8;
+        // A device with no pin raises no interrupt and needs no route. One
+        // with a pin and no usable line is a device this machine has wired
+        // nowhere, and saying so is better than inventing a line for it.
+        if pin == 0 || line == 0 || line >= 16 {
+            continue;
+        }
+        // Every function here drives INTA and nothing else, so all four pins
+        // of the slot name the line that function uses. Listing only the pin
+        // in use is what produced the failure above, in a different guest.
+        pci_irqs.push((slot, [line; 4]));
+    }
+
+    beemu::acpi::Machine {
+        cpus: 1,
+        pci_hole: beemu::firmware::PCI_HOLE as u32,
+        pci_irqs,
+    }
 }
 
 fn main() {
@@ -381,7 +879,12 @@ fn main() {
     };
 
     let booting_kernel = kernel_path.is_some();
-    let booting_disk = !disk_data.is_empty();
+    // A machine with a hard disk and no disc still boots through the
+    // firmware — off the disk, which is how every machine works once
+    // something has been installed on it. Without this, an installed system
+    // could only ever be started with its installation media still fitted,
+    // and the machine would reinstall itself on every restart.
+    let booting_disk = !disk_data.is_empty() || (!booting_kernel && env::var_os("BEEMU_SATA").is_some());
     let ram_size = if booting_kernel {
         RAM_SIZE_KERNEL
     } else if booting_disk {
@@ -542,6 +1045,24 @@ fn main() {
     let port61: Rc<RefCell<Port61>> = Rc::new(RefCell::new(Port61::new(pit.clone())));
     pio.register(Port61::PORT, 1, port61.clone());
 
+    // The registers ACPI's tables name. They have to exist before the tables
+    // do: a guest reads the FADT, finds these addresses in it, and starts
+    // using them without checking that anything answers.
+    //
+    // Its timer reads whichever clock the rest of the machine's timers run on:
+    // the host's under hardware virtualisation, where the guest's cycle
+    // counter is the host's too, and the machine's own otherwise.
+    let acpi_pm: Rc<RefCell<beemu_devices::AcpiPm>> = Rc::new(RefCell::new(if kvm_requested {
+        beemu_devices::AcpiPm::on_host_clock()
+    } else {
+        beemu_devices::AcpiPm::new()
+    }));
+    pio.register(
+        beemu_devices::acpi_pm::PM_BASE,
+        beemu_devices::acpi_pm::PM_LEN,
+        acpi_pm.clone(),
+    );
+
     // VGA CRTC registers (0x3D4 index / 0x3D5 data): the hardware cursor and
     // `vgacon`'s scroll start-address. Same device as the 0xB8000 text memory.
     pio.register(VGA_CRTC_BASE, 2, vga.clone());
@@ -637,7 +1158,10 @@ fn main() {
     // CD-ROM uses its optical-media path (a read-only disc, a table of
     // contents, 2048-byte blocks) instead of treating the image as a hard
     // disk it could write to.
-    let ide: Rc<RefCell<IdeController>> = if booting_disk {
+    // A machine booting its own hard disk has no disc in the drive: the IDE
+    // controller is still fitted, and still enumerates, but there is no
+    // medium in it.
+    let ide: Rc<RefCell<IdeController>> = if booting_disk && disk_path.is_some() {
         let controller = if boot_is_optical {
             println!("beemu: attaching the image as an ATAPI CD-ROM");
             // Opened, not loaded: a disc is read a few hundred megabytes at a
@@ -702,6 +1226,10 @@ fn main() {
     // the IDE channels below stay fitted, because the firmware boots through
     // them and a chipset with both is an ordinary thing.
     let sata = sata_disk();
+    // How large it is, for the firmware to answer questions about. Taken
+    // before the controller takes ownership of the disk, which is the last
+    // point at which anything here can ask.
+    let sata_sectors = sata.as_ref().map(|d| d.sectors()).unwrap_or(0);
     let ahci = Rc::new(RefCell::new(
         // Bus 0, device 5, function 0.
         beemu_devices::ahci::Ahci::new(5 << 11, vec![sata])
@@ -788,7 +1316,7 @@ fn main() {
     bus.register_mmio(IoApic::BASE, 0x1000, ioapic.clone());
 
     // HPET (MMIO at 0xFED00000).
-    let hpet: Rc<RefCell<Hpet>> = Rc::new(RefCell::new(Hpet::new(ioapic.clone())));
+    let hpet: Rc<RefCell<Hpet>> = Rc::new(RefCell::new(Hpet::new(pic.clone())));
     bus.register_mmio(Hpet::BASE, 0x1000, hpet.clone());
 
     // Set up the CPU and load the boot sector.
@@ -839,8 +1367,10 @@ fn main() {
             }
         }
     } else if booting_disk {
-        // Detect ISO 9660 images (El Torito boot) vs raw disk images.
-        let image_path = disk_path.unwrap();
+        // Detect ISO 9660 images (El Torito boot) vs raw disk images. With no
+        // image at all there is no disc in the drive, and the firmware falls
+        // through its boot order to the hard disk.
+        let image_path = disk_path.unwrap_or("");
         is_iso = boot_is_optical;
 
         // Resolve where the boot image lives — but do not load it. Reading it
@@ -914,6 +1444,36 @@ fn main() {
             }),
         );
 
+        beemu::firmware::set_hard_disk_size(&mut bus, sata_sectors);
+        // And the disc's own size, in its own blocks. The firmware answers
+        // for both drives and has to answer differently about each.
+        let cd_blocks = if is_iso {
+            disk_path
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len() / 2048)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        beemu::firmware::set_optical_size(&mut bus, cd_blocks);
+        println!(
+            "beemu: firmware drives — disk {sata_sectors} sectors, disc {cd_blocks} blocks"
+        );
+
+        // And the tables describing everything the firmware cannot answer a
+        // question about. These are written from the machine that was
+        // assembled above rather than from a constant, because their whole
+        // purpose is to carry the facts that differ between machines — which
+        // line a card's interrupt pin reaches, where the memory window starts.
+        let machine = machine_description(&mut pio);
+        let routed: Vec<String> = machine
+            .pci_irqs
+            .iter()
+            .map(|(slot, lines)| format!("{slot:02}:{}", lines[0]))
+            .collect();
+        println!("beemu: acpi tables, pci interrupts [{}]", routed.join(" "));
+        beemu::acpi::install(&mut bus, &machine);
+
         // Power-on state: the reset vector, exactly where the silicon starts.
         // Selector 0xF000 gives a real-mode base of 0xF0000, so the reset
         // vector is at 0xFFFF0 — the last sixteen bytes of the ROM, which is
@@ -949,7 +1509,13 @@ fn main() {
     // Install BIOS services (INT 10h, 11h, 12h, 13h, 15h, 16h, IRQs).
     let ram_size_for_bios = ram_size;
     let mut bios = BiosServices::new(vga.clone(), kbc.clone(), pic.clone(), ram_size_for_bios);
-    if booting_disk {
+    // The software BIOS answers through the interpreter's own instruction
+    // dispatch, so on hardware it is not in the path at all — and giving it a
+    // disk means reading the whole image into memory. For a DVD that is nearly
+    // five gigabytes held for a service nothing will call, which is how a
+    // machine given three gigabytes of guest memory came to be using eight and
+    // was killed by the host part way through booting.
+    if booting_disk && !kvm_requested {
         let disk_copy = std::fs::read(disk_path.unwrap()).unwrap_or_default();
         let disk_is_iso = is_iso9660(&disk_copy);
         bios.set_disk(disk_copy, disk_is_iso);
@@ -1146,6 +1712,10 @@ fn main() {
             usb.clone(),
             hda.clone(),
             ahci.clone(),
+            acpi_pm.clone(),
+            rtc.clone(),
+            hpet.clone(),
+            pci_hb.clone(),
         );
         return;
     }
@@ -1605,6 +2175,22 @@ fn main() {
         rtc.borrow_mut().tick(elapsed_nanos);
         lapic.borrow_mut().tick(elapsed_nanos);
         hpet.borrow_mut().tick(elapsed_nanos);
+        acpi_pm.borrow_mut().tick(elapsed_nanos);
+
+        // A guest that has asked to be turned off has finished: it has flushed
+        // what it was going to flush and is waiting for the power to go. The
+        // alternative is that it sits in the loop it entered after the request
+        // and looks like a hang.
+        if acpi_pm.borrow_mut().take_request() == beemu_devices::PowerRequest::PowerOff {
+            println!("beemu: the guest asked to be powered off");
+            break;
+        }
+        if pci_hb.borrow_mut().take_reset() {
+            restart_machine("the guest reset the chipset");
+        }
+        if kbc.borrow_mut().take_reset() {
+            restart_machine("the guest pulsed the keyboard controller's reset line");
+        }
 
         // 3b. Deliver any scripted keystrokes once the guest has gone quiet.
         if keys_enabled && keys_attempts < KEYS_MAX_ATTEMPTS && instructions >= keys_at {
@@ -1928,6 +2514,10 @@ fn run_on_hardware(
     usb: Rc<RefCell<beemu_devices::xhci::Xhci>>,
     hda: Rc<RefCell<beemu_devices::hda::Hda>>,
     ahci: Rc<RefCell<beemu_devices::ahci::Ahci>>,
+    acpi_pm: Rc<RefCell<beemu_devices::AcpiPm>>,
+    rtc: Rc<RefCell<Rtc>>,
+    hpet: Rc<RefCell<Hpet>>,
+    pci_hb: Rc<RefCell<PciHostBridge>>,
 ) {
     use beemu_kvm::machine::{reset_vcpu, Stop};
 
@@ -1941,6 +2531,13 @@ fn run_on_hardware(
     let mut vm = kvm.create_vm().expect("create vm");
     vm.create_irqchip().expect("in-kernel irqchip");
     vm.create_pit().expect("in-kernel timer");
+    // The chipset's registers are the machine's to answer, not the host
+    // kernel's to refuse. Without this, a read of any register the kernel has
+    // no model of is answered with a fault — and Windows reads several before
+    // it can survive one.
+    if let Err(e) = vm.route_unknown_msrs_to_userspace() {
+        eprintln!("beemu: kernel will fault unknown MSR reads itself: {e}");
+    }
 
     // All of it is memory, including the video window and the ROM area.
     //
@@ -2009,8 +2606,21 @@ fn run_on_hardware(
     // Devices still raise interrupts through beemu's PIC; forward them to the
     // controller that is actually live.
     let irq = vm.irq_handle();
-    pic.borrow_mut().set_line_sink(Box::new(move |line| {
-        let _ = irq.pulse(line as u32);
+    // What every line is being held at. A level-triggered line left asserted
+    // is invisible from outside with an in-kernel interrupt controller: the
+    // guest re-enters the handler for ever without a single exit, so it looks
+    // neither halted nor busy — it looks like nothing at all. This is the one
+    // place that can say which line it is.
+    let lines = Rc::new(Cell::new(0u32));
+    let held = lines.clone();
+    pic.borrow_mut().set_line_sink(Box::new(move |line, level| {
+        let bit = 1u32 << u32::from(line & 31);
+        held.set(if level {
+            held.get() | bit
+        } else {
+            held.get() & !bit
+        });
+        let _ = irq.set_level(u32::from(line), level);
     }));
 
     // The window runs beside the guest, not inside its loop. What crosses is
@@ -2064,7 +2674,10 @@ fn run_on_hardware(
     // running on is told so little that it concludes i486 and refuses to
     // boot. Give it the leaves this kernel supports.
     match kvm.supported_cpuid() {
-        Ok(leaves) => vcpu.set_cpuid2(&leaves).expect("set cpuid"),
+        Ok(mut leaves) => {
+            identify_cpu(&mut leaves, 0);
+            vcpu.set_cpuid2(&leaves).expect("set cpuid");
+        }
         Err(e) => eprintln!("beemu: could not read supported CPUID: {e}"),
     }
 
@@ -2092,8 +2705,28 @@ fn run_on_hardware(
     println!("beemu: running on hardware (KVM), {} MiB", ram_size >> 20);
     let start = Instant::now();
     let dbg = env::var("BEEMU_KVMDBG").is_ok();
+    if env::var("BEEMU_PIODBG").is_ok() {
+        pio.trace();
+    }
     let mut rounds: u64 = 0;
+    // How long to leave the guest alone before typing at it. Nothing here
+    // counts instructions, so `BEEMU_KEYS_AT` has nothing to measure against
+    // and this is the hardware path's equivalent.
+    let keys_after: u64 = env::var("BEEMU_KEYS_AFTER")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    // Keys waiting to be typed, and when the last one went.
+    let mut keys_queue: std::collections::VecDeque<Key> = std::collections::VecDeque::new();
+    let mut last_key = Instant::now();
     let mut last_draw = Instant::now();
+    // When the clocks below were last told how much time had passed.
+    let mut last_tick = Instant::now();
+    // The high-precision counter is read to measure microseconds, and a round
+    // here is a tenth of a second — far too coarse to advance it in steps. It
+    // reads the host's clock instead; the rounds only look for a comparator
+    // that has been passed.
+    hpet.borrow_mut().use_host_clock();
     // Scripted keystrokes go in once the guest has settled — which on
     // hardware means it has halted for a stretch rather than retired a
     // number of instructions, because nothing here counts instructions.
@@ -2117,9 +2750,11 @@ fn run_on_hardware(
             let t = start.elapsed().as_secs_f64();
             let ex = machine.pio_exits + machine.mmio_exits;
             eprintln!(
-                "beemu: kvm {t:.1}s {ex} exits ({:.0}/s) {rounds} rounds ({:.0}/s)",
+                "beemu: kvm {t:.1}s {ex} exits ({:.0}/s) {rounds} rounds ({:.0}/s) \
+                 holding {} MiB",
                 ex as f64 / t.max(1e-9),
-                rounds as f64 / t.max(1e-9)
+                rounds as f64 / t.max(1e-9),
+                heap::live_bytes() >> 20,
             );
         }
         if dbg && (rounds < 8 || rounds.is_multiple_of(64)) {
@@ -2138,19 +2773,78 @@ fn run_on_hardware(
                     machine.mmio_exits,
                     machine.halts
                 );
+                // Whether the guest could take an interrupt if one arrived. A
+                // guest spinning with them off is doing its own work; one
+                // spinning with them on is waiting for hardware — and if it
+                // waits for ever, the hardware owed one and never delivered.
+                eprintln!(
+                    "beemu: kvm rflags={:#x} if={} cr8={:#x}",
+                    r.rflags,
+                    (r.rflags >> 9) & 1,
+                    s.cr8,
+                );
+                // The stack. A kernel that has given up says why in the
+                // arguments of the call it gave up with, and those are here
+                // and nowhere else — the screen may never have been told.
+                if s.cr0 & (1 << 31) != 0 {
+                    let words: Vec<String> = (0..48)
+                        .filter_map(|i| {
+                            let phys = walk_page_tables(bus, s.cr3, r.rsp + i * 8)?;
+                            let b = bus.ram_view(phys, 8);
+                            let w = u64::from_le_bytes(b.try_into().ok()?);
+                            Some(format!("{w:x}"))
+                        })
+                        .collect();
+                    eprintln!("beemu: kvm stack [{}]", words.join(" "));
+
+                    // Which module the guest is executing, and where in it.
+                    // The image starts with 'MZ' on a page boundary somewhere
+                    // below the instruction pointer, and the offset from
+                    // there is a place in a binary that can be read offline —
+                    // which turns "it spins at this address" into the name of
+                    // the function it spins in.
+                    let here = s.cs.base + r.rip;
+                    let base = (0..0x4000u64).find_map(|i| {
+                        let page = (here & !0xFFF) - i * 0x1000;
+                        let phys = walk_page_tables(bus, s.cr3, page)?;
+                        (bus.ram_view(phys, 2) == b"MZ").then_some(page)
+                    });
+                    match base {
+                        Some(b) => eprintln!(
+                            "beemu: kvm module base {b:#x}, rip at +{:#x}",
+                            here - b
+                        ),
+                        None => eprintln!("beemu: kvm module base not found below rip"),
+                    }
+                }
                 // The bytes under the instruction pointer. A guest that is
                 // spinning tells you almost nothing from its registers and
                 // everything from the loop it is spinning in, and there is no
                 // other way to see that from outside.
-                let at = s.cs.base + r.rip;
-                let code = bus.ram_view(at, 16);
-                let hex: Vec<String> = code.iter().map(|b| format!("{b:02x}")).collect();
-                eprintln!("beemu: kvm code @{at:#x} {}", hex.join(" "));
+                let virt = s.cs.base + r.rip;
+                // With paging on the address has to be followed through the
+                // guest's own tables first, and once it has been the address
+                // worth printing is both of them: the virtual one identifies
+                // the code, the physical one is where it actually is.
+                let at = if s.cr0 & (1 << 31) != 0 {
+                    walk_page_tables(bus, s.cr3, virt)
+                } else {
+                    Some(virt)
+                };
+                match at {
+                    Some(phys) => {
+                        let code = bus.ram_view(phys, 24);
+                        let hex: Vec<String> =
+                            code.iter().map(|b| format!("{b:02x}")).collect();
+                        eprintln!("beemu: kvm code @{virt:#x} ({phys:#x}) {}", hex.join(" "));
+                    }
+                    None => eprintln!("beemu: kvm code @{virt:#x} is not mapped"),
+                }
                 // What the guest last asked the disk service for. A rejected
                 // call touches no device, so this is the only place it shows.
-                let t = bus.ram_view(0x5F0, 6);
+                let t = bus.ram_view(DBG + 0x0F0, 6);
                 let calls = u16::from_le_bytes([t[4], t[5]]);
-                let log = bus.ram_view(0x600, 96);
+                let log = bus.ram_view(DBG + 0x100, 96);
                 let seq: Vec<String> = (0..calls.min(24) as usize)
                     .map(|i| {
                         format!(
@@ -2160,24 +2854,213 @@ fn run_on_hardware(
                         )
                     })
                     .collect();
-                let c = bus.ram_view(0x5F8, 8);
+                let c = bus.ram_view(DBG + 0x0F8, 8);
                 eprintln!(
                     "beemu: int13={calls} hd={} int10={} int15={} int16={} lastvideo={:#06x}",
-                    bus.ram_view(0x5F6, 1)[0],
+                    bus.ram_view(DBG + 0x0F6, 1)[0],
                     u16::from_le_bytes([c[0], c[1]]),
                     u16::from_le_bytes([c[2], c[3]]),
                     u16::from_le_bytes([c[4], c[5]]),
                     u16::from_le_bytes([c[6], c[7]]),
                 );
-                let v = bus.ram_view(0x640, 32);
-                let vseq: Vec<String> = (0..u16::from_le_bytes([c[0], c[1]]).min(16) as usize)
+                // The BIOS tick, straight out of the BDA. A guest waiting on
+                // time polls this in memory and makes no exit at all while it
+                // does, so a machine stuck in one looks completely idle from
+                // out here — the counter is the only thing that says whether
+                // the wait can ever end.
+                eprintln!("beemu: ahci {}", ahci.borrow().debug_state());
+                if let Some(t) = pio.traced() {
+                    let busiest: Vec<String> = t
+                        .counts
+                        .iter()
+                        .take(10)
+                        .map(|(p, c)| format!("{p:#06x}x{c}"))
+                        .collect();
+                    let last: Vec<String> =
+                        t.recent.iter().map(|p| format!("{p:04x}")).collect();
+                    eprintln!("beemu: ports busiest [{}]", busiest.join(" "));
+                    eprintln!("beemu: ports recent [{}]", last.join(" "));
+                }
+                let bda = bus.ram_view(0x46C, 8);
+                let ring = bus.ram_view(0x41A, 4);
+                eprintln!(
+                    "beemu: bda disks={} ticks={} rollover={} kb_flags={:#04x} \
+                     kb_head={:#06x} kb_tail={:#06x} int16_last={:#06x}",
+                    bus.ram_view(0x475, 1)[0],
+                    u32::from_le_bytes([bda[0], bda[1], bda[2], bda[3]]),
+                    bda[4],
+                    bus.ram_view(0x417, 1)[0],
+                    u16::from_le_bytes([ring[0], ring[1]]),
+                    u16::from_le_bytes([ring[2], ring[3]]),
+                    {
+                        let x = bus.ram_view(DBG + 0x16C, 2);
+                        u16::from_le_bytes([x[0], x[1]])
+                    },
+                );
+                let v = bus.ram_view(DBG + 0x180, 80);
+                let vseq: Vec<String> = (0..u16::from_le_bytes([c[0], c[1]]).min(40) as usize)
                     .map(|i| format!("{:04x}", u16::from_le_bytes([v[i * 2], v[i * 2 + 1]])))
                     .collect();
                 eprintln!("beemu: int10 seq [{}]", vseq.join(" "));
                 eprintln!("beemu: int13 seq [{}]", seq.join(" "));
+                // The sectors most recently asked for, oldest first. A guest
+                // that has stopped reading stopped somewhere, and where is the
+                // part that names the file it could not load.
+                let ring = bus.ram_view(DBG + 0x1E0, 8 * 16);
+                let next = {
+                    let x = bus.ram_view(DBG + 0x1D8, 2);
+                    u16::from_le_bytes([x[0], x[1]]) as usize
+                };
+                let shown = 8.min(next);
+                let lbas: Vec<String> = (0..shown)
+                    .map(|i| {
+                        let at = ((next - shown + i) & 0x07) * 16;
+                        let p = &ring[at..at + 16];
+                        let w = |k: usize| u16::from_le_bytes([p[k], p[k + 1]]);
+                        // size/count/destination/LBA, laid out as the packet is
+                        format!(
+                            "[sz{:02x} n{} {:04x}:{:04x} lba{}]",
+                            p[0],
+                            w(2),
+                            w(6),
+                            w(4),
+                            u64::from(w(8))
+                                | u64::from(w(10)) << 16
+                                | u64::from(w(12)) << 32
+                                | u64::from(w(14)) << 48,
+                        )
+                    })
+                    .collect();
+                // Which disk services the guest has used, and how often. The
+                // sequence above is only the first two dozen calls and those
+                // are all firmware's own; this is everything, for the whole
+                // run, and it is what says whether a service was ever asked
+                // for at all.
+                let hist = bus.ram_view(0xEF000, 1024);
+                let used: Vec<String> = (0..256)
+                    .map(|f| (f, u16::from_le_bytes([hist[f * 2], hist[f * 2 + 1]])))
+                    .filter(|&(_, n)| n != 0)
+                    .map(|(f, n)| format!("{f:02x}x{n}"))
+                    .collect();
+                eprintln!("beemu: int13 functions [{}]", used.join(" "));
+                let refused: Vec<String> = (0..256)
+                    .map(|f| {
+                        (
+                            f,
+                            u16::from_le_bytes([hist[0x200 + f * 2], hist[0x200 + f * 2 + 1]]),
+                        )
+                    })
+                    .filter(|&(_, n)| n != 0)
+                    .map(|(f, n)| format!("{f:02x}x{n}"))
+                    .collect();
+                eprintln!("beemu: int13 refused [{}]", refused.join(" "));
+                let f = bus.ram_view(DBG + 0x1DC, 4);
+                eprintln!(
+                    "beemu: int13 reads={next} failed={} lastfail={:#06x} recent [{}]",
+                    u16::from_le_bytes([f[0], f[1]]),
+                    u16::from_le_bytes([f[2], f[3]]),
+                    lbas.join(" "),
+                );
+                // What the firmware handed back for the hard disk's first
+                // sector. The kernel checksums the same sector through its
+                // own driver and will not call the two the same disk unless
+                // the sums agree — and a machine whose boot disk cannot be
+                // named is one whose installer refuses every drive on it.
+                let s = bus.ram_view(DBG + 0x1D0, 8);
+                eprintln!(
+                    "beemu: hd sector handed back {} times, sum={:#010x} first={:#010x}",
+                    u16::from_le_bytes(bus.ram_view(DBG + 0x1DA, 2).try_into().unwrap()),
+                    u32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+                    u32::from_le_bytes([s[4], s[5], s[6], s[7]]),
+                );
+                {
+                    let h = lines.get();
+                    let names: Vec<String> = (0..16)
+                        .filter(|i| h & (1 << i) != 0)
+                        .map(|i| i.to_string())
+                        .collect();
+                    eprintln!("beemu: irq lines held [{}]", names.join(" "));
+                }
+                let m = bus.ram_view(DBG + 0x168, 4);
+                // Where the guest actually drew. Text and graphics are
+                // different memory, and a guest painting into one while the
+                // adapter scans out the other looks exactly like a guest that
+                // drew nothing at all.
+                let text = bus.ram_view(VGA_TEXT_BASE, 80 * 25 * 2);
+                let ink = text
+                    .chunks(2)
+                    .filter(|c| c[0] != 0 && c[0] != b' ')
+                    .count();
+                // SAFETY: the mapping outlives the machine; this reads what
+                // the guest may be writing, which is what scanout does.
+                let px = unsafe { std::slice::from_raw_parts(vram.as_ptr(), 1 << 20) };
+                let lit = px.iter().filter(|b| **b != 0).count();
+                // What the guest painted, whether or not the adapter is
+                // scanning it out. A guest that draws into one memory while
+                // the display shows another looks exactly like one that drew
+                // nothing, and the only way to tell them apart is to look.
+                if let Ok(path) = env::var("BEEMU_DUMPFB") {
+                    // SAFETY: as above.
+                    let all =
+                        unsafe { std::slice::from_raw_parts(vram.as_ptr(), 1024 * 768 * 4) };
+                    let _ = std::fs::write(path, all);
+                }
+                let all = bus.ram_view(DBG + 0x170, 12);
+                let modes: Vec<String> = (0..u16::from_le_bytes([m[2], m[3]]).min(6) as usize)
+                    .map(|i| format!("{:04x}", u16::from_le_bytes([all[i * 2], all[i * 2 + 1]])))
+                    .collect();
+                eprintln!(
+                    "beemu: vbe setmode [{}] last={:#06x} | text ink={ink} vram nonzero={lit}",
+                    modes.join(" "),
+                    u16::from_le_bytes([m[0], m[1]])
+                );
+                // And what it says. A loader that gives up writes the reason
+                // to the text screen, and the count above says only that it
+                // wrote something — never what.
+                for (n, line) in text.chunks(80 * 2).enumerate() {
+                    let s: String = line
+                        .chunks(2)
+                        .map(|c| match c[0] {
+                            0x20..=0x7E => c[0] as char,
+                            _ => ' ',
+                        })
+                        .collect();
+                    if !s.trim().is_empty() {
+                        eprintln!("beemu: text {n:2}| {}", s.trim_end());
+                    }
+                }
             }
         }
         rounds += 1;
+
+        // The clocks. The interrupt controllers and the interval timer belong
+        // to the kernel here, but the real-time clock and the high-precision
+        // timer are still ours and still have to be told that time has passed
+        // — nothing else does it on this path, and a device that keeps time by
+        // being told about it otherwise reports that no time has passed at
+        // all. The counters that need finer resolution than a round read the
+        // host's clock themselves; this pass is what notices a comparator has
+        // been reached.
+        let elapsed = {
+            let now = Instant::now();
+            let d = now.duration_since(last_tick);
+            last_tick = now;
+            d.as_nanos() as u64
+        };
+        rtc.borrow_mut().tick(elapsed);
+        hpet.borrow_mut().tick(elapsed);
+        acpi_pm.borrow_mut().tick(elapsed);
+        if acpi_pm.borrow_mut().take_request() == beemu_devices::PowerRequest::PowerOff {
+            println!("beemu: the guest asked to be powered off");
+            break;
+        }
+        if pci_hb.borrow_mut().take_reset() {
+            restart_machine("the guest reset the chipset");
+        }
+        if kbc.borrow_mut().take_reset() {
+            restart_machine("the guest pulsed the keyboard controller's reset line");
+        }
+
         // A budget rather than an unbounded run: the host still has a screen
         // to draw and keys to deliver, and a guest that touches no device
         // would otherwise never come back.
@@ -2269,18 +3152,81 @@ fn run_on_hardware(
             // deadline makes the harness deterministic on any guest rather
             // than only on the quiet ones.
             const KEYS_DEADLINE: Duration = Duration::from_secs(75);
+            // Nothing is typed before this. A guest that takes minutes to
+            // reach the prompt being aimed at is typed into while it is still
+            // booting otherwise, and the keystrokes are simply gone — which
+            // reads as input not working at all rather than as bad timing.
+            let floor = Duration::from_secs(keys_after);
             let settled = idle_rounds >= KEYS_IDLE_ROUNDS;
-            let overdue = keys_sent == 0 && start.elapsed() >= KEYS_DEADLINE;
-            if (settled || overdue) && keys_sent < KEYS_MAX {
+            // A script with a time on it starts at that time; the deadline is
+            // the backstop for one without, where "the guest has gone quiet"
+            // is the only signal and may never come.
+            let overdue = keys_sent == 0
+                && start.elapsed() >= if keys_after == 0 { KEYS_DEADLINE } else { floor };
+            // Retyping is for a prompt that may not have been listening yet —
+            // a console that flushes its input when it opens. A script with a
+            // time on it is a sequence of steps instead, and sending it again
+            // does not repeat the steps, it carries on from wherever the last
+            // pass left off: an installer driven forwards through four pages
+            // and then driven backwards through them again.
+            let attempts = if keys_after == 0 { KEYS_MAX } else { 1 };
+            if start.elapsed() >= floor && (settled || overdue) && keys_sent < attempts {
                 keys_sent += 1;
+                // Onto whichever keyboard the guest has actually bound. A
+                // guest that has brought up the USB one has stopped reading
+                // the 8042, and typing there reaches nothing at all.
+                let on_usb = usb.borrow().configured();
                 println!(
-                    "beemu: {} — typing {} keystrokes",
+                    "beemu: {} — typing {} keystrokes on the {} keyboard",
                     if settled { "guest idle" } else { "waited long enough" },
-                    text.chars().count()
+                    text.chars().count(),
+                    if on_usb { "USB" } else { "PS/2" },
                 );
-                type_text(&kbc, text);
+                // Queued rather than delivered in one go. A user interface
+                // takes keys as events with time between them; handed a whole
+                // string in a single instant it may coalesce them, and the
+                // ones after the first are lost with no sign that anything
+                // was typed at all.
+                let parsed = parse_keys(text);
+                println!(
+                    "beemu: script is {} keys ({} of them presses)",
+                    parsed.len(),
+                    parsed.iter().filter(|k| k.code != 0).count()
+                );
+                keys_queue.extend(parsed);
                 idle_rounds = 0;
             }
+        }
+
+        // One key every so often, measured against the clock rather than
+        // against turns of this loop. A turn takes as long as the guest makes
+        // it take — anything from a millisecond to a tenth of a second — so
+        // pacing by turns makes a script's timing depend on what the guest
+        // happens to be doing, and a script written against one run is
+        // mistimed on the next.
+        // As many as are owed, not one a turn: a turn ends after a budget of
+        // guest exits, so a busy guest turns this loop slowly and a script
+        // paced one key per turn slows to a crawl exactly when the thing it
+        // is driving is working hardest.
+        // Slow enough that the guest keeps up. Sending faster does not lose
+        // anything — the controller queues it — but the guest's own input
+        // handling is the bottleneck, and a script that outruns it has no
+        // idea how far behind the screen is when it decides to look.
+        const KEY_INTERVAL: Duration = Duration::from_millis(120);
+        while !keys_queue.is_empty() && last_key.elapsed() >= KEY_INTERVAL {
+            last_key += KEY_INTERVAL;
+            if let Some(k) = keys_queue.pop_front() {
+                if usb.borrow().configured() {
+                    type_key_usb(&usb, k);
+                } else {
+                    send_key(&kbc, k);
+                }
+            }
+        }
+        if keys_queue.is_empty() {
+            // Nothing owed, so the next key starts its interval from now
+            // rather than from whenever the queue last ran dry.
+            last_key = Instant::now();
         }
 
         // The display state needs no handing over: the device writes it the

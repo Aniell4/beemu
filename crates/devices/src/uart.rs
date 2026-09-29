@@ -64,6 +64,15 @@ pub struct Uart16550 {
     irq: u8,
     /// FIFO control register: bit 0 records whether the FIFOs are enabled.
     fcr: u8,
+    /// Whether the transmitter has an unacknowledged "I am empty" interrupt.
+    ///
+    /// A real part raises this once when the holding register drains and
+    /// drops it when the driver either reads the interrupt identification
+    /// register or gives it another byte. Recomputing it from "is the
+    /// transmitter empty" instead — which here it always is — reports the
+    /// same interrupt for ever: the driver services it, asks again, is told
+    /// the same thing, and never gets past its own interrupt handler.
+    thre_pending: bool,
     /// `BEEMU_UARTDBG`: trace register traffic.
     debug: bool,
 }
@@ -78,6 +87,7 @@ impl Uart16550 {
             pic,
             irq,
             fcr: 0,
+            thre_pending: false,
             debug: std::env::var("BEEMU_UARTDBG").is_ok(),
         }
     }
@@ -111,7 +121,7 @@ impl Uart16550 {
     /// set and there is buffered input.
     fn update_irq(&self) {
         let rx_int = self.ier & IER_RDI != 0 && !self.rx.is_empty();
-        let tx_int = self.ier & IER_THRI != 0;
+        let tx_int = self.ier & IER_THRI != 0 && self.thre_pending;
         if rx_int || tx_int {
             let mut pic = self.pic.borrow_mut();
             pic.raise(self.irq);
@@ -141,7 +151,7 @@ impl Uart16550 {
     fn iir(&self) -> u8 {
         let id = if self.ier & IER_RDI != 0 && !self.rx.is_empty() {
             IIR_RDA
-        } else if self.ier & IER_THRI != 0 {
+        } else if self.ier & IER_THRI != 0 && self.thre_pending {
             IIR_THRE
         } else {
             IIR_NONE
@@ -178,6 +188,12 @@ impl Pio for Uart16550 {
             IIR_FCR => {
                 let v = self.iir();
                 self.trace("read IIR", v);
+                // Reporting the transmitter's interrupt is also acknowledging
+                // it. Without this the driver is told the same thing every
+                // time it asks and never leaves its handler.
+                if v & 0x0F == IIR_THRE {
+                    self.thre_pending = false;
+                }
                 v as u64
             }
             SCR => self.scr as u64,
@@ -197,14 +213,22 @@ impl Pio for Uart16550 {
                 use std::io::Write;
                 let _ = std::io::stdout().write_all(&[v]);
                 let _ = std::io::stdout().flush();
+                // The byte is gone, so the holding register is empty again and
+                // the transmitter owes the driver one interrupt for it.
+                self.thre_pending = true;
                 self.update_irq();
             }
             LCR => self.lcr = v,
             IER if !self.dlab() => {
+                let enabling_tx = v & IER_THRI != 0 && self.ier & IER_THRI == 0;
                 self.ier = v;
                 self.trace("write IER", v);
-                // Newly-enabled interrupts fire immediately (THRE is always set;
-                // buffered RX data is immediately deliverable).
+                // A driver that has just asked to hear about the transmitter
+                // is owed one interrupt straight away: the holding register is
+                // empty, and that is the condition it asked about.
+                if enabling_tx {
+                    self.thre_pending = true;
+                }
                 self.update_irq();
             }
             SCR => self.scr = v,
@@ -231,6 +255,7 @@ impl Device for Uart16550 {
         self.ier = 0;
         self.scr = 0;
         self.rx.clear();
+        self.thre_pending = false;
     }
 }
 
@@ -251,6 +276,28 @@ mod tests {
         let lsr = uart.pio_read(LSR, 1);
         assert_eq!(lsr & LSR_THRE as u64, LSR_THRE as u64);
         assert_eq!(lsr & LSR_TEMT as u64, LSR_TEMT as u64);
+    }
+
+    /// Reading the interrupt identification register acknowledges the
+    /// transmitter's interrupt. A driver services it, asks what is pending,
+    /// and must be told "nothing" — otherwise it services the same interrupt
+    /// again, and again: Windows read this register thirty million times and
+    /// never left its handler.
+    #[test]
+    fn reading_the_interrupt_id_acknowledges_the_transmitter() {
+        let (mut uart, _pic) = uart();
+        uart.pio_write(IER, 1, IER_THRI as u64);
+        assert_eq!(uart.pio_read(IIR_FCR, 1) as u8 & 0x0F, IIR_THRE, "owed one");
+        assert_eq!(
+            uart.pio_read(IIR_FCR, 1) as u8 & 0x0F,
+            IIR_NONE,
+            "and only one, until the transmitter is used again"
+        );
+
+        // Sending a byte empties the holding register, which owes another.
+        uart.pio_write(RBR_THR, 1, b'x' as u64);
+        assert_eq!(uart.pio_read(IIR_FCR, 1) as u8 & 0x0F, IIR_THRE);
+        assert_eq!(uart.pio_read(IIR_FCR, 1) as u8 & 0x0F, IIR_NONE);
     }
 
     #[test]

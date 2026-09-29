@@ -25,9 +25,38 @@ ORG 0x0000                      ; F000:0000
 %define BDA_SEG          0x0040
 %define BDA_EQUIP        0x10   ; equipment word
 %define BDA_MEM_KB       0x13   ; conventional memory, KB
+%define BDA_EBDA         0x0E   ; segment of the extended BIOS data area
+
+; Where the firmware keeps what it records about itself: the services it has
+; been asked for, the sequence they came in, and which of them it refused.
+;
+; Not in low memory. Everything from 0x0500 to 0x7BFF belongs to whatever is
+; being booted, and a master boot record's first act is to relocate itself to
+; **0x0600** and carry on running from there. A firmware keeping its notes at
+; 0x0600 therefore writes over the code that is calling it, on every disk
+; service that code asks for. What comes out is a crash with no message,
+; hundreds of instructions later, inside a boot sector nobody suspects — here
+; it left an installed Windows executing at address 0x23.
+;
+; The extended BIOS data area is the memory a firmware may keep, and this is
+; the second thing to move into it after the disk controller's own structures.
+%define DBG_SEG          0x9F80
 %define BDA_CURSOR       0x50   ; cursor position, page 0
 %define BDA_VIDEO_MODE   0x49
 %define BDA_VIDEO_COLS   0x4A
+%define BDA_KB_FLAGS     0x17   ; shift/toggle state, two bytes
+%define BDA_KB_HEAD      0x1A   ; next key to be taken out
+%define BDA_KB_TAIL      0x1C   ; where the next key goes in
+%define BDA_KB_START     0x80   ; the ring's bounds, which software may move
+%define BDA_KB_END       0x82
+%define BDA_KB_EXT       0x96   ; bit 1: the byte just read was the E0 prefix
+%define BDA_HD_COUNT     0x75   ; how many hard disks the firmware found
+%define BDA_CRTC_PORT    0x63
+%define BDA_ROWS_LESS_1  0x84
+%define BDA_CHAR_HEIGHT  0x85
+; The default ring: sixteen two-byte entries at 0x40:001E, ending at 0x40:003E.
+%define KB_RING_START    0x1E
+%define KB_RING_END      0x3E
 
 ; --- ATA/ATAPI, primary channel ---------------------------------------------
 %define ATA_DATA     0x1F0
@@ -72,8 +101,32 @@ init:
     ; ask us. A loader wants to know what drives exist almost immediately.
     call ahci_probe
 
+    ; And publish the count where software reads it directly.
+    ;
+    ; The BIOS data area has carried the number of hard disks at 0x40:0x75
+    ; since there were hard disks, and plenty of software reads it rather than
+    ; calling INT 13h to find out — including the parts of Windows that decide
+    ; which disks the firmware can boot from. Leaving it zero describes a
+    ; machine with no hard disk at all, which is what Windows' installer says
+    ; back: it finds the disk through its own driver, sees the firmware
+    ; claiming none, and refuses to install to a disk it believes the machine
+    ; cannot boot.
+    ;
+    ; It has to be set here rather than in `init_bda`, because until the probe
+    ; above has run there is nothing to say.
+    push ax
+    push ds
+    mov ax, BDA_SEG
+    mov ds, ax
+    mov al, [cs:hd_present]
+    mov [BDA_HD_COUNT], al
+    pop ds
+    pop ax
+
     mov si, msg_banner
     call print_string
+
+    call check_hard_disk
 
     ; Interrupts on before anything is handed control. A loader that waits at
     ; a prompt does so with `hlt`, which never returns if the timer and the
@@ -123,6 +176,9 @@ install_ivt:
     mov word [es:di + 2], ROM_SEG
     mov di, 0x16 * 4
     mov word [es:di], int16
+    mov word [es:di + 2], ROM_SEG
+    mov di, 0x18 * 4
+    mov word [es:di], int18
     mov word [es:di + 2], ROM_SEG
     mov di, 0x19 * 4
     mov word [es:di], int19
@@ -209,20 +265,52 @@ irq1_keyboard:
     mov ds, ax
 
     in al, 0x60
-    call scan_to_ascii          ; AL = ascii, AH = scan code
-    or al, al
-    jz .done                    ; a release, or a key with no character
 
-    mov bx, [0x1C]              ; tail
+    ; E0 introduces a key the original layout had no code for — the arrows,
+    ; the right-hand modifiers — and arrives as its own byte. Remember it and
+    ; wait for the one that follows.
+    cmp al, 0xE0
+    jne .not_prefix
+    or byte [BDA_KB_EXT], 0x02
+    jmp .done
+.not_prefix:
+    ; Whether this code followed the prefix, taken and cleared in one place so
+    ; that every path below agrees about it.
+    mov bl, [BDA_KB_EXT]
+    and bl, 0x02
+    and byte [BDA_KB_EXT], ~0x02
+
+    ; Shift, control, alt and the locks change state and produce no key.
+    call kb_modifier
+    jc .done
+
+    test al, 0x80
+    jnz .done                   ; the release of anything else is not an event
+
+    call scan_to_ascii          ; AL = ascii, AH = scan code
+    ; An extended key has no character of its own: E0 4B is the left arrow,
+    ; while 4B alone is the keypad's 4. Handing back the keypad's digit for an
+    ; arrow key is worse than handing back nothing.
+    or bl, bl
+    jz .mapped
+    xor al, al
+.mapped:
+    ; Worth buffering if it has either a character or a scan code software can
+    ; act on. Requiring a character loses every arrow and function key, which
+    ; between them are most of a boot menu.
+    or ax, ax
+    jz .done
+
+    mov bx, [BDA_KB_TAIL]
     push bx
     add bx, 2
-    cmp bx, 0x3E                ; past the end of the buffer?
+    cmp bx, [BDA_KB_END]        ; past the end of the buffer?
     jb .no_wrap
-    mov bx, 0x1E
+    mov bx, [BDA_KB_START]
 .no_wrap:
-    cmp bx, [0x1A]              ; would it meet the head? then it is full
+    cmp bx, [BDA_KB_HEAD]       ; would it meet the head? then it is full
     je .full
-    mov [0x1C], bx
+    mov [BDA_KB_TAIL], bx
     pop bx
     mov [bx], ax                ; ascii in the low byte, scan code above
     jmp .done
@@ -308,11 +396,37 @@ init_bda:
     push ds
     mov ax, BDA_SEG
     mov ds, ax
-    mov word [BDA_EQUIP], 0x0021    ; 80x25 colour, one diskette, coprocessor
-    mov word [BDA_MEM_KB], 640
+    ; 80x25 colour and a coprocessor, and no diskette drive — because there is
+    ; no diskette drive. The bit that says there is one is bit zero, and
+    ; setting it had software enumerating a floppy this machine does not have
+    ; and cannot answer for.
+    mov word [BDA_EQUIP], 0x0022
+    ; Conventional memory stops four kilobytes short of where it could, and
+    ; the extended BIOS data area occupies the rest. Everything the firmware
+    ; has to keep across a boot lives there — the disk controller's command
+    ; list above all — and this pair of numbers is the only thing that stops
+    ; a loader from using the same memory for itself.
+    mov word [BDA_MEM_KB], 636
+    mov word [BDA_EBDA], EBDA_SEG
     mov word [BDA_CURSOR], 0
     mov byte [BDA_VIDEO_MODE], 3
     mov word [BDA_VIDEO_COLS], 80
+    mov word [BDA_CRTC_PORT], 0x3D4 ; colour adapter; mono would be 0x3B4
+    mov byte [BDA_ROWS_LESS_1], 24
+    mov byte [BDA_CHAR_HEIGHT], 16
+
+    ; The keyboard ring. Head and tail must start inside the buffer, not at
+    ; zero: an uninitialised head is offset zero, so the first key IRQ 1 took
+    ; was written over the start of this very table and INT 16h handed back
+    ; whatever happened to be there. Nothing noticed for a long time because
+    ; every guest that had run drove the 8042 itself and never asked the BIOS
+    ; for a key. Windows' boot manager does ask, forever, and got a buffer that
+    ; never looked empty and never held a key it could use.
+    mov word [BDA_KB_HEAD], KB_RING_START
+    mov word [BDA_KB_TAIL], KB_RING_START
+    mov word [BDA_KB_START], KB_RING_START
+    mov word [BDA_KB_END], KB_RING_END
+    mov word [BDA_KB_FLAGS], 0
     pop ds
     ret
 
@@ -324,17 +438,17 @@ int10:
     ; progress the only thing that says why is which service it is asking for.
     push ds
     push bx
-    xor bx, bx
+    mov bx, DBG_SEG
     mov ds, bx
-    mov bx, [0x5F8]
-    cmp bx, 16
+    mov bx, [0x0F8]
+    cmp bx, 40
     jae .no_room
     shl bx, 1
-    add bx, 0x640
+    add bx, 0x180
     mov [bx], ax
 .no_room:
-    inc word [0x5F8]
-    mov [0x5FE], ax
+    inc word [0x0F8]
+    mov [0x0FE], ax
     pop bx
     pop ds
     cmp ah, 0x00
@@ -357,6 +471,31 @@ int10:
     je .get_mode
     cmp ah, 0x4F
     je vbe
+    cmp ah, 0x11
+    je .font
+    iret
+
+; AH=11h — the character generator. Only AL=30h matters: "where is the font".
+;
+; Anything drawing text onto a graphics mode needs the glyphs, and a BIOS has
+; carried them since text modes were the only modes. Windows' boot manager
+; asks six times before giving up: it sets a graphics mode, cannot find a
+; font, puts the mode back and sits at a blank screen with a cursor on it,
+; which is a remarkably quiet way to fail.
+.font:
+    cmp al, 0x30
+    jne .font_done
+    push ax
+    ; Every request is answered with the one font this ROM carries. A real
+    ; adapter has several sizes; software asks for the one it wants and copes
+    ; with what it gets, because the size comes back in CX.
+    mov ax, ROM_SEG
+    mov es, ax
+    mov bp, vga_font
+    mov cx, 16                  ; bytes per character
+    mov dl, 24                  ; rows on screen, less one
+    pop ax
+.font_done:
     iret
 
 .get_mode:
@@ -607,9 +746,9 @@ int15_err:
 int15:
     push ds
     push bx
-    xor bx, bx
+    mov bx, DBG_SEG
     mov ds, bx
-    inc word [0x5FA]
+    inc word [0x0FA]
     pop bx
     pop ds
     cmp ax, 0xE820
@@ -811,9 +950,10 @@ cmos_read:
 int16:
     push ds
     push bx
-    xor bx, bx
+    mov bx, DBG_SEG
     mov ds, bx
-    inc word [0x5FC]
+    inc word [0x0FC]
+    mov [0x16C], ax             ; which service, for when the guest stops here
     pop bx
     pop ds
     cmp ah, 0x00
@@ -838,8 +978,8 @@ int16:
     mov ds, ax
     pop ax
 .wait:
-    mov bx, [0x1A]              ; head
-    cmp bx, [0x1C]              ; tail
+    mov bx, [BDA_KB_HEAD]
+    cmp bx, [BDA_KB_TAIL]
     jne .have
     ; `INT` cleared IF on the way in, so without this the halt below would
     ; wait for an interrupt that can never be delivered. IRET restores the
@@ -850,11 +990,11 @@ int16:
 .have:
     mov ax, [bx]                ; AL = ascii, AH = scan code
     add bx, 2
-    cmp bx, 0x3E
+    cmp bx, [BDA_KB_END]
     jb .stored
-    mov bx, 0x1E
+    mov bx, [BDA_KB_START]
 .stored:
-    mov [0x1A], bx
+    mov [BDA_KB_HEAD], bx
     pop bx
     pop ds
     iret
@@ -867,14 +1007,15 @@ int16:
     mov ax, BDA_SEG
     mov ds, ax
     pop ax
-    mov bx, [0x1A]
-    cmp bx, [0x1C]
+    mov bx, [BDA_KB_HEAD]
+    cmp bx, [BDA_KB_TAIL]
     je .empty
     mov ax, [bx]
     pop bx
     pop ds
-    ; Return with ZF clear. `or` on a non-zero word does that, and every
-    ; entry in the buffer has a non-zero character by construction.
+    ; Return with ZF clear. `or` on a non-zero word does that, and every entry
+    ; in the buffer has either a character or a scan code by construction —
+    ; IRQ 1 refuses to store one with neither.
     or ax, ax
     retf 2                      ; drop the caller's flags: ZF is the answer
 .empty:
@@ -885,11 +1026,94 @@ int16:
     cmp ax, ax
     retf 2
 
+; AH=02h — what is being held down. Software that draws a menu asks this to
+; decide whether a key was shifted, so answering zero makes every key look
+; unmodified however it was actually typed.
 .shift_flags:
-    xor ax, ax
+    push ds
+    push bx
+    mov bx, BDA_SEG
+    mov ds, bx
+    mov al, [BDA_KB_FLAGS]
+    mov ah, [BDA_KB_FLAGS + 1]
+    pop bx
+    pop ds
     iret
 
+; Keep the shift, control, alt and lock state the BDA publishes up to date.
+; CF set means AL was one of them and there is no key to buffer.
+;
+; DS is the BDA segment, as it is everywhere IRQ 1 runs.
+kb_modifier:
+    push ax
+    push bx
+    mov ah, al                  ; the original, release bit and all
+    and al, 0x7F
+    xor bl, bl
+
+    cmp al, 0x2A                ; left shift
+    jne .n_lshift
+    mov bl, 0x02
+.n_lshift:
+    cmp al, 0x36                ; right shift
+    jne .n_rshift
+    mov bl, 0x01
+.n_rshift:
+    cmp al, 0x1D                ; control, either of them
+    jne .n_ctrl
+    mov bl, 0x04
+.n_ctrl:
+    cmp al, 0x38                ; alt, either of them
+    jne .n_alt
+    mov bl, 0x08
+.n_alt:
+    or bl, bl
+    jz .locks
+
+    ; Held keys: the bit follows the key.
+    test ah, 0x80
+    jnz .release
+    or [BDA_KB_FLAGS], bl
+    jmp .handled
+.release:
+    not bl
+    and [BDA_KB_FLAGS], bl
+    jmp .handled
+
+    ; Locks toggle when pressed and ignore being let go.
+.locks:
+    cmp al, 0x3A                ; caps lock
+    jne .n_caps
+    mov bl, 0x40
+.n_caps:
+    cmp al, 0x45                ; num lock
+    jne .n_num
+    mov bl, 0x20
+.n_num:
+    cmp al, 0x46                ; scroll lock
+    jne .n_scroll
+    mov bl, 0x10
+.n_scroll:
+    or bl, bl
+    jz .not_mine
+    test ah, 0x80
+    jnz .handled
+    xor [BDA_KB_FLAGS], bl
+
+.handled:
+    pop bx
+    pop ax
+    stc
+    ret
+.not_mine:
+    pop bx
+    pop ax
+    clc
+    ret
+
 ; AL = scan code in; AL = ASCII, AH = scan code out.
+;
+; DS is the BDA segment: the shift and lock state decides the answer.
 scan_to_ascii:
     push bx
     mov ah, al                  ; keep the scan code
@@ -898,8 +1122,52 @@ scan_to_ascii:
     movzx bx, al
     cmp bx, scan_table_len
     jae .none
+    ; Either shift selects the other table. Caps lock does not, because it
+    ; applies to letters alone — it is folded into the character below.
+    test byte [BDA_KB_FLAGS], 0x03
+    jz .plain
+    add bx, scan_shift
+    jmp .fetch
+.plain:
     add bx, scan_table
+.fetch:
     mov al, [cs:bx]
+
+    test byte [BDA_KB_FLAGS], 0x40
+    jz .no_caps
+    cmp al, 'a'
+    jb .upper
+    cmp al, 'z'
+    ja .no_caps
+    sub al, 0x20
+    jmp .no_caps
+.upper:
+    cmp al, 'A'
+    jb .no_caps
+    cmp al, 'Z'
+    ja .no_caps
+    add al, 0x20
+.no_caps:
+
+    ; Control folds a letter down to its position in the alphabet, which is
+    ; how a terminal receives an interrupt or an end of file. Without it a
+    ; guest console cannot be interrupted at all.
+    test byte [BDA_KB_FLAGS], 0x04
+    jz .no_ctrl
+    cmp al, 'a'
+    jb .ctrl_upper
+    cmp al, 'z'
+    ja .no_ctrl
+    sub al, 0x60
+    jmp .no_ctrl
+.ctrl_upper:
+    cmp al, 'A'
+    jb .no_ctrl
+    cmp al, 'Z'
+    ja .no_ctrl
+    sub al, 0x40
+.no_ctrl:
+
     pop bx
     ret
 .none:
@@ -907,7 +1175,13 @@ scan_to_ascii:
     pop bx
     ret
 
-; Set 1 scan codes to ASCII, enough for a boot prompt and a login.
+; Set 1 scan codes to ASCII. Zero means the key has no character of its own —
+; the modifiers, the function keys and the arrows — and is delivered by scan
+; code alone, which is what software reading a menu expects.
+;
+; The keypad block at 47-53 carries its digits here. The navigation meanings
+; of those keys arrive prefixed with E0 and are blanked by the caller, so both
+; readings are available and neither is guessed at.
 scan_table:
     db 0,    27,  '1', '2', '3', '4', '5', '6'   ; 00-07
     db '7',  '8', '9', '0', '-', '=', 8,   9     ; 08-0F
@@ -916,8 +1190,27 @@ scan_table:
     db 'd',  'f', 'g', 'h', 'j', 'k', 'l', ';'   ; 20-27
     db 39,   '`', 0,   92,  'z', 'x', 'c', 'v'   ; 28-2F
     db 'b',  'n', 'm', ',', '.', '/', 0,   '*'   ; 30-37
-    db 0,    ' ', 0,   0,   0,   0,   0,   0     ; 38-3F
+    db 0,    ' ', 0,   0,   0,   0,   0,   0     ; 38-3F  alt, space, caps, F1-F5
+    db 0,    0,   0,   0,   0,   0,   0,   '7'   ; 40-47  F6-F10, num, scroll, KP7
+    db '8',  '9', '-', '4', '5', '6', '+', '1'   ; 48-4F
+    db '2',  '3', '0', '.', 0,   0,   0,   0     ; 50-57  KP2-KP., F11
+    db 0                                         ; 58     F12
 scan_table_len equ $ - scan_table
+
+; The same keys with either shift held.
+scan_shift:
+    db 0,    27,  '!', '@', '#', '$', '%', '^'   ; 00-07
+    db '&',  '*', '(', ')', '_', '+', 8,   9     ; 08-0F
+    db 'Q',  'W', 'E', 'R', 'T', 'Y', 'U', 'I'   ; 10-17
+    db 'O',  'P', '{', '}', 13,  0,   'A', 'S'   ; 18-1F
+    db 'D',  'F', 'G', 'H', 'J', 'K', 'L', ':'   ; 20-27
+    db '"',  '~', 0,   '|', 'Z', 'X', 'C', 'V'   ; 28-2F
+    db 'B',  'N', 'M', '<', '>', '?', 0,   '*'   ; 30-37
+    db 0,    ' ', 0,   0,   0,   0,   0,   0     ; 38-3F
+    db 0,    0,   0,   0,   0,   0,   0,   '7'   ; 40-47
+    db '8',  '9', '-', '4', '5', '6', '+', '1'   ; 48-4F
+    db '2',  '3', '0', '.', 0,   0,   0,   0     ; 50-57
+    db 0                                         ; 58
 
 ; ===========================================================================
 ; INT 19h — boot: load the first sector of the boot device and jump to it.
@@ -926,15 +1219,18 @@ int19:
     ; El Torito no-emulation boot: the loader lives at the sector the boot
     ; catalogue named, which the VMM has already resolved for us and left in
     ; the ROM's parameter block. Read it into 0000:7C00 and enter it.
+    cmp byte [cs:boot_drive], 0xE0
+    jne int18                   ; no disc fitted; the disk is all there is
     mov ax, 0
     mov es, ax
     mov bx, 0x7C00
 
     mov eax, [cs:boot_lba]
     mov cx, [cs:boot_sectors]
+    mov dl, [cs:boot_drive]
     call disk_read
 
-    jc .fail
+    jc int18
 
     ; DL is the drive the loader will ask about later.
     mov dl, [cs:boot_drive]
@@ -943,7 +1239,43 @@ int19:
     mov es, ax
     jmp 0x0000:0x7C00
 
-.fail:
+; ---------------------------------------------------------------------------
+; INT 18h — the disc's loader gave up; try the next device, which is the disk.
+;
+; This is how an installed system boots from a machine that still has its
+; installation disc in the drive. Windows' disc loader prints "press any key
+; to boot from CD" and, when nothing is pressed, comes here — expecting the
+; firmware to carry on down its boot order rather than to stop. A firmware
+; that stops here reinstalls the operating system every time the machine
+; restarts, which is not obviously a firmware fault from the far side.
+; ---------------------------------------------------------------------------
+int18:
+    cmp byte [cs:hd_present], 0
+    je .no_boot
+
+    xor ax, ax
+    mov es, ax
+    mov bx, 0x7C00
+    xor eax, eax                ; the master boot record, sector zero
+    mov cx, 1
+    mov dl, 0x80
+    call disk_read
+    jc .no_boot
+
+    ; A sector is only a boot sector if it says so. Entering one that does not
+    ; is entering whatever happens to be on the disk.
+    cmp word [es:0x7DFE], 0xAA55
+    jne .no_boot
+
+    mov si, msg_boot_disk
+    call print_string
+    mov dl, 0x80
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    jmp 0x0000:0x7C00
+
+.no_boot:
     mov si, msg_noboot
     call print_string
 .halt:
@@ -959,26 +1291,77 @@ int13:
     ; rejected call touches no device, so it leaves no trace anywhere the
     ; machine can see.
     push ds
+    push es
     push bx
-    xor bx, bx
+    push di
+
+    ; The last sixteen extended reads, as a ring: where a guest stopped
+    ; reading is what says which file it could not load, and the first calls
+    ; logged below are all firmware's own — long finished by then.
+    ;
+    ; The packet is at the caller's DS:SI, so it is copied out while DS is
+    ; still theirs and written through ES, rather than after DS has been
+    ; repointed at low memory and the packet reads as whatever is there.
+    cmp ah, 0x42
+    jne .not_a_read
+    push si
+    push cx
+    mov bx, DBG_SEG
+    mov es, bx
+    mov di, [es:0x1D8]          ; the ring's next slot
+    and di, 0x07
+    shl di, 4
+    add di, 0x1E0
+    ; The whole packet rather than the fields this reads, because a packet
+    ; that does not look like one is exactly what needs to be seen.
+    mov cx, 8
+    cld
+    rep movsw
+    inc word [es:0x1D8]
+    pop cx
+    pop si
+.not_a_read:
+
+    mov bx, DBG_SEG
     mov ds, bx
-    mov [0x5F0], ax             ; the function asked for
-    mov [0x5F2], dx             ; and the drive it was asked of
-    ; The first several calls, in order. The last one alone says what a guest
-    ; ended up doing and not how it got there, and the sequence is the part
-    ; that shows which answer sent it wrong.
-    mov bx, [0x5F4]
+
+    ; How often each function has been asked for, one byte each, in the
+    ; region the memory map withholds — low memory is the guest's to scribble
+    ; on, and a loader does scribble on it.
+    push es
+    push bx
+    mov bx, 0xEF00
+    mov es, bx
+    movzx bx, ah
+    shl bx, 1                   ; a word each: a byte wraps after 256 reads
+    inc word [es:bx]
+    pop bx
+    pop es
+
+    mov [0x0F0], ax             ; the function asked for
+    mov [0x0F2], dx             ; and the drive it was asked of
+    ; The first several calls, in order — but not the disc's, which arrive in
+    ; their thousands and would fill this before a loader ever asked about a
+    ; disk. The last call alone says what a guest ended up doing and not how
+    ; it got there, and the sequence is the part that shows which answer sent
+    ; it wrong.
+    cmp dl, 0xE0
+    je .not_recorded
+    mov bx, [0x0F4]
     cmp bx, 24
     jae .no_room
     shl bx, 2
-    add bx, 0x600
+    add bx, 0x100
     mov [bx], ax
     mov [bx + 2], dx
 .no_room:
-    inc word [0x5F4]            ; how many times
+    inc word [0x0F4]            ; how many times
+.not_recorded:
     mov bl, [cs:hd_present]
-    mov [0x5F6], bl             ; and whether a hard disk was found at all
+    mov [0x0F6], bl             ; and whether a hard disk was found at all
+    pop di
     pop bx
+    pop es
     pop ds
 
     ; One drive exists, and it is the one the machine booted from. Answering
@@ -1012,8 +1395,211 @@ int13:
     je .el_torito
     cmp ah, 0x08
     je .params
+    cmp ah, 0x48
+    je .ext_params
+    cmp ah, 0x01
+    je .last_status
     cmp ah, 0x02
     je .chs_read
+    cmp ah, 0x43
+    je .ext_write
+    cmp ah, 0x03
+    je .chs_write
+    cmp ah, 0x15
+    je .disk_type
+    stc
+    mov ah, 0x01
+    jmp int13_ret
+
+; AH=01h — how the last operation went.
+;
+; Every read here either works or is refused on the spot, so the answer is
+; always "no error". Refusing the question instead is its own error: a driver
+; asks this after a failure to find out what went wrong, and a refusal is a
+; second failure on top of the first, about which it can also learn nothing.
+.last_status:
+    mov ah, 0
+    clc
+    jmp int13_ret
+
+; AH=15h — what kind of drive this is. Three means a fixed disk and the
+; sector count comes back in CX:DX; one would be a diskette. An installer
+; walks the drive numbers with this before it asks anything else, and a drive
+; that will not answer is one it stops considering.
+.disk_type:
+    cmp dl, 0x80
+    jne .type_optical
+    push ds
+    push bx
+    xor bx, bx
+    mov ds, bx
+    mov cx, [cs:hd_sectors + 2]
+    mov dx, [cs:hd_sectors]
+    pop bx
+    pop ds
+    mov ah, 3                   ; a fixed disk
+    clc
+    jmp int13_ret
+.type_optical:
+    mov ah, 2                   ; a diskette-like removable, which a CD is
+    clc
+    jmp int13_ret
+
+; AH=48h — the drive's parameters, without the twenty-four-bit ceiling that
+; AH=08h's cylinder/head/sector answer has.
+;
+; DS:SI holds a buffer whose first word is how much room it has. Anything from
+; twenty-six bytes upwards is a valid request and the answer is truncated to
+; fit; the fields past that describe how the drive is attached, which is not
+; something this machine can say honestly, so the pointer to them is the
+; "no such information" value rather than an invention.
+.ext_params:
+    push si
+    push eax
+    push ebx
+    push ecx
+    push edx
+
+    ; How much room the caller has, taken *before* anything is written back
+    ; over it. Writing the answer's size in first and then testing that is
+    ; testing our own answer: the optional fields at the end get written
+    ; whatever the caller asked for, four bytes past a buffer that stops at
+    ; twenty-six — into whatever the caller keeps there.
+    mov bx, [si]
+    cmp bx, 0x1A
+    jb .ext_params_bad
+
+    ; A disc is described as a disc: removable, with a media-change line, in
+    ; two-kilobyte blocks and with no meaningful cylinder geometry. Answering
+    ; for it with the hard disk's numbers describes a forty-gigabyte fixed
+    ; disk where the drive the machine booted from ought to be, and an
+    ; operating system trying to place its own boot device finds nothing that
+    ; matches it.
+    cmp dl, 0x80
+    je .ext_params_disk
+
+    mov word [si + 2], 0x0014   ; removable, with a change line
+    mov dword [si + 4], 0       ; no cylinders worth reporting
+    mov dword [si + 8], 0
+    mov dword [si + 12], 0
+    mov eax, [cs:cd_blocks]
+    mov [si + 16], eax
+    mov eax, [cs:cd_blocks + 4]
+    mov [si + 20], eax
+    mov word [si + 24], 2048    ; bytes per block
+    jmp .ext_params_size
+
+.ext_params_disk:
+    ; Nothing removable, no media-change line; the geometry below is real.
+    mov word [si + 2], 0x0002
+
+    ; Cylinders, from the size — the heads and sectors are the conventional
+    ; maxima, and the cylinder count is whatever is left over. Reporting a
+    ; geometry that does not multiply out to the disk's size while claiming it
+    ; is valid gives a caller two contradictory answers about one disk.
+    mov eax, [cs:hd_sectors]
+    xor edx, edx
+    mov ebx, 255 * 63
+    div ebx
+    mov [si + 4], eax           ; cylinders
+    mov dword [si + 8], 255     ; heads
+    mov dword [si + 12], 63     ; sectors per track
+
+    ; The part that decides everything: how many sectors there really are.
+    mov eax, [cs:hd_sectors]
+    mov [si + 16], eax
+    mov eax, [cs:hd_sectors + 4]
+    mov [si + 20], eax
+    mov word [si + 24], 512     ; bytes per sector
+
+.ext_params_size:
+    mov bx, [si]                ; the caller's size again, still untouched
+    mov word [si], 0x1A         ; what was filled in
+    cmp bx, 0x1E
+    jb .ext_params_ok
+
+    ; A pointer to the enhanced disk-drive parameter table. There is none, and
+    ; the way to say so is the all-ones pointer — a null one means "there is a
+    ; table at zero", which is read and believed.
+    mov word [si], 0x1E
+    mov word [si + 26], 0xFFFF
+    mov word [si + 28], 0xFFFF
+
+    cmp bx, 0x42
+    jb .ext_params_ok
+
+    ; The device path: what this drive is attached to, and where.
+    ;
+    ; Without it a drive has parameters but no place. An operating system
+    ; matches the device it booted from against the drives the firmware
+    ; described, and the match is made on this — the bus, the interface and
+    ; the address on it. Windows resolves its boot device to an optical drive,
+    ; finds nothing described as one, and reports no boot device at all: every
+    ; disk is then "not the computer's boot disk" and none can be installed to.
+    mov word [si], 0x42
+    mov word [si + 0x1E], 0xBEDD    ; the key that says this half is filled in
+    mov byte [si + 0x20], 0x24      ; and how long it is
+    mov byte [si + 0x21], 0
+    mov word [si + 0x22], 0
+
+    mov dword [si + 0x24], 'PCI '   ; the bus the controller is on
+
+    cmp dl, 0x80
+    je .ext_path_disk
+    ; The disc, on the IDE controller at 00:01.0, first channel, master.
+    mov dword [si + 0x28], 'ATAP'
+    mov dword [si + 0x2C], 'I   '
+    mov byte [si + 0x30], 0         ; bus
+    mov byte [si + 0x31], 1         ; device
+    mov byte [si + 0x32], 0         ; function
+    mov byte [si + 0x33], 0         ; channel
+    jmp .ext_path_common
+.ext_path_disk:
+    ; The hard disk, on the SATA controller at 00:05.0, first port.
+    mov dword [si + 0x28], 'SATA'
+    mov dword [si + 0x2C], '    '
+    mov byte [si + 0x30], 0
+    mov byte [si + 0x31], 5
+    mov byte [si + 0x32], 0
+    mov byte [si + 0x33], 0
+.ext_path_common:
+    mov dword [si + 0x34], 0
+    mov dword [si + 0x38], 0        ; master, first unit
+    mov dword [si + 0x3C], 0
+    mov byte [si + 0x40], 0
+
+    ; The checksum takes this half to zero, and is checked.
+    push cx
+    push di
+    xor al, al
+    mov di, si
+    add di, 0x1E
+    mov cx, 0x23
+.ext_path_sum:
+    add al, [di]
+    inc di
+    loop .ext_path_sum
+    neg al
+    mov [si + 0x41], al
+    pop di
+    pop cx
+
+.ext_params_ok:
+    pop edx
+    pop ecx
+    pop ebx
+    pop eax
+    pop si
+    clc
+    mov ah, 0
+    jmp int13_ret
+
+.ext_params_bad:
+    pop edx
+    pop ecx
+    pop ebx
+    pop eax
+    pop si
     stc
     mov ah, 0x01
     jmp int13_ret
@@ -1072,12 +1658,21 @@ int13:
     jmp int13_ret
 
 .params:
-    ; 1023 cylinders, 255 heads, 63 sectors, one drive. The loader addresses
-    ; by LBA; this only has to be self-consistent.
+    ; 1024 cylinders, 255 heads, 63 sectors — the largest geometry this call
+    ; can express, and the one AH=48h repeats. The loader addresses by LBA;
+    ; what matters is that the two answers do not contradict each other.
     mov ch, 0xFF                ; low eight bits of the maximum cylinder
     mov cl, 0xFF                ; sectors 1-63, and the cylinder's top bits
-    mov dh, 0xFF                ; maximum head
-    mov dl, 1                   ; drives attached
+    mov dh, 0xFE                ; maximum head, so 255 of them
+    ; How many drives of this kind the machine has. A caller asking about the
+    ; hard disk is told about hard disks, and one asking about the boot CD is
+    ; told about that — answering with the same number for both leaves an
+    ; installer enumerating a drive that is not there.
+    mov dl, 0
+    cmp byte [cs:hd_present], 0
+    je .params_done
+    mov dl, 1
+.params_done:
     clc
     mov ah, 0
     jmp int13_ret
@@ -1096,6 +1691,11 @@ int13:
     mov bx, [si + 4]
     mov eax, [si + 8]
     call disk_read
+    jc .ext_read_done
+    cmp dl, 0x80
+    jne .ext_read_done
+    call record_sector_sum
+.ext_read_done:
 
     pop eax
     pop cx
@@ -1104,6 +1704,65 @@ int13:
     jc .read_fail
     clc
     mov ah, 0
+    jmp int13_ret
+
+; AH=43h — the same as AH=42h, the other way about.
+;
+; Windows' loader reaches this on every boot. It reads a disk with no valid
+; partition table, decides it needs something to identify the disk by, and
+; writes one — a signature into the master boot record. Refusing the write
+; leaves the disk nameless: the kernel builds no ARC name for it, nothing can
+; answer "which disk did this machine boot from", and Windows' installer
+; blocks every drive on the machine, saying the disk's controller may not be
+; enabled in the BIOS menu. It is; the firmware simply could not write.
+.ext_write:
+    push es
+    push bx
+    push cx
+    push eax
+
+    mov cx, [si + 2]
+    mov bx, [si + 6]
+    mov es, bx
+    mov bx, [si + 4]
+    mov eax, [si + 8]
+    call disk_write
+
+    pop eax
+    pop cx
+    pop bx
+    pop es
+    jc .write_fail
+    clc
+    mov ah, 0
+    jmp int13_ret
+
+; AH=03h — the same as AH=02h, the other way about.
+.chs_write:
+    cmp dl, 0x80
+    jne .write_refused
+    push es
+    pushad
+    movzx ebp, al
+    call chs_to_lba
+    mov cx, bp                  ; ES:BX still point at the caller's buffer
+    call disk_write
+    jc .chs_write_fail
+    popad
+    pop es
+    clc
+    mov ah, 0
+    jmp int13_ret
+.chs_write_fail:
+    popad
+    pop es
+.write_fail:
+    stc
+    mov ah, 0x04
+    jmp int13_ret
+.write_refused:
+    stc
+    mov ah, 0x03                ; write protected, which a disc is
     jmp int13_ret
 
 .chs_read:
@@ -1124,33 +1783,11 @@ int13:
     pushad
 
     movzx ebp, al               ; how many sectors, before anything moves
-
-    ; Cylinder, head and sector, unpacked. The cylinder's top two bits are
-    ; carried in the sector byte, which is where a ten-bit number was fitted
-    ; into eight when the call was defined.
-    movzx esi, ch
-    movzx edi, cl
-    mov eax, edi
-    and eax, 0x00C0
-    shl eax, 2
-    add esi, eax                ; the whole cylinder
-    and edi, 0x3F               ; the sector, numbered from one
-    movzx eax, dh               ; the head
-
-    ; LBA = (C * heads + H) * sectors + (S - 1), with the geometry AH=08h
-    ; reports below: two hundred and fifty-six heads, sixty-three sectors.
-    ; The two must agree, or every read lands somewhere other than where the
-    ; caller meant.
-    imul esi, esi, 256
-    add esi, eax
-    imul esi, esi, 63
-    add esi, edi
-    dec esi
-
-    mov eax, esi
+    call chs_to_lba
     mov cx, bp                  ; ES:BX still point at the caller's buffer
     call disk_read
     jc .chs_hd_fail
+    call record_sector_sum
     popad
     pop es
     clc
@@ -1177,6 +1814,34 @@ int13:
     mov ah, 0x01
 
 int13_ret:
+    ; How many calls were refused. A guest that stops making progress after a
+    ; failed read looks exactly like one that stopped for its own reasons, and
+    ; this is the only thing that separates them.
+    jnc .no_fault
+    push ds
+    push es
+    push bx
+    push ax
+    mov bx, DBG_SEG
+    mov ds, bx
+    inc word [0x1DC]
+    mov [0x1DE], ax             ; and what the last one was
+    ; Which service was refused, counted separately from how often each was
+    ; asked for. A call answered wrongly and a call refused outright look the
+    ; same from the far side — the guest stops making progress either way —
+    ; and only this says which of the two happened.
+    mov bx, 0xEF00
+    mov es, bx
+    mov bl, [0x0F0 + 1]         ; the function as it was asked for
+    xor bh, bh
+    shl bx, 1
+    add bx, 0x200
+    inc word [es:bx]
+    pop ax
+    pop bx
+    pop es
+    pop ds
+.no_fault:
     ; Return with the caller's flags replaced by ours: the carry we set here
     ; is the result, and an IRET would restore the flags the caller pushed.
     push bp
@@ -1443,6 +2108,31 @@ vbe_mode_info:
 ; --- 4F02: set a mode ------------------------------------------------------
 vbe_set_mode:
     pusha
+    ; Which mode was asked for, and how it went. A guest that sets a mode and
+    ; then puts it back looks identical from outside to one whose request was
+    ; refused, and the two want very different fixes.
+    push ds
+    push ax
+    mov ax, DBG_SEG
+    mov ds, ax
+    mov [0x168], bx
+    ; Every mode asked for, in order. Which one came last decides what is on
+    ; screen, and a guest that sets graphics, draws, and then asks for text
+    ; is telling you something quite different from one whose request failed.
+    push bx
+    mov bx, [0x16A]
+    cmp bx, 6
+    jae .no_room
+    shl bx, 1
+    add bx, 0x170
+    pop ax
+    push ax
+    mov [bx], ax
+.no_room:
+    pop bx
+    inc word [0x16A]
+    pop ax
+    pop ds
     ; Bit 14 asks for the flat framebuffer and bit 15 to keep what is on
     ; screen; the mode itself is the low nine bits.
     mov cx, bx
@@ -1519,12 +2209,25 @@ vbe_get_mode:
 
 %define AHCI_ABAR   0xFE900000
 %define AHCI_PORT0  (AHCI_ABAR + 0x100)
-; Where the controller's structures live, in low memory the firmware owns.
+; Where the controller's structures live: in the extended BIOS data area,
+; which is the only low memory a firmware may keep for itself.
+;
+; They used to sit at 0x1000, on the grounds that the firmware owned it. It
+; does not. A machine that reports 640 KB of conventional memory and no EBDA
+; has told every loader that all of it is free, and Windows' takes it at its
+; word — bootmgr and winload live down there. Every INT 13h read of the hard
+; disk then wrote a command list over the loader's own code, and the card
+; wrote its received FIS on top as well. The loader carried on with corrupted
+; memory, recorded a disk it could not identify, and Windows' installer
+; refused every disk on the machine because it could not tell which one it
+; had booted from.
+;
 ; The command list must be a kilobyte aligned and the received-FIS area two
 ; hundred and fifty-six bytes aligned; both are, here.
-%define AHCI_CLB    0x1000
-%define AHCI_FIS    0x1400
-%define AHCI_CT     0x1500
+%define EBDA_SEG    0x9F00
+%define AHCI_CLB    0x9F000
+%define AHCI_FIS    0x9F400
+%define AHCI_CT     0x9F500
 
 ; ---------------------------------------------------------------------------
 ; Borrow a segment with a four-gigabyte limit and keep it after returning to
@@ -1624,6 +2327,21 @@ ahci_probe:
 ; system has its own driver.
 ; ---------------------------------------------------------------------------
 ahci_read:
+    mov byte [cs:ahci_writing], 0
+    jmp ahci_rw
+
+; The same, the other way about. A firmware that cannot write is not merely
+; less useful than one that can: Windows' loader finds a disk with no valid
+; partition table, writes a signature to it so that it has something to
+; identify the disk by, and carries on. Refuse the write and the disk stays
+; unidentifiable — the kernel then builds no ARC name for it, nothing can say
+; which disk the machine booted from, and the installer blocks every drive on
+; the machine with a message about the BIOS menu.
+ahci_write:
+    mov byte [cs:ahci_writing], 1
+    ; fall through
+
+ahci_rw:
     pushad
     push es
     push ds
@@ -1645,20 +2363,32 @@ ahci_read:
 
     ; The structures are written through a normal real-mode segment; they are
     ; in the first megabyte, which is the whole reason they were put there.
-    push 0x0100                  ; 0x1000 >> 4
+    push EBDA_SEG
     pop ds
 
-    ; Command header, slot zero: a five-dword command FIS, one region.
-    mov dword [0x00], 5 | (1 << 16)
+    ; Command header, slot zero: a five-dword command FIS, one region. The
+    ; direction bit is the controller's own; the command in the FIS says the
+    ; same thing to the drive, and both have to agree.
+    mov eax, 5 | (1 << 16)
+    cmp byte [cs:ahci_writing], 0
+    je .header
+    or eax, 1 << 6               ; host to device
+.header:
+    mov [0x00], eax
     mov dword [0x04], 0          ; bytes transferred, filled in by the card
     mov dword [0x08], AHCI_CT
     mov dword [0x0C], 0
 
     ; The command itself, at the front of the command table.
-    mov bx, AHCI_CT - 0x1000
+    mov bx, AHCI_CT - AHCI_CLB
     mov byte [bx + 0x00], 0x27   ; host-to-device register FIS
     mov byte [bx + 0x01], 0x80   ; ...carrying a command
-    mov byte [bx + 0x02], 0x25   ; READ DMA EXT
+    mov al, 0x25                 ; READ DMA EXT
+    cmp byte [cs:ahci_writing], 0
+    je .command
+    mov al, 0x35                 ; WRITE DMA EXT
+.command:
+    mov [bx + 0x02], al
     mov byte [bx + 0x03], 0      ; features
     mov eax, esi
     mov [bx + 0x04], al          ; LBA 0..7
@@ -1682,7 +2412,7 @@ ahci_read:
 
     ; The one region: where the data goes, and how much of it. The length is
     ; stored one less than it is, so a region can never describe nothing.
-    mov bx, AHCI_CT + 0x80 - 0x1000
+    mov bx, AHCI_CT + 0x80 - AHCI_CLB
     mov [bx + 0x00], ebp
     mov dword [bx + 0x04], 0
     mov dword [bx + 0x08], 0
@@ -1728,6 +2458,155 @@ ahci_read:
     ret
 
 ; ---------------------------------------------------------------------------
+; Cylinder, head and sector in CX/DH, as INT 13h packs them, to an LBA in EAX.
+;
+; The cylinder's top two bits are carried in the sector byte, which is where a
+; ten-bit number was fitted into eight when the call was defined.
+;
+; LBA = (C * heads + H) * sectors + (S - 1), with the geometry AH=08h reports:
+; two hundred and fifty-five heads, sixty-three sectors. The two must agree,
+; or everything past the first track lands somewhere other than where the
+; caller meant — and the first track is the only part a loader reads before it
+; starts trusting the rest.
+; ---------------------------------------------------------------------------
+chs_to_lba:
+    movzx esi, ch
+    movzx edi, cl
+    mov eax, edi
+    and eax, 0x00C0
+    shl eax, 2
+    add esi, eax                ; the whole cylinder
+    and edi, 0x3F               ; the sector, numbered from one
+    movzx eax, dh               ; the head
+
+    imul esi, esi, 255
+    add esi, eax
+    imul esi, esi, 63
+    add esi, edi
+    dec esi
+    mov eax, esi
+    ret
+
+; ---------------------------------------------------------------------------
+; Sum the first sector handed back to a caller, and how many times we did.
+;
+; The kernel checksums this same sector through its own driver and compares it
+; with what the loader recorded through us. It only calls the two the same
+; disk when the sums agree — and until they do, the machine has no boot disk
+; it can name and the installer refuses every drive on it. There is no way to
+; see the loader's copy from here, so record ours: a sum that is not the sum
+; of the sector as the driver reads it is the whole fault, and one that is
+; means the fault is somewhere else entirely.
+;
+; ES:BX is the caller's buffer. Everything is preserved.
+; ---------------------------------------------------------------------------
+record_sector_sum:
+    pushad
+    push ds
+    xor eax, eax
+    mov si, bx
+    mov cx, 128
+.word:
+    add eax, [es:si]
+    add si, 4
+    loop .word
+    mov si, bx
+    mov ebx, [es:si]            ; and the first four bytes of it
+    mov si, DBG_SEG
+    mov ds, si
+    mov [0x1D0], eax
+    mov [0x1D4], ebx
+    inc word [0x1DA]            ; how many sectors were handed back this way
+    pop ds
+    popad
+    ret
+
+; ---------------------------------------------------------------------------
+; Read sector zero of the hard disk, and say whether it worked.
+;
+; Nothing in the boot path reads the hard disk — the machine boots from the
+; disc — so this side of INT 13h went untried until an operating system needed
+; it. Windows' loader reads sector zero of drive 0x80 to decide the disk is one
+; the firmware can reach, and a disk it cannot read is a disk it will not
+; install to. What it says then is about the BIOS menu, not about a read that
+; failed, so the failure has to be found here or not at all.
+; ---------------------------------------------------------------------------
+check_hard_disk:
+    pusha
+    push ds
+
+    cmp byte [cs:hd_present], 0
+    je .disc
+    mov eax, 0x80
+    call .read_one
+    mov si, msg_hd_bad
+    jc .say
+    mov si, msg_hd_ok
+    call print_string
+
+    ; And the disc's volume descriptor, sixteen blocks in.
+    ;
+    ; This is the block an operating system reads to decide *which* disc it
+    ; booted from — it checksums it through the firmware while loading, then
+    ; again through its own driver once running, and only calls the two the
+    ; same drive if the sums agree. Two reads of the same block that disagree
+    ; leave the boot device unidentifiable, and Windows will not install to a
+    ; disk on a machine whose boot device it cannot name. The block begins
+    ; with the string "CD001", so a read that landed anywhere else shows.
+.disc:
+    mov al, [cs:boot_drive]
+    cmp al, 0xE0
+    jne .out
+    movzx eax, al
+    call .read_one
+    mov si, msg_pvd_bad
+    jc .say
+    ; "CD001", one byte in.
+    xor ax, ax
+    mov ds, ax
+    mov si, 0x7E01
+    mov di, .cd001
+    mov cx, 5
+.cmp:
+    lodsb
+    cmp al, [cs:di]
+    jne .say_bad
+    inc di
+    loop .cmp
+    mov si, msg_pvd_ok
+.say:
+    call print_string
+.out:
+    pop ds
+    popa
+    ret
+.say_bad:
+    mov si, msg_pvd_bad
+    jmp .say
+
+; Read two blocks at LBA 16 of the drive in AL, through INT 13h rather than
+; through the read underneath it — the call is the one an operating system
+; makes, and the two have separate ways of being wrong. Two blocks because a
+; loader asks for more than one, and a count handled wrongly stays invisible
+; while the count is always one.
+.read_one:
+    push cs
+    pop ds
+    mov si, dap
+    mov byte [si], 0x10
+    mov byte [si + 1], 0
+    mov word [si + 2], 2
+    mov word [si + 4], 0x7E00       ; below the boot sector, and free
+    mov word [si + 6], 0
+    mov dword [si + 8], 16
+    mov dword [si + 12], 0
+    mov dl, al
+    mov ah, 0x42
+    int 0x13
+    ret
+.cd001: db "CD001"
+
+; ---------------------------------------------------------------------------
 ; Read CX sectors from LBA EAX into ES:BX, choosing how by what was booted.
 ;
 ; Optical media answers packet commands; a hard disk answers plain ATA reads,
@@ -1735,6 +2614,18 @@ ahci_read:
 ; reporting "no bootable device" — which is what an installed system did until
 ; this told the two apart.
 ; ---------------------------------------------------------------------------
+; ---------------------------------------------------------------------------
+; Write CX sectors to LBA EAX from ES:BX. Carry on failure.
+;
+; Only the hard disk can be written to. A disc refuses, which is what a real
+; drive does with read-only media and what a caller is prepared for.
+; ---------------------------------------------------------------------------
+disk_write:
+    cmp dl, 0x80
+    je ahci_write
+    stc
+    ret
+
 disk_read:
     ; The hard disk is a different controller entirely, so which drive was
     ; asked for decides more than which sector to fetch.
@@ -1967,6 +2858,11 @@ atapi_read:
     ret
 
 packet: times 12 db 0
+; A disk address packet of our own, for the reads the firmware makes of itself.
+dap: times 16 db 0
+; Which way the transfer under way goes. The controller needs telling and so
+; does the drive, in two different places, and they have to agree.
+ahci_writing: db 0
 
 ; ===========================================================================
 ; Text output straight to the VGA text buffer.
@@ -2148,13 +3044,31 @@ int_ignore:
     iret
 
 msg_banner: db "beemu firmware", 13, 10, 0
+msg_hd_ok: db "hard disk readable", 13, 10, 0
+msg_hd_bad: db "hard disk UNREADABLE", 13, 10, 0
+msg_pvd_ok: db "disc volume descriptor ok", 13, 10, 0
+msg_pvd_bad: db "disc volume descriptor BAD", 13, 10, 0
 msg_noboot: db "no bootable device", 13, 10, 0
+msg_boot_disk: db "booting from the hard disk", 13, 10, 0
 
 ; ===========================================================================
 ; Everything below is at a fixed offset, because the VMM writes it before the
 ; guest starts and must not have to parse the ROM to find it. Code above may
 ; move freely; these may not.
 ; ===========================================================================
+
+; --- 0xE000: the character generator ---------------------------------------
+; Where a video BIOS has always kept its glyphs, and where this one is asked
+; for them. Left blank here and filled in when the ROM is installed: a bitmap
+; font is data rather than code, and the machine has a better idea than the
+; assembler does of where to find one.
+;
+; This has to be declared before the memory map even though it sits below it,
+; because `times` pads from wherever the assembler currently is and cannot go
+; backwards.
+    times 0xE000 - ($ - $$) db 0
+vga_font:
+    times 4096 db 0
 
 ; --- 0xF000: the memory map ------------------------------------------------
 ; In the exact 20-byte format E820 returns: base (8), length (8), type (4).
@@ -2180,6 +3094,23 @@ boot_virt_sec: dw 0
 ; Whether the SATA controller has a disk on it. Discovered at start-up rather
 ; than told to us, because the firmware can simply ask.
 hd_present:    db 0
+               db 0
+; How many sectors that disk has.
+;
+; Told to us rather than asked for: reading it would mean an IDENTIFY through
+; the controller, and the VMM already knows. It matters because an operating
+; system's installer asks the firmware how large its boot disk is and compares
+; the answer with what its own driver found — a disk the firmware cannot
+; describe is one it decides the machine cannot boot from, whatever the driver
+; says. That is the "this computer's hardware may not support booting to this
+; disk" that Windows shows over a disk it can otherwise see perfectly.
+hd_sectors:    dq 0
+; And how many 2048-byte blocks the disc has, for the same reason. A drive the
+; firmware describes as a forty-gigabyte fixed disk when it is a disc is a
+; drive an operating system cannot place: Windows resolved its own boot device
+; to `multi(0)disk(0)cdrom(0)`, could not match that against anything the
+; firmware had described, and concluded the machine has no boot device at all.
+cd_blocks:     dq 0
 
 ; ---------------------------------------------------------------------------
 ; The reset vector: the last sixteen bytes of the segment.

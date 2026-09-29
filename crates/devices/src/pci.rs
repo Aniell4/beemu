@@ -71,9 +71,30 @@ impl ConfigAddress {
 
 /// PCI host bridge: dispatches config space accesses to registered devices.
 /// Registered at I/O ports 0xCF8 (address) and 0xCFC-0xCFF (data).
+/// The offset of the reset control register within the region, and the bits
+/// in it that matter.
+///
+/// It overlaps the config address register, which is the arrangement on real
+/// chipsets: the address register is only ever written as a whole dword at
+/// 0xCF8, and a *byte* at 0xCF9 is the reset control. Decoding by width is
+/// what lets one region be both.
+const RESET_CONTROL: u16 = 1;
+/// Reset the processor — the bit that actually does it, on its rising edge.
+///
+/// Bit three beside it chooses a full reset over a warm one. Nothing here
+/// reads it: the machine is rebuilt from nothing either way, which is the
+/// stronger of the two and correct for both.
+const RST_CPU: u8 = 1 << 2;
+
 pub struct PciHostBridge {
     config_addr: ConfigAddress,
     devices: Vec<Box<dyn PciDevice>>,
+    /// What was last written to the reset control register, so the rising
+    /// edge of the reset bit can be told from software merely reading it back
+    /// and writing it again.
+    reset_control: u8,
+    /// Whether the guest has asked the machine to restart.
+    reset_requested: bool,
 }
 
 impl PciHostBridge {
@@ -81,7 +102,19 @@ impl PciHostBridge {
         Self {
             config_addr: ConfigAddress::new(),
             devices: Vec::new(),
+            reset_control: 0,
+            reset_requested: false,
         }
+    }
+
+    /// Whether the guest has asked the machine to restart, clearing the ask.
+    ///
+    /// An operating system that cannot restart the machine cannot finish
+    /// installing itself: Windows' installer writes the image, asks for a
+    /// restart, and — told nothing happened — halts with a blank screen and
+    /// stops making any exit at all.
+    pub fn take_reset(&mut self) -> bool {
+        std::mem::take(&mut self.reset_requested)
     }
 
     /// Register a PCI device. Called during machine setup.
@@ -158,6 +191,7 @@ impl Pio for PciHostBridge {
     // "PCI: Fatal: No config space access function found".
     fn pio_read(&mut self, port: u16, len: u8) -> u64 {
         match port {
+            RESET_CONTROL if len == 1 => u64::from(self.reset_control),
             CONFIG_ADDRESS..=3 => {
                 // Config address register (32-bit read).
                 // For byte/word reads, return the appropriate slice.
@@ -195,6 +229,20 @@ impl Pio for PciHostBridge {
 
     fn pio_write(&mut self, port: u16, _len: u8, val: u64) {
         match port {
+            // A byte written here is the reset control register, not part of
+            // the address register: the two share an address and are told
+            // apart by width, as they are on the chipset this imitates.
+            RESET_CONTROL if _len == 1 => {
+                let v = val as u8;
+                // On the rising edge of the reset bit, and not while it is
+                // merely still set — software reads this register and writes
+                // it back for its other bits, and a machine that restarted
+                // every time would never get anywhere.
+                if v & RST_CPU != 0 && self.reset_control & RST_CPU == 0 {
+                    self.reset_requested = true;
+                }
+                self.reset_control = v;
+            }
             CONFIG_ADDRESS..=3 => {
                 // Config address register: always a 32-bit write in practice.
                 self.config_addr.raw = val as u32;
@@ -321,7 +369,18 @@ impl PiixIdeController {
         // ports are used instead; only the bus-master BAR is meaningful.
         cs[0x20..0x24].copy_from_slice(&0x0000_C001u32.to_le_bytes());
         cs[0x3C] = 14; // Interrupt line: IRQ 14 (primary channel)
-        cs[0x3D] = 0x01; // Interrupt pin A
+        // No PCI interrupt pin, which is what the part reports in
+        // compatibility mode and is not the same as having no interrupt: the
+        // channels drive ISA lines 14 and 15 directly, and a driver finds them
+        // there rather than by asking how the pin is routed.
+        //
+        // Declaring a pin instead invites an ACPI-driven guest to route it,
+        // and the route it builds is a PCI one — level triggered, held until
+        // the device is serviced. This controller pulses its line as an ISA
+        // device does, so the guest took a handful of interrupts and then
+        // waited for a level that was never held: `ata2: lost interrupt`, and
+        // a machine that could see the disc but not read it.
+        cs[0x3D] = 0x00;
         Self {
             // 00:01.0 — function 0 of its own device. Enumeration only probes
             // functions 1-7 when function 0 answers and marks itself

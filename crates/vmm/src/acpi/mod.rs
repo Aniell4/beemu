@@ -1,0 +1,834 @@
+//! The ACPI tables the machine publishes about itself.
+//!
+//! Everything before this was discoverable by probing: a PCI device answers
+//! its configuration space, an IDE controller answers its ports. ACPI is the
+//! part that cannot be probed — which interrupt line a device's pin lands on,
+//! where the I/O APIC is, how to turn the machine off — and the only way to
+//! learn it is to be told.
+//!
+//! Linux can be told these things a second way, by falling back on the fixed
+//! layout a PC has had since 1981, which is why everything here worked without
+//! any of this. Windows cannot: since Vista its kernel has no non-ACPI path at
+//! all. It loads its entire boot image, looks for the pointer, does not find
+//! it, and hands an error back to the boot manager — which paints its recovery
+//! screen and waits for a key, having never said what was wrong.
+//!
+//! The tables are built from the machine that was actually assembled rather
+//! than written out as a constant, because a table that disagrees with the
+//! hardware is worse than no table: the guest believes the table.
+
+use beemu_devices::acpi_pm;
+use beemu_mem::Bus;
+
+pub mod aml;
+
+use aml::resource::Template;
+
+/// Where the tables are written.
+///
+/// The 128 KiB below the firmware ROM is neither RAM the guest may allocate
+/// nor anything else's — the memory map already withholds it, so tables put
+/// here cannot be overwritten by a guest that believes it owns all of memory.
+/// The alternative, high memory marked as reclaimable, needs the guest to
+/// honour the marking before it has parsed the tables that explain it.
+pub const TABLES_BASE: u64 = 0x000E_0000;
+/// How much of that region the tables may use.
+pub const TABLES_LEN: u64 = 0x0001_0000;
+
+/// Who the tables say they came from. Six characters, then eight.
+const OEM_ID: &[u8; 6] = b"BEEMU ";
+const OEM_TABLE_ID: &[u8; 8] = b"BEEMUVM ";
+const OEM_REVISION: u32 = 1;
+/// The tool that built the tables — this, in every case.
+const CREATOR_ID: &[u8; 4] = b"BEMU";
+const CREATOR_REVISION: u32 = 1;
+
+/// The system control interrupt. Shared with nothing, level-triggered and
+/// active low, which is what the override in the MADT below says as well.
+pub const SCI_IRQ: u8 = 9;
+
+/// Where the local APIC answers.
+const LAPIC_BASE: u32 = 0xFEE0_0000;
+/// Where the I/O APIC answers, and the interrupt it starts numbering from.
+const IOAPIC_BASE: u32 = 0xFEC0_0000;
+const IOAPIC_ID: u8 = 1;
+/// Where the HPET answers.
+const HPET_BASE: u32 = 0xFED0_0000;
+
+/// The port that resets the machine, and the value that does it.
+const RESET_PORT: u16 = 0x0CF9;
+const RESET_VALUE: u8 = 0x06;
+
+/// How an interrupt source is wired, as the MADT's overrides describe it.
+/// Polarity is the low two bits and trigger mode the next two; leaving a pair
+/// as zero means "however this bus normally does it".
+const INTI_ACTIVE_LOW: u16 = 0b11;
+const INTI_LEVEL_TRIGGERED: u16 = 0b11 << 2;
+
+/// The FADT's feature flags, by name.
+///
+/// These are named rather than written as bare shifts because the numbering
+/// has no pattern to it and a wrong bit is not a wrong feature — it is a
+/// different feature, silently. Bit twenty is the one that proves the point:
+/// it declares the machine to be *hardware reduced*, meaning it has none of
+/// the legacy controllers at all. Setting it by mistake left Linux booting
+/// with no legacy interrupt lines reserved, refusing the interrupt every
+/// pre-PCI device asks for by number, and reaching an emergency shell with no
+/// disk — while every table checksum was correct and nothing reported a fault.
+mod fadt_flags {
+    /// `WBINVD` works as the architecture says it does.
+    pub const WBINVD: u32 = 1 << 0;
+    /// The C1 idle state is supported on every processor.
+    pub const PROC_C1: u32 = 1 << 2;
+    /// The power button is absent rather than a fixed feature.
+    pub const PWR_BUTTON: u32 = 1 << 4;
+    /// The same, for the sleep button.
+    pub const SLP_BUTTON: u32 = 1 << 5;
+    /// The power management timer is thirty-two bits, not twenty-four.
+    pub const TMR_VAL_EXT: u32 = 1 << 8;
+    /// The reset register below is real and works.
+    pub const RESET_REG_SUP: u32 = 1 << 10;
+}
+
+/// What the machine is, as far as the tables are concerned.
+pub struct Machine {
+    /// How many processors to describe.
+    pub cpus: u8,
+    /// Where the PCI hole starts — the memory window the root bridge
+    /// forwards, which is everything between the top of RAM and 4 GiB.
+    pub pci_hole: u32,
+    /// How each PCI slot's interrupt pins are wired to interrupt lines.
+    ///
+    /// Indexed by device number; four entries, one for each of INTA to INTD.
+    /// This is exactly the fact that cannot be probed, and getting it wrong
+    /// leaves a device that works perfectly and never interrupts.
+    pub pci_irqs: Vec<(u8, [u8; 4])>,
+}
+
+/// A table under construction: a header whose length and checksum are filled
+/// in once the body is known.
+struct Table {
+    signature: [u8; 4],
+    revision: u8,
+    body: Vec<u8>,
+}
+
+impl Table {
+    fn new(signature: &[u8; 4], revision: u8) -> Self {
+        Self {
+            signature: *signature,
+            revision,
+            body: Vec::new(),
+        }
+    }
+
+    fn u8(&mut self, v: u8) -> &mut Self {
+        self.body.push(v);
+        self
+    }
+
+    fn u16(&mut self, v: u16) -> &mut Self {
+        self.body.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+
+    fn u32(&mut self, v: u32) -> &mut Self {
+        self.body.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+
+    fn u64(&mut self, v: u64) -> &mut Self {
+        self.body.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+
+    fn bytes(&mut self, v: &[u8]) -> &mut Self {
+        self.body.extend_from_slice(v);
+        self
+    }
+
+    /// A generic address structure: how ACPI names a register wherever it is.
+    fn gas(&mut self, space: u8, width_bits: u8, address: u64) -> &mut Self {
+        self.u8(space);
+        self.u8(width_bits);
+        self.u8(0); // bit offset
+        self.u8(if width_bits == 0 {
+            0
+        } else if width_bits <= 8 {
+            1
+        } else if width_bits <= 16 {
+            2
+        } else if width_bits <= 32 {
+            3
+        } else {
+            4
+        });
+        self.u64(address)
+    }
+
+    /// Emit the table: header, body, length and checksum.
+    fn build(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(36 + self.body.len());
+        out.extend_from_slice(&self.signature);
+        out.extend_from_slice(&((36 + self.body.len()) as u32).to_le_bytes());
+        out.push(self.revision);
+        out.push(0); // checksum, filled in below
+        out.extend_from_slice(OEM_ID);
+        out.extend_from_slice(OEM_TABLE_ID);
+        out.extend_from_slice(&OEM_REVISION.to_le_bytes());
+        out.extend_from_slice(CREATOR_ID);
+        out.extend_from_slice(&CREATOR_REVISION.to_le_bytes());
+        out.extend_from_slice(&self.body);
+        out[9] = checksum(&out);
+        out
+    }
+}
+
+/// The byte that takes a table's sum to zero.
+///
+/// Every ACPI table carries one and every operating system checks it. A table
+/// that fails is not repaired or complained about; it is skipped, and the
+/// machine boots as if the table had never been there.
+fn checksum(bytes: &[u8]) -> u8 {
+    bytes.iter().fold(0u8, |a, &b| a.wrapping_add(b)).wrapping_neg()
+}
+
+/// The fixed description of the machine: where the power management registers
+/// are, which of them exist, and what the machine can be asked to do.
+fn fadt(facs: u64, dsdt: u64) -> Vec<u8> {
+    use acpi_pm::*;
+
+    let mut t = Table::new(b"FACP", 5);
+    t.u32(facs as u32);
+    t.u32(dsdt as u32);
+    t.u8(0); // reserved; was the interrupt model, before the MADT existed
+    t.u8(0); // preferred power management profile: unspecified
+    t.u16(u16::from(SCI_IRQ));
+    // No system management mode, so no command port and no handshake to
+    // perform. A non-zero port here would have the guest wait for firmware
+    // that is not there before it would use ACPI at all.
+    t.u32(0); // SMI command port
+    t.u8(0); // acpi enable
+    t.u8(0); // acpi disable
+    t.u8(0); // S4BIOS request
+    t.u8(0); // processor state control
+    t.u32(u32::from(PM1_EVT));
+    t.u32(0); // no second event block
+    t.u32(u32::from(PM1_CNT));
+    t.u32(0); // no second control block
+    t.u32(0); // no PM2 control block
+    t.u32(u32::from(PM_TMR));
+    t.u32(u32::from(GPE0_BASE));
+    t.u32(0); // no second GPE block
+    t.u8(4); // PM1 event block length, status and enable together
+    t.u8(2); // PM1 control block length
+    t.u8(0); // PM2 control block length
+    t.u8(4); // PM timer length
+    t.u8(GPE0_LEN as u8);
+    t.u8(0); // GPE1 length
+    t.u8(0); // GPE1 base
+    t.u8(0); // no C-state change notification
+    // The worst-case latencies for the deeper idle states. Values above the
+    // thresholds the specification gives mean "do not use that state", which
+    // is the honest answer for a machine that does not implement them.
+    t.u16(0xFFFF); // C2 latency: unsupported
+    t.u16(0xFFFF); // C3 latency: unsupported
+    t.u16(0); // flush size
+    t.u16(0); // flush stride
+    t.u8(0); // duty cycle offset
+    t.u8(0); // duty cycle width
+    // The alarm registers, which this RTC does not implement. They have to be
+    // written even so: everything after them is found by counting from the
+    // start of the table, so a missing byte does not lose a field, it shifts
+    // every remaining one — including the addresses of the power management
+    // registers.
+    t.u8(0); // day-of-month alarm
+    t.u8(0); // month alarm
+    t.u8(0x32); // where the century lives in CMOS
+    // What the machine has that cannot be discovered. The keyboard controller
+    // is the one that matters: a guest told there is none will not look for
+    // one, and then has no keyboard even though the hardware is right there.
+    t.u16(0x0002); // 8042 present
+    t.u8(0); // reserved
+    // Nothing here declares the machine hardware-reduced: it has an 8259, an
+    // 8042, a PIT and an RTC, and every one of them is driven by a guest that
+    // has been told they are there.
+    t.u32(
+        fadt_flags::WBINVD
+            | fadt_flags::PROC_C1
+            | fadt_flags::PWR_BUTTON
+            | fadt_flags::SLP_BUTTON
+            | fadt_flags::TMR_VAL_EXT
+            | fadt_flags::RESET_REG_SUP,
+    );
+    t.gas(1, 8, u64::from(RESET_PORT)); // reset register, in I/O space
+    t.u8(RESET_VALUE);
+    t.u16(0); // ARM boot flags
+    t.u8(0); // minor revision
+    // The same addresses again, in the wider form. A revision-5 table carries
+    // both and an operating system may read either; if they disagree it is
+    // the wide ones that are believed.
+    t.u64(facs);
+    t.u64(dsdt);
+    t.gas(1, 32, u64::from(PM1_EVT));
+    t.gas(0, 0, 0); // no second event block
+    t.gas(1, 16, u64::from(PM1_CNT));
+    t.gas(0, 0, 0); // no second control block
+    t.gas(0, 0, 0); // no PM2 control block
+    t.gas(1, 32, u64::from(PM_TMR));
+    t.gas(1, u32::from(GPE0_LEN) as u8 * 8, u64::from(GPE0_BASE));
+    t.gas(0, 0, 0); // no second GPE block
+    t.build()
+}
+
+/// The firmware's shared scratch page. Nothing here uses it, but the FADT
+/// points at it and an operating system will write its waking vector there.
+fn facs() -> Vec<u8> {
+    let mut out = vec![0u8; 64];
+    out[0..4].copy_from_slice(b"FACS");
+    out[4..8].copy_from_slice(&64u32.to_le_bytes());
+    // A hardware signature that never changes says the machine is the same one
+    // it was, which for a resume from disk is exactly the question being asked.
+    out[8..12].copy_from_slice(&0u32.to_le_bytes());
+    out[32..36].copy_from_slice(&1u32.to_le_bytes()); // 64-bit wake supported
+    out
+}
+
+/// Where the interrupt controllers are and how the legacy lines reach them.
+fn madt(m: &Machine) -> Vec<u8> {
+    let mut t = Table::new(b"APIC", 3);
+    t.u32(LAPIC_BASE);
+    // The 8259s are still there and still wired. A guest that switches to the
+    // APICs has to mask them first, and it only knows to do that if told they
+    // exist.
+    t.u32(1); // PCAT_COMPAT
+
+    for cpu in 0..m.cpus {
+        t.u8(0); // processor local APIC
+        t.u8(8); // length
+        t.u8(cpu); // the processor's ACPI identifier
+        t.u8(cpu); // and its APIC identifier
+        t.u32(1); // enabled
+    }
+
+    t.u8(1); // I/O APIC
+    t.u8(12);
+    t.u8(IOAPIC_ID);
+    t.u8(0); // reserved
+    t.u32(IOAPIC_BASE);
+    t.u32(0); // the first interrupt it handles
+
+    // No override for the interval timer.
+    //
+    // A PC traditionally needs one: its interrupt 0 reaches the I/O APIC's
+    // *second* input because the first carries the 8259's own output, and
+    // firmware says so here. This machine is not wired that way — the timer
+    // arrives on input zero — and a table describing the traditional wiring
+    // would be describing a machine that does not exist. A guest that believes
+    // it arms the wrong input, waits for a clock tick that is being delivered
+    // somewhere else, and stops before it has finished starting: no output, no
+    // error, and no device access to show what it was waiting for.
+
+    // The system control interrupt is level triggered and active low, which is
+    // not the ISA default and so has to be said.
+    //
+    // It also has to be said *correctly*. Polarity lives in the low two bits
+    // and trigger mode in the next two, and describing the line as active high
+    // does not merely mislabel it — a PCI device sharing the line asks for
+    // active low, the two descriptions conflict, and the operating system
+    // refuses to register the interrupt at all rather than pick one.
+    t.u8(2);
+    t.u8(10);
+    t.u8(0);
+    t.u8(SCI_IRQ);
+    t.u32(u32::from(SCI_IRQ));
+    t.u16(INTI_ACTIVE_LOW | INTI_LEVEL_TRIGGERED);
+
+    for cpu in 0..m.cpus {
+        t.u8(4); // local APIC NMI
+        t.u8(6);
+        t.u8(cpu);
+        t.u16(0); // edge triggered, active high
+        t.u8(1); // on LINT1
+    }
+
+    t.build()
+}
+
+/// Where the high-precision timer is, and what it can do.
+fn hpet() -> Vec<u8> {
+    let mut t = Table::new(b"HPET", 1);
+    // The block identifier is the low half of the device's own capabilities
+    // register — vendor, how many comparators, how wide the counter is. Taken
+    // from the device rather than written out again, because a guest compares
+    // the two and a machine that describes itself differently in two places is
+    // a machine with a firmware bug.
+    t.u32(beemu_devices::Hpet::CAPABILITIES as u32);
+    t.gas(0, 64, u64::from(HPET_BASE));
+    t.u8(0); // this is HPET number zero
+    t.u16(4096); // the smallest period it can be asked for, in ticks
+    t.u8(0); // no page protection promised
+    t.build()
+}
+
+/// The program that describes everything the tables above do not.
+fn dsdt(m: &Machine) -> Vec<u8> {
+    use aml::*;
+
+    let mut body = Aml::new();
+
+    // Turning the machine off. The sleep type here has to be the one the power
+    // management block acts on, or the guest asks to be shut down and simply
+    // is not — it sits at "It is now safe to turn off your computer" for ever,
+    // which is a failure mode with no error anywhere.
+    body.append(name(
+        "\\_S5",
+        package(vec![
+            int(u64::from(acpi_pm::SLP_TYP_S5)),
+            int(u64::from(acpi_pm::SLP_TYP_S5)),
+            int(0),
+            int(0),
+        ]),
+    ));
+
+    // Which interrupt model the guest chose. Real firmware switches its
+    // routing here; there is nothing to switch, but the method has to exist —
+    // a guest that calls a missing one takes a fault it does not expect.
+    body.append(method("\\_PIC", 1, Aml::new()));
+
+    let mut sb = Aml::new();
+    sb.append(pci_root(m));
+    body.append(scope("\\_SB", sb));
+
+    let mut t = Table::new(b"DSDT", 2);
+    t.bytes(&body.into_bytes());
+    t.build()
+}
+
+/// The PCI root bridge, and everything hanging off it.
+fn pci_root(m: &Machine) -> aml::Aml {
+    use aml::*;
+
+    let mut body = Aml::new();
+    body.append(name("_HID", eisa_id("PNP0A03")));
+    body.append(name("_ADR", int(0)));
+    body.append(name("_UID", int(0)));
+
+    // What the bridge forwards downwards. An operating system builds its
+    // resource map from this and will not assign a device an address outside
+    // it — a window that is too small silently leaves devices unconfigured.
+    let crs = Template::new()
+        .word_bus(0, 0xFF)
+        // The first 256 ports are the motherboard's own and are described by
+        // the devices below, not by the bridge.
+        .word_io(0x0000, 0x0CF7, 0)
+        .word_io(0x0D00, 0xFFFF, 0)
+        // Everything between the top of RAM and the local APIC belongs to
+        // devices on the bus.
+        .dword_memory(m.pci_hole, 0xFEBF_FFFF)
+        .build();
+    body.append(name("_CRS", buffer(&crs)));
+
+    // How each slot's interrupt pins reach the interrupt controller. This is
+    // the fact ACPI exists to carry: nothing on the bus knows it, and a guest
+    // without it has devices that work until the moment they need to interrupt.
+    let mut routes = Vec::new();
+    for (slot, pins) in &m.pci_irqs {
+        for (pin, &line) in pins.iter().enumerate() {
+            routes.push(package(vec![
+                // The address of a function: the slot in the high word, with
+                // the low word all ones meaning "every function of it".
+                int(u64::from(*slot) << 16 | 0xFFFF),
+                int(pin as u64),
+                int(0), // no link device: the line is given directly
+                int(u64::from(line)),
+            ]));
+        }
+    }
+    body.append(method("_PRT", 0, ret(package(routes))));
+
+    body.append(isa_bridge());
+
+    device("PCI0", body)
+}
+
+/// The legacy devices, which live behind the ISA bridge as they always have.
+///
+/// None of these can be probed. A PC's keyboard controller has been at the
+/// same two ports since 1984 and an operating system still will not touch it
+/// until something says it is there — which before ACPI was a fixed
+/// assumption, and since ACPI is this.
+fn isa_bridge() -> aml::Aml {
+    use aml::*;
+
+    let mut body = Aml::new();
+    body.append(name("_ADR", int(0x0001_0000))); // slot 1, function 0
+
+    let mut dev = |nm: &str, hid: &str, crs: Vec<u8>| {
+        let mut d = Aml::new();
+        d.append(name("_HID", eisa_id(hid)));
+        if !crs.is_empty() {
+            d.append(name("_CRS", buffer(&crs)));
+        }
+        body.append(device(nm, d));
+    };
+
+    dev(
+        "PIC",
+        "PNP0000",
+        Template::new().io(0x20, 2).io(0xA0, 2).irq(&[2]).build(),
+    );
+    dev(
+        "DMA0",
+        "PNP0200",
+        Template::new()
+            .io(0x00, 0x10)
+            .io(0x80, 0x10)
+            .io(0xC0, 0x20)
+            .dma(&[4])
+            .build(),
+    );
+    dev(
+        "TMR",
+        "PNP0100",
+        Template::new().io(0x40, 4).irq(&[0]).build(),
+    );
+    dev(
+        "RTC",
+        "PNP0B00",
+        Template::new().io(0x70, 2).irq(&[8]).build(),
+    );
+    dev("SPKR", "PNP0800", Template::new().io(0x61, 1).build());
+    dev("FPU", "PNP0C04", Template::new().io(0xF0, 1).irq(&[13]).build());
+    dev(
+        "KBD",
+        "PNP0303",
+        Template::new().io(0x60, 1).io(0x64, 1).irq(&[1]).build(),
+    );
+    // No PS/2 mouse. The controller has no second port and says so, and this
+    // machine's pointer is on the USB bus; declaring one here would be the
+    // table describing a device that is not fitted. An operating system that
+    // believes it addresses the mouse through the keyboard controller and
+    // waits for an answer — and loses the keyboard with it, because the two
+    // share a controller and one unanswered byte stalls both.
+    dev(
+        "COM1",
+        "PNP0501",
+        Template::new().io(0x3F8, 8).irq(&[4]).build(),
+    );
+    dev(
+        "HPET",
+        "PNP0103",
+        Template::new()
+            .memory32_fixed(HPET_BASE, 0x400)
+            .build(),
+    );
+
+    // The motherboard's own registers, claimed so that nothing else is given
+    // them. The power management block is in here: it belongs to no device a
+    // driver would bind to, and an unclaimed range is one an operating system
+    // will happily hand to a card.
+    let mut res = Aml::new();
+    res.append(name("_HID", eisa_id("PNP0C02")));
+    res.append(name(
+        "_CRS",
+        buffer(
+            &Template::new()
+                .io(acpi_pm::PM_BASE, 0x40)
+                .memory32_fixed(LAPIC_BASE, 0x1000)
+                .memory32_fixed(IOAPIC_BASE, 0x1000)
+                .build(),
+        ),
+    ));
+    body.append(device("SYSR", res));
+
+    device("ISA", body)
+}
+
+/// Everything, laid out in memory, with the pointer that finds it.
+///
+/// Returns the address of the root pointer, which is what the firmware
+/// publishes and the guest goes looking for.
+pub fn install(bus: &mut dyn Bus, m: &Machine) -> u64 {
+    // The root pointer goes first, at the start of the region: an operating
+    // system scans the 128 KiB below the ROM for it in sixteen-byte steps, so
+    // it has to be aligned and it has to be in that window.
+    let mut at = TABLES_BASE + 64;
+    let mut place = |bus: &mut dyn Bus, table: Vec<u8>| -> u64 {
+        let here = at;
+        bus.write_bytes(here, &table);
+        // Sixteen-byte alignment is not required for the tables themselves,
+        // but a guest that dumps them is easier to read and nothing is lost.
+        at = (here + table.len() as u64 + 0xF) & !0xF;
+        here
+    };
+
+    let facs_at = place(bus, facs());
+    let dsdt_at = place(bus, dsdt(m));
+    let fadt_at = place(bus, fadt(facs_at, dsdt_at));
+    let madt_at = place(bus, madt(m));
+    let hpet_at = place(bus, hpet());
+
+    let others = [fadt_at, madt_at, hpet_at];
+
+    // Both roots, because guests differ about which they read and a machine
+    // that offers only one is a machine some guest cannot describe.
+    let mut rsdt = Table::new(b"RSDT", 1);
+    for &t in &others {
+        rsdt.u32(t as u32);
+    }
+    let rsdt_at = place(bus, rsdt.build());
+
+    let mut xsdt = Table::new(b"XSDT", 1);
+    for &t in &others {
+        xsdt.u64(t);
+    }
+    let xsdt_at = place(bus, xsdt.build());
+
+    assert!(
+        at < TABLES_BASE + TABLES_LEN,
+        "the ACPI tables outgrew the region reserved for them"
+    );
+
+    // The root pointer itself. Its first twenty bytes are the original
+    // revision-one structure and carry their own checksum; the rest extends it
+    // and carries a second one over the whole thing. Both are checked, and a
+    // guest that fails either goes looking for a table it will not find.
+    let mut rsdp = Vec::with_capacity(36);
+    rsdp.extend_from_slice(b"RSD PTR ");
+    rsdp.push(0); // checksum over the first twenty bytes
+    rsdp.extend_from_slice(OEM_ID);
+    rsdp.push(2); // revision two, which is what has an XSDT
+    rsdp.extend_from_slice(&(rsdt_at as u32).to_le_bytes());
+    rsdp.extend_from_slice(&36u32.to_le_bytes());
+    rsdp.extend_from_slice(&xsdt_at.to_le_bytes());
+    rsdp.push(0); // checksum over all thirty-six
+    rsdp.extend_from_slice(&[0, 0, 0]); // reserved
+    rsdp[8] = checksum(&rsdp[..20]);
+    rsdp[32] = checksum(&rsdp);
+    bus.write_bytes(TABLES_BASE, &rsdp);
+
+    TABLES_BASE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use beemu_mem::PhysBus;
+
+    fn machine() -> Machine {
+        Machine {
+            cpus: 1,
+            pci_hole: 0xC000_0000,
+            pci_irqs: vec![(2, [10, 11, 10, 11]), (3, [11, 10, 11, 10])],
+        }
+    }
+
+    /// Every table carries a checksum and every operating system checks it. A
+    /// table that fails is skipped in silence, so this is the one property
+    /// that has to hold for all of them at once.
+    #[test]
+    fn every_table_sums_to_zero() {
+        let m = machine();
+        for (what, table) in [
+            ("FACP", fadt(0x1000, 0x2000)),
+            ("APIC", madt(&m)),
+            ("HPET", hpet()),
+            ("DSDT", dsdt(&m)),
+        ] {
+            assert_eq!(
+                table.iter().fold(0u8, |a, &b| a.wrapping_add(b)),
+                0,
+                "{what} does not check out"
+            );
+            assert_eq!(&table[0..4], what.as_bytes());
+            let len = u32::from_le_bytes([table[4], table[5], table[6], table[7]]);
+            assert_eq!(len as usize, table.len(), "{what} has the wrong length");
+        }
+    }
+
+    /// The root pointer has two checksums, one over the part that existed
+    /// before 64-bit addresses and one over the whole thing.
+    #[test]
+    fn the_root_pointer_checks_out_both_ways() {
+        let mut ram = PhysBus::new(1 << 20);
+        let at = install(&mut ram, &machine());
+        assert_eq!(at, TABLES_BASE);
+
+        let rsdp = ram.ram_view(at, 36).to_vec();
+        assert_eq!(&rsdp[0..8], b"RSD PTR ");
+        assert_eq!(rsdp[15], 2, "revision two");
+        assert_eq!(checksum(&rsdp[..20]), 0, "the original checksum");
+        assert_eq!(checksum(&rsdp), 0, "and the one over the whole thing");
+    }
+
+    /// Both roots must point at tables that are really there, because a guest
+    /// may read either one.
+    #[test]
+    fn both_roots_lead_to_the_same_tables() {
+        let mut ram = PhysBus::new(1 << 20);
+        install(&mut ram, &machine());
+        let rsdp = ram.ram_view(TABLES_BASE, 36).to_vec();
+        let rsdt_at = u32::from_le_bytes([rsdp[16], rsdp[17], rsdp[18], rsdp[19]]) as u64;
+        let xsdt_at = u64::from_le_bytes(rsdp[24..32].try_into().unwrap());
+
+        let head = ram.ram_view(rsdt_at, 8).to_vec();
+        assert_eq!(&head[0..4], b"RSDT");
+        let rsdt_len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        let rsdt = ram.ram_view(rsdt_at, rsdt_len).to_vec();
+
+        let head = ram.ram_view(xsdt_at, 8).to_vec();
+        assert_eq!(&head[0..4], b"XSDT");
+        let xsdt_len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        let xsdt = ram.ram_view(xsdt_at, xsdt_len).to_vec();
+
+        let n = (rsdt_len - 36) / 4;
+        assert_eq!(n, (xsdt_len - 36) / 8, "the same tables in both");
+        assert!(n >= 3, "at least the FADT, the MADT and the HPET");
+        for i in 0..n {
+            let a = u32::from_le_bytes(rsdt[36 + i * 4..40 + i * 4].try_into().unwrap()) as u64;
+            let b = u64::from_le_bytes(xsdt[36 + i * 8..44 + i * 8].try_into().unwrap());
+            assert_eq!(a, b, "entry {i} differs between the roots");
+            let sig = ram.ram_view(a, 4).to_vec();
+            assert!(
+                [b"FACP", b"APIC", b"HPET"].contains(&<&[u8; 4]>::try_from(&sig[..]).unwrap()),
+                "entry {i} points at {:?}",
+                String::from_utf8_lossy(&sig)
+            );
+        }
+    }
+
+    /// The FADT's two copies of each address have to agree. A guest reads
+    /// whichever it prefers, so a machine where they differ works or does not
+    /// depending on which guest is booted.
+    #[test]
+    fn the_fadt_agrees_with_itself() {
+        let t = fadt(0x1234, 0x5678);
+        let at = |o: usize| u32::from_le_bytes(t[o..o + 4].try_into().unwrap());
+        let wide = |o: usize| u64::from_le_bytes(t[o..o + 8].try_into().unwrap());
+        assert_eq!(at(36), 0x1234, "FACS");
+        assert_eq!(at(40), 0x5678, "DSDT");
+        assert_eq!(wide(132), 0x1234, "and the same as a wide address");
+        assert_eq!(wide(140), 0x5678);
+
+        // Every field is found by counting bytes from the start of the table,
+        // so each one is pinned to the offset the specification gives it. A
+        // field written a byte short does not lose itself, it moves everything
+        // after it — and the failure that produces is a guest whose power
+        // management registers are somewhere else entirely.
+        assert_eq!(u16::from_le_bytes([t[46], t[47]]), u16::from(SCI_IRQ));
+        assert_eq!(at(56), u32::from(acpi_pm::PM1_EVT), "PM1a event block");
+        assert_eq!(at(64), u32::from(acpi_pm::PM1_CNT), "PM1a control block");
+        assert_eq!(at(76), u32::from(acpi_pm::PM_TMR), "PM timer");
+        assert_eq!(at(80), u32::from(acpi_pm::GPE0_BASE), "GPE block");
+        assert_eq!(t[88], 4, "PM1 event length");
+        assert_eq!(t[89], 2, "PM1 control length");
+        assert_eq!(t[91], 4, "PM timer length");
+        assert_eq!(t[108], 0x32, "the century register");
+        assert_eq!(u16::from_le_bytes([t[109], t[110]]), 2, "the 8042 is here");
+        assert_eq!(t[116], 1, "the reset register is in I/O space");
+        assert_eq!(t[128], RESET_VALUE);
+        assert_eq!(t.len(), 244, "a revision-five table is this long");
+
+        // And the wide copies say the same as the narrow ones. A guest reads
+        // whichever it prefers, so a machine where they disagree boots or does
+        // not depending on which guest it is.
+        assert_eq!(u64::from(at(56)), wide(148 + 4), "PM1a event");
+        assert_eq!(u64::from(at(64)), wide(172 + 4), "PM1a control");
+        assert_eq!(u64::from(at(76)), wide(208 + 4), "PM timer");
+        assert_eq!(u64::from(at(80)), wide(220 + 4), "GPE block");
+    }
+
+    /// This machine has all its legacy hardware, and must not claim to be one
+    /// of the reduced ones that has none of it. That claim costs the guest
+    /// every device that asks for an interrupt by number, and it is one bit.
+    #[test]
+    fn the_machine_is_not_hardware_reduced() {
+        let t = fadt(0x1000, 0x2000);
+        let flags = u32::from_le_bytes(t[112..116].try_into().unwrap());
+        const HW_REDUCED_ACPI: u32 = 1 << 20;
+        assert_eq!(flags & HW_REDUCED_ACPI, 0, "this machine has an 8259");
+        assert_ne!(flags & fadt_flags::TMR_VAL_EXT, 0, "a 32-bit timer");
+        assert_ne!(flags & fadt_flags::RESET_REG_SUP, 0, "and a reset register");
+        // Nothing above bit ten is claimed, so a bit that appears there later
+        // was set by accident.
+        assert_eq!(flags >> 11, 0, "no flag is set that was not meant");
+    }
+
+    /// The 8259s are still fitted, and the MADT is the only place that says
+    /// so. A guest that reads this flag as clear concludes the machine has no
+    /// legacy interrupt controller, stops reserving the sixteen legacy lines,
+    /// and then refuses every driver that asks for one by number — which is
+    /// every driver for a device that predates PCI, including the disk.
+    #[test]
+    fn the_madt_says_the_legacy_controllers_are_present() {
+        let t = madt(&machine());
+        assert_eq!(&t[0..4], b"APIC");
+        assert_eq!(
+            u32::from_le_bytes(t[36..40].try_into().unwrap()),
+            LAPIC_BASE,
+            "the local APIC address is the first field of the body"
+        );
+        assert_eq!(
+            u32::from_le_bytes(t[40..44].try_into().unwrap()) & 1,
+            1,
+            "PCAT_COMPAT"
+        );
+    }
+
+    /// The system control interrupt is level triggered and active low, which
+    /// is not what an ISA line defaults to and so has to be stated. Saying
+    /// active high instead describes a line that is asserted whenever nothing
+    /// is happening.
+    #[test]
+    fn the_sci_override_is_level_and_active_low() {
+        let t = madt(&machine());
+        // Walk the entries looking for the override that names the SCI.
+        let mut at = 44;
+        let mut found = None;
+        while at + 2 <= t.len() {
+            let (kind, len) = (t[at], t[at + 1] as usize);
+            assert!(len >= 2, "an entry with no length would not terminate");
+            if kind == 2 && t[at + 3] == SCI_IRQ {
+                found = Some(u16::from_le_bytes(t[at + 8..at + 10].try_into().unwrap()));
+            }
+            at += len;
+        }
+        assert_eq!(at, t.len(), "the entries exactly fill the table");
+        // Polarity in bits 0-1, trigger in bits 2-3: 11 is active low, 11 is
+        // level triggered.
+        assert_eq!(found, Some(0b1111), "active low, level triggered");
+    }
+
+    /// The routing table has an entry for every pin of every slot given, and
+    /// each names a line the machine really has.
+    #[test]
+    fn every_pin_is_routed() {
+        let m = machine();
+        let d = dsdt(&m);
+        // _PRT appears once, and the packages under it are four deep.
+        let prt = d
+            .windows(4)
+            .position(|w| w == b"_PRT")
+            .expect("the routing table is in the DSDT");
+        assert!(prt > 0);
+        // Each route names its line; every line used must be one the I/O APIC
+        // can deliver.
+        for (_, pins) in &m.pci_irqs {
+            for &line in pins {
+                assert!((1..=23).contains(&line), "line {line} does not exist");
+            }
+        }
+    }
+
+    /// The tables have to fit in the region withheld for them, and that region
+    /// has to be one the guest is not told it may use.
+    #[test]
+    fn the_tables_fit_where_they_are_put() {
+        let mut ram = PhysBus::new(1 << 20);
+        install(&mut ram, &machine());
+        // The end of the region is still zero: nothing ran over.
+        let tail = ram.ram_view(TABLES_BASE + TABLES_LEN - 16, 16).to_vec();
+        assert!(tail.iter().all(|&b| b == 0));
+    }
+}

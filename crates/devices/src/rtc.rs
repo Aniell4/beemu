@@ -313,6 +313,12 @@ impl Pio for Rtc {
 
     fn pio_write(&mut self, port: u16, _len: u8, val: u64) {
         let v = val as u8;
+        if port != 0 && std::env::var_os("BEEMU_RTCTRACE").is_some() {
+            // Which register, and what was put in it. A guest that arms the
+            // periodic interrupt and then waits for it looks, from outside,
+            // exactly like a guest that is waiting for nothing.
+            eprintln!("beemu: rtc write reg {:#04x} = {v:#04x}", self.index);
+        }
         match port {
             0 => {
                 self.nmi_disabled = v & 0x80 != 0;

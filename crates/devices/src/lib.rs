@@ -56,6 +56,11 @@ pub mod ahci;
 /// The sound card: an Intel HD Audio controller with one codec on its link.
 pub mod hda;
 
+/// The registers ACPI's tables name: the timer, the fixed events and the
+/// control that turns the machine off.
+pub mod acpi_pm;
+
+pub use acpi_pm::{AcpiPm, PowerRequest};
 pub use pic::Pic;
 pub use pit::Pit;
 pub use uart::Uart16550;

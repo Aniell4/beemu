@@ -41,7 +41,15 @@ const DEVICE: u32 = 0x2922;
 
 pub const DEFAULT_BAR: u64 = 0xFE90_0000;
 pub const BAR_LEN: u64 = 0x2000;
-pub const DEFAULT_IRQ: u8 = 9;
+/// The line this raises. Not nine, which is the system control interrupt's.
+///
+/// Sharing that one works in the sense that both drivers get called, and it
+/// costs a full ACPI dispatch for every completion the disk reports — a
+/// hundred and forty thousand of them while an image was being written. It
+/// also means a line held by this controller keeps waking the power
+/// management driver, which looks at its own registers, finds nothing, and
+/// hands back. A disk that is busy has no business doing that.
+pub const DEFAULT_IRQ: u8 = 3;
 
 /// Host registers.
 const REG_CAP: u64 = 0x00;
@@ -268,6 +276,25 @@ impl Ahci {
         !self.pending.is_empty()
     }
 
+    /// What the controller is holding, for when a guest has stopped talking
+    /// to it. Outstanding commands mean the controller owes an answer; none
+    /// outstanding with a cause still set means the answer was given and the
+    /// guest never noticed.
+    pub fn debug_state(&self) -> String {
+        let p = &self.ports[0];
+        format!(
+            "ghc={:#x} is={:#x} p0: ci={:#x} is={:#x} ie={:#x} tfd={:#x} cmd={:#x} pending={}",
+            self.ghc,
+            self.is,
+            p.ci,
+            p.is,
+            p.ie,
+            p.tfd,
+            p.cmd,
+            self.pending.len()
+        )
+    }
+
     /// Run the commands whose doorbells have been rung.
     pub fn service(&mut self, bus: &mut dyn Bus) {
         for port in std::mem::take(&mut self.pending) {
@@ -309,16 +336,56 @@ impl Ahci {
         // command, and the address is spread across three registers plus their
         // "expanded" halves, which is how 48-bit addressing was bolted on.
         let command = bus.read8(table + 2);
-        let lba = u64::from(bus.read8(table + 4))
-            | (u64::from(bus.read8(table + 5)) << 8)
-            | (u64::from(bus.read8(table + 6)) << 16)
-            | (u64::from(bus.read8(table + 8)) << 24)
-            | (u64::from(bus.read8(table + 9)) << 32)
-            | (u64::from(bus.read8(table + 10)) << 40);
-        let count = u64::from(bus.read8(table + 12)) | (u64::from(bus.read8(table + 13)) << 8);
-        // A count of zero means the maximum, which for the 48-bit commands is
-        // sixty-five thousand sectors — not "do nothing".
-        let count = if count == 0 { 65536 } else { count };
+
+        // The 48-bit commands and the 28-bit ones read their address and
+        // count from different places, and reading one as the other is not a
+        // near miss.
+        //
+        // A 28-bit command's address stops at twenty-eight bits — the top
+        // four live in the device register — and its count is a single byte
+        // in which zero means two hundred and fifty-six. Read as a 48-bit
+        // command, that byte pair is zero, which means *sixty-five thousand*
+        // sectors: a thirty-two megabyte transfer the controller refuses, so
+        // the driver retries, and is refused again, for ever. Windows
+        // formatting a volume issues exactly these, and sat rewriting the
+        // same four blocks until it was killed.
+        let wide = matches!(
+            command,
+            ATA_READ_DMA_EXT | ATA_WRITE_DMA_EXT | ATA_VERIFY_EXT
+        );
+        let lba = if wide {
+            u64::from(bus.read8(table + 4))
+                | (u64::from(bus.read8(table + 5)) << 8)
+                | (u64::from(bus.read8(table + 6)) << 16)
+                | (u64::from(bus.read8(table + 8)) << 24)
+                | (u64::from(bus.read8(table + 9)) << 32)
+                | (u64::from(bus.read8(table + 10)) << 40)
+        } else {
+            u64::from(bus.read8(table + 4))
+                | (u64::from(bus.read8(table + 5)) << 8)
+                | (u64::from(bus.read8(table + 6)) << 16)
+                | (u64::from(bus.read8(table + 7) & 0x0F) << 24)
+        };
+        let count = if wide {
+            match u64::from(bus.read8(table + 12)) | (u64::from(bus.read8(table + 13)) << 8) {
+                0 => 65536,
+                n => n,
+            }
+        } else {
+            match u64::from(bus.read8(table + 12)) {
+                0 => 256,
+                n => n,
+            }
+        };
+
+        if std::env::var_os("BEEMU_AHCITRACE").is_some() {
+            // Every command, in order. A driver that has stopped making
+            // progress is waiting on one particular command, and which one it
+            // was is not visible from anywhere else.
+            eprintln!(
+                "beemu: ahci p{port} s{slot} cmd {command:#04x} lba {lba} count {count} prdt {prdt_len}"
+            );
+        }
 
         // The scatter-gather list follows the command, at a fixed offset.
         let prdt = table + 0x80;
@@ -503,10 +570,25 @@ impl Ahci {
         }
         self.ports[port].is |= INT_D2H_REGISTER_FIS;
         self.is |= 1 << port;
-        if self.ghc & GHC_INTERRUPT_ENABLE != 0 && self.ports[port].ie & INT_D2H_REGISTER_FIS != 0 {
-            if let Some(pic) = &self.pic {
-                pic.borrow_mut().raise(self.irq);
-            }
+        self.update_irq();
+    }
+
+    /// Drive the interrupt line to match the causes still outstanding.
+    ///
+    /// Held, not pulsed. This is a PCI device on a line it shares — with the
+    /// power-management interrupt, among others — and such a line is level
+    /// triggered: it stays asserted until the device's own status says it has
+    /// been dealt with. A pulse is lost whenever a second completion lands
+    /// before the guest has acknowledged the first, and the guest then waits
+    /// for a completion that already happened.
+    fn update_irq(&mut self) {
+        let asserted = self.ghc & GHC_INTERRUPT_ENABLE != 0
+            && self
+                .ports
+                .iter()
+                .any(|p| p.is & p.ie & INT_D2H_REGISTER_FIS != 0);
+        if let Some(pic) = &self.pic {
+            pic.borrow_mut().set_line(self.irq, asserted);
         }
     }
 
@@ -556,8 +638,14 @@ impl Ahci {
             P_IS => {
                 p.is &= !v;
                 self.is &= !(1 << port);
+                // The line follows the causes: acknowledging the last one is
+                // what releases it.
+                self.update_irq();
             }
-            P_IE => p.ie = v,
+            P_IE => {
+                p.ie = v;
+                self.update_irq();
+            }
             P_CMD => {
                 // The running bits are the controller's answer to the start
                 // bits, not something software sets. A driver waits for them
@@ -669,8 +757,12 @@ impl Mmio for Ahci {
                     return;
                 }
                 self.ghc = v | GHC_AHCI_ENABLE;
+                self.update_irq();
             }
-            REG_IS => self.is &= !v,
+            REG_IS => {
+                self.is &= !v;
+                self.update_irq();
+            }
             _ => {}
         }
     }
@@ -860,6 +952,65 @@ mod tests {
 
         c.mmio_write(port0(P_CI), 4, 1);
         c.service(bus);
+    }
+
+    /// The 28-bit commands count their sectors in one byte, where zero means
+    /// two hundred and fifty-six — not the sixty-five thousand that the same
+    /// zero means for a 48-bit command.
+    ///
+    /// Reading one as the other asks for a thirty-two megabyte transfer, which
+    /// the controller refuses; the driver retries, is refused again, and never
+    /// gets anywhere. Windows formatting a volume issues these, and sat
+    /// rewriting the same four blocks for as long as it was left running.
+    #[test]
+    fn a_twenty_eight_bit_write_counts_its_sectors_in_one_byte() {
+        let mut bus = PhysBus::new(1 << 20);
+        let mut c = controller();
+        for (i, b) in (0..512 * 2).map(|i| (i % 251) as u8).enumerate() {
+            bus.write8(0x50000 + i as u64, b);
+        }
+
+        // Count zero, as a 28-bit command: two hundred and fifty-six sectors.
+        // Only two are actually described, which is what limits the transfer.
+        issue(&mut bus, &mut c, ATA_WRITE_DMA, 40, 0, 0x50000, 512 * 2);
+        assert_eq!(
+            c.mmio_read(port0(P_TFD), 4) as u32 & ATA_ERR,
+            0,
+            "a count of zero is 256 sectors, not a refusal"
+        );
+
+        issue(&mut bus, &mut c, ATA_READ_DMA, 40, 2, 0x60000, 512 * 2);
+        for i in 0..512 * 2u64 {
+            assert_eq!(bus.read8(0x60000 + i), bus.read8(0x50000 + i), "byte {i}");
+        }
+    }
+
+    /// A 28-bit address is twenty-eight bits, and the bytes that carry the
+    /// upper half of a 48-bit one are not part of it. Reading them anyway
+    /// sends the transfer somewhere else entirely.
+    #[test]
+    fn a_twenty_eight_bit_address_ignores_the_expanded_bytes() {
+        let mut bus = PhysBus::new(1 << 20);
+        let mut c = controller();
+
+        bus.write8(0x50000, 0xA5);
+        issue(&mut bus, &mut c, ATA_WRITE_DMA, 5, 1, 0x50000, 512);
+
+        // The same command again, with the bytes only a 48-bit command reads
+        // set to something impossible. It must still land on sector five.
+        bus.write8(0x50000, 0x5A);
+        bus.write8(0x30008, 0xFF);
+        bus.write8(0x30009, 0xFF);
+        bus.write8(0x3000A, 0xFF);
+        c.mmio_write(port0(P_CI), 4, 1);
+        c.service(&mut bus);
+
+        issue(&mut bus, &mut c, ATA_READ_DMA, 5, 1, 0x60000, 512);
+        assert_eq!(
+            bus.read8(0x60000),
+            0x5A,
+            "the second write went to sector five, not past the end of the disk"
+        );
     }
 
     /// The identify block is what a driver sizes the disk from. Reporting a

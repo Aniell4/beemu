@@ -16,6 +16,10 @@ pub mod bios;
 /// machine description the VMM hands it.
 pub mod firmware;
 
+/// The tables that describe the parts of the machine nothing can be asked
+/// about: interrupt routing, the power controls, where the APICs are.
+pub mod acpi;
+
 /// The window, on a thread of its own, so that drawing and executing do not
 /// wait on each other.
 pub mod screen;

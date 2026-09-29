@@ -195,6 +195,22 @@ impl IrqHandle {
     /// The devices that use this model edge-triggered interrupts — a raise is
     /// an event, not a level they later clear — so the line is lowered
     /// immediately, which is what the kernel's controller expects for one.
+    /// Drive a line to a level and leave it there.
+    ///
+    /// A device on a shared, level-triggered line holds it until its own
+    /// status register says it has been serviced. Pulsing such a line loses
+    /// interrupts: the kernel's controller will not redeliver while the
+    /// previous one is unacknowledged, and by the time it is, a pulse is over.
+    pub fn set_level(&self, irq: u32, level: bool) -> io::Result<()> {
+        let l = KvmIrqLevel {
+            irq,
+            level: u32::from(level),
+        };
+        // SAFETY: the request takes a pointer to this structure.
+        unsafe { ioctl(self.0.as_raw_fd(), KVM_IRQ_LINE, &l as *const _ as u64)? };
+        Ok(())
+    }
+
     pub fn pulse(&self, irq: u32) -> io::Result<()> {
         for level in [1u32, 0] {
             let l = KvmIrqLevel { irq, level };
@@ -263,6 +279,25 @@ impl Vm {
                 &cfg as *const _ as u64,
             )?
         };
+        Ok(())
+    }
+
+    /// Route accesses to model-specific registers the kernel has no model of
+    /// out to userspace, instead of the kernel faulting the guest on its own.
+    ///
+    /// The registers involved are the chipset's — power limits, platform
+    /// identification, things only the machine's owner can answer for. The
+    /// kernel's default of refusing them is the wrong default for a machine
+    /// pretending to be real hardware: real firmware-era software reads these
+    /// and expects numbers, not faults.
+    pub fn route_unknown_msrs_to_userspace(&self) -> io::Result<()> {
+        let cap = KvmEnableCap {
+            cap: KVM_CAP_X86_USER_SPACE_MSR as u32,
+            args: [KVM_MSR_EXIT_REASON_UNKNOWN, 0, 0, 0],
+            ..KvmEnableCap::default()
+        };
+        // SAFETY: the request takes a pointer to this structure.
+        unsafe { ioctl(self.fd.as_raw_fd(), KVM_ENABLE_CAP, &cap as *const _ as u64)? };
         Ok(())
     }
 
@@ -458,7 +493,31 @@ impl Vcpu {
             KVM_EXIT_FAIL_ENTRY => Exit::FailEntry,
             KVM_EXIT_INTERNAL_ERROR => Exit::InternalError,
             KVM_EXIT_UNKNOWN => Exit::Unknown,
+            KVM_EXIT_X86_RDMSR => Exit::Rdmsr {
+                index: self.field(u + run::MSR_INDEX),
+            },
+            KVM_EXIT_X86_WRMSR => Exit::Wrmsr {
+                index: self.field(u + run::MSR_INDEX),
+                data: self.field(u + run::MSR_DATA),
+            },
             other => Exit::Other(other),
+        }
+    }
+
+    /// Answer the MSR access the last exit reported.
+    ///
+    /// For a read, `Some(value)` is what the register holds; `None` means the
+    /// register does not exist and the guest gets the fault the hardware
+    /// would give it. Written into the shared page, where the kernel reads it
+    /// on the next entry.
+    pub fn complete_msr(&mut self, value: Option<u64>) {
+        let u = run::UNION;
+        match value {
+            Some(v) => {
+                self.set_field::<u8>(u + run::MSR_ERROR, 0);
+                self.set_field::<u64>(u + run::MSR_DATA, v);
+            }
+            None => self.set_field::<u8>(u + run::MSR_ERROR, 1),
         }
     }
 
@@ -582,6 +641,11 @@ pub enum Exit {
     InternalError,
     /// KVM_EXIT_UNKNOWN: a hardware exit the kernel could not classify.
     Unknown,
+    /// The guest read a model-specific register the kernel has no model of.
+    /// Answer with [`Vcpu::complete_msr`] before re-entering.
+    Rdmsr { index: u32 },
+    /// The same, for a write. The data is what the guest tried to store.
+    Wrmsr { index: u32, data: u64 },
     /// A signal took the CPU back before the guest stopped for a reason of
     /// its own. Nothing happened; the caller may look around and re-enter.
     Interrupted,

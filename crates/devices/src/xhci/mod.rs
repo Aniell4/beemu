@@ -96,6 +96,12 @@ const PORT_RESET_CHANGE: u32 = 1 << 21;
 const PORT_CHANGE_BITS: u32 = PORT_CONNECT_CHANGE | PORT_RESET_CHANGE;
 /// Speed, in bits 13:10. Full speed is what a boot HID device runs at.
 const PORT_SPEED_FULL: u32 = 1 << 10;
+/// The link's state, in bits 8:5.
+const PORT_LINK_STATE: u32 = 0xF << 5;
+/// Polling: a device is on the wire and the port has not been reset yet.
+const PORT_LINK_POLLING: u32 = 7 << 5;
+/// U0: the link is up and the port is usable.
+const PORT_LINK_ACTIVE: u32 = 0 << 5;
 
 /// An endpoint context's state, in the low three bits of its first dword.
 /// A driver reads this before queueing anything and will not touch an
@@ -104,7 +110,18 @@ const EP_STATE_RUNNING: u32 = 1;
 
 /// A port as it looks with a device sitting on it, which is how both of these
 /// start: an integrated keyboard and mouse are not plugged in later.
-const PORT_INITIAL: u32 = PORT_POWER | PORT_CONNECTED | PORT_CONNECT_CHANGE | PORT_SPEED_FULL;
+///
+/// Connected but not yet enabled, and with the link still polling — which is
+/// what a device that has never been reset looks like, and is what makes a
+/// driver reset it. Claiming the link was already up instead described a port
+/// that was active and disabled at the same time: Windows read that, skipped
+/// the reset because there was seemingly nothing to bring up, found the port
+/// disabled when it went to use the device, and unloaded its whole USB stack.
+const PORT_INITIAL: u32 = PORT_POWER
+    | PORT_CONNECTED
+    | PORT_CONNECT_CHANGE
+    | PORT_SPEED_FULL
+    | PORT_LINK_POLLING;
 
 /// What the driver asked for and what it was told, kept under `BEEMU_USBDBG`.
 ///
@@ -151,6 +168,16 @@ struct Endpoint {
     /// a block the driver has already given up on, and it is left holding an
     /// event it cannot account for.
     halted: bool,
+    /// How many bytes the transfer under way has moved so far.
+    ///
+    /// An Event Data block reports this, and it is the one place a driver
+    /// using them can learn how much arrived: the events for the data blocks
+    /// themselves carry what was *left over*, but a driver that asks to be
+    /// told only on its own Event Data block never sees those. Reporting zero
+    /// there says the transfer moved nothing. Windows reads a device
+    /// descriptor, is told nothing came back, tears the endpoint down and
+    /// enumerates the device again — for ever.
+    moved: u32,
 }
 
 /// A device the driver has given a slot to.
@@ -397,7 +424,12 @@ impl Xhci {
                 }
                 kind::ADDRESS_DEVICE => {
                     let id = cmd.slot_id();
-                    let code = self.address_device(bus, id, cmd.parameter & !0xF);
+                    let code = self.address_device(
+                        bus,
+                        id,
+                        cmd.parameter & !0xF,
+                        cmd.block_set_address(),
+                    );
                     self.command_completion(bus, at, code, id);
                 }
                 kind::CONFIGURE_ENDPOINT => {
@@ -451,7 +483,13 @@ impl Xhci {
 
     /// Give a slot an address: take the port out of the input context, and set
     /// its control endpoint's ring up.
-    fn address_device(&mut self, bus: &mut dyn Bus, id: u8, input: u64) -> u8 {
+    fn address_device(
+        &mut self,
+        bus: &mut dyn Bus,
+        id: u8,
+        input: u64,
+        block_set_address: bool,
+    ) -> u8 {
         let Some(Some(slot)) = self.slots.get_mut(id as usize) else {
             return completion::SLOT_NOT_ENABLED;
         };
@@ -473,9 +511,24 @@ impl Xhci {
             reply: None,
             stalled: false,
             halted: false,
+            moved: 0,
         });
 
-        self.publish_context(bus, id, input, 2);
+        // Addressed, and with an address — or left in Default with none, if
+        // the driver asked for the address to be withheld.
+        //
+        // The address is the part that was missing. A driver reads it back out
+        // of the context this publishes to confirm the command took, and a
+        // slot that still reports address zero is one it decides was never
+        // addressed. Windows enumerated the same device for ever on that:
+        // enable the slot, address it, read its descriptor, tear the slot
+        // down, begin again — and the machine never had a mouse.
+        let (state, address) = if block_set_address {
+            (1, 0) // Default
+        } else {
+            (2, id) // Addressed, with the slot's own number for an address
+        };
+        self.publish_context(bus, id, input, state, address);
         completion::SUCCESS
     }
 
@@ -495,7 +548,14 @@ impl Xhci {
     /// refused its own control transfer with `-ENOENT` before it reached the
     /// ring, retried three times, and unplugged it. From outside it looked
     /// exactly like a device that had failed to answer.
-    fn publish_context(&mut self, bus: &mut dyn Bus, id: u8, input: u64, state: u32) {
+    fn publish_context(
+        &mut self,
+        bus: &mut dyn Bus,
+        id: u8,
+        input: u64,
+        state: u32,
+        address: u8,
+    ) {
         let out = self.device_context(bus, id);
         if out == 0 {
             return;
@@ -504,8 +564,14 @@ impl Xhci {
             let v = bus.read32(input + 32 + i * 4);
             bus.write32(out + i * 4, v);
         }
+        // The slot's state is the top five bits of this word and the device's
+        // address is the bottom eight. Both are the controller's to write —
+        // the driver's copy of them is whatever it wrote in, which is nothing.
         let s = bus.read32(out + 12);
-        bus.write32(out + 12, (s & 0x1FFF_FFFF) | (state << 27));
+        bus.write32(
+            out + 12,
+            (s & 0x00FF_FF00) | (state << 27) | u32::from(address),
+        );
 
         // Every endpoint this controller has set up is Running, in the low
         // three bits of its context's first dword.
@@ -556,9 +622,12 @@ impl Xhci {
                 reply: None,
                 stalled: false,
                 halted: false,
+                moved: 0,
             });
         }
-        self.publish_context(bus, id, input, 3);
+        // Configured. The address it was given when it was addressed stays
+        // what it is; the slot's own number is what that was.
+        self.publish_context(bus, id, input, 3, id);
         completion::SUCCESS
     }
 
@@ -619,6 +688,8 @@ impl Xhci {
                     if let Some(ep) = self.endpoint(id, 1) {
                         ep.stalled = answer.is_none();
                         ep.reply = answer;
+                        // A new transfer has moved nothing yet.
+                        ep.moved = 0;
                     }
                     if t.interrupt_on_completion() {
                         self.transfer_event(bus, at, completion::SUCCESS, id, 1, 0);
@@ -641,6 +712,7 @@ impl Xhci {
                     if n > 0 {
                         bus.write_bytes(t.parameter, &data[..n]);
                     }
+                    ep.moved += n as u32;
                     // What the device did not fill is reported as left over,
                     // which is how a host learns a descriptor was shorter than
                     // the room it offered.
@@ -660,6 +732,7 @@ impl Xhci {
                 kind::STATUS_STAGE => {
                     let Some(ep) = self.endpoint(id, 1) else { return };
                     let stalled = std::mem::replace(&mut ep.stalled, false);
+                    trace(|| format!("status stalled={stalled} ioc={}", t.interrupt_on_completion()));
                     if stalled {
                         ep.halted = true;
                     }
@@ -679,6 +752,39 @@ impl Xhci {
                         return;
                     }
                 }
+                // A block that carries no data and exists to produce an
+                // event. What comes back is the parameter the driver put in
+                // it, not the address of the block — that is the whole point:
+                // the driver chooses what it will be told.
+                kind::EVENT_DATA => {
+                    // Here the length field means the opposite of what it
+                    // means everywhere else on this ring: how much the
+                    // transfer *moved*, not how much of the room offered went
+                    // unused. A driver that asks to be told only here has no
+                    // other way to find out.
+                    let moved = self.endpoint(id, 1).map_or(0, |ep| ep.moved);
+                    // Counted from here on for whatever comes next: the block
+                    // after the status stage moved nothing and must say so.
+                    if let Some(ep) = self.endpoint(id, 1) {
+                        ep.moved = 0;
+                    }
+                    trace(|| {
+                        format!(
+                            "event data ioc={} moved={moved}",
+                            t.interrupt_on_completion()
+                        )
+                    });
+                    if t.interrupt_on_completion() {
+                        self.transfer_event(
+                            bus,
+                            t.parameter,
+                            completion::SUCCESS,
+                            id,
+                            1,
+                            moved,
+                        );
+                    }
+                }
                 kind::LINK => {}
                 _ => self.transfer_event(bus, at, completion::TRB_ERROR, id, 1, 0),
             }
@@ -689,25 +795,61 @@ impl Xhci {
     /// driver has offered somewhere to put it.
     fn run_interrupt(&mut self, bus: &mut dyn Bus, id: u8, dci: usize, port: usize) {
         for _ in 0..32 {
-            if !self.devices[port].has_report() {
+            // Where the ring stood before this entry was taken.
+            //
+            // A buffer taken when the device has nothing to say has to be
+            // given back rather than kept: kept, it is a buffer the driver
+            // still believes is queued, and the next report has nowhere to
+            // go. Following an event block past it, on the other hand, is
+            // necessary — the block after a report is what tells the driver
+            // the report arrived, and gating the whole loop on there being
+            // another report to deliver meant it was never reached. The
+            // mouse moved, the bytes landed in the driver's buffer, and
+            // nothing ever said so.
+            let Some(mark) = self
+                .endpoint(id, dci)
+                .map(|ep| (ep.ring.dequeue, ep.ring.cycle))
+            else {
                 return;
-            }
-            // Look for a buffer before taking the report. A report taken with
-            // nowhere to put it is one nobody ever sees, and a keystroke lost
-            // that way is lost for good.
+            };
             let Some((t, at)) = self.endpoint(id, dci).and_then(|ep| ep.ring.pop(bus, 64)) else {
                 return;
             };
-            if t.kind() == kind::LINK {
+
+            // An event block moves no data; it reports what the driver put in
+            // it, and how much the transfer before it moved.
+            if t.kind() == kind::EVENT_DATA {
+                let moved = self.endpoint(id, dci).map_or(0, |ep| ep.moved);
+                if let Some(ep) = self.endpoint(id, dci) {
+                    ep.moved = 0;
+                }
+                if t.interrupt_on_completion() {
+                    self.transfer_event(
+                        bus,
+                        t.parameter,
+                        completion::SUCCESS,
+                        id,
+                        dci as u8,
+                        moved,
+                    );
+                }
                 continue;
             }
+
             let Some(report) = self.devices[port].take_report() else {
+                if let Some(ep) = self.endpoint(id, dci) {
+                    ep.ring.dequeue = mark.0;
+                    ep.ring.cycle = mark.1;
+                }
                 return;
             };
             let want = t.transfer_length() as usize;
             let n = report.len().min(want);
             if n > 0 {
                 bus.write_bytes(t.parameter, &report[..n]);
+            }
+            if let Some(ep) = self.endpoint(id, dci) {
+                ep.moved += n as u32;
             }
             let left = (want - n) as u32;
             if t.interrupt_on_completion() || (left > 0 && t.interrupt_on_short()) {
@@ -848,7 +990,13 @@ impl Xhci {
         // completes at once here — there is no wire to settle — and leaves the
         // port enabled with the change flagged for the driver to acknowledge.
         if v & PORT_RESET != 0 {
-            self.portsc[port] = (cur & !PORT_RESET) | PORT_ENABLED | PORT_RESET_CHANGE;
+            // The reset finishes here — there is no wire to settle — and what
+            // it leaves behind is an enabled port with its link up, which is
+            // the state a driver checks before it will use the device.
+            self.portsc[port] = (cur & !PORT_RESET & !PORT_LINK_STATE)
+                | PORT_ENABLED
+                | PORT_LINK_ACTIVE
+                | PORT_RESET_CHANGE;
             self.usbsts |= STS_PORT_CHANGE;
             // The driver waits to be told the reset finished before it will go
             // on to address the device.
@@ -1231,6 +1379,56 @@ mod tests {
         assert_eq!(ev.parameter, 0xB000, "pointing at the command it answers");
     }
 
+    /// Addressing a device gives it an address, and publishes it where the
+    /// driver looks for it.
+    ///
+    /// The driver reads this back to confirm the command took effect. A slot
+    /// still reporting address zero is one it decides was never addressed, so
+    /// it tears the slot down and starts again — for ever, in Windows' case,
+    /// with the device enumerating and disappearing and never becoming usable.
+    #[test]
+    fn addressing_a_device_publishes_its_address() {
+        let mut bus = PhysBus::new(1 << 20);
+        let mut c = started(&mut bus);
+        addressed(&mut bus, &mut c, 1);
+
+        // The device context the driver reads: state in the top five bits of
+        // the slot context's fourth word, address in the bottom eight.
+        let slot_ctx = bus.read32(0xE000 + 12);
+        assert_eq!(slot_ctx >> 27, 2, "Addressed");
+        assert_eq!(slot_ctx & 0xFF, 1, "and with the address it was given");
+    }
+
+    /// A driver may ask for the slot to be set up *without* addressing the
+    /// device, so it can read the descriptor at address zero first. Both
+    /// halves of that have to be honoured, or the second command looks like a
+    /// repeat of the first.
+    #[test]
+    fn blocking_the_address_leaves_the_device_unaddressed() {
+        let mut bus = PhysBus::new(1 << 20);
+        let mut c = started(&mut bus);
+        put_command(&mut bus, 0xB000, kind::ENABLE_SLOT, 0, 0);
+        c.doorbell(&mut bus, 0, 0);
+        bus.write32(0xC000 + 32 + 4, 1 << 16);
+        bus.write32(0xC000 + 64 + 8, 0xD000 | 1);
+        bus.write32(0xA000 + 8, 0xE000);
+
+        let mut t = Trb {
+            parameter: 0xC000,
+            ..Default::default()
+        };
+        t.set_kind(kind::ADDRESS_DEVICE);
+        t.set_slot_id(1);
+        t.control |= 1 << 9; // block the set-address
+        t.set_cycle(true);
+        t.write(&mut bus, 0xB010);
+        c.doorbell(&mut bus, 0, 0);
+
+        let slot_ctx = bus.read32(0xE000 + 12);
+        assert_eq!(slot_ctx >> 27, 1, "Default, not Addressed");
+        assert_eq!(slot_ctx & 0xFF, 0, "and with no address yet");
+    }
+
     /// Slots run out, and the driver is told so rather than given one that
     /// does not exist.
     #[test]
@@ -1334,6 +1532,62 @@ mod tests {
         bus.read_bytes(0x12000, &mut got);
         assert_eq!(got[0], 0x02, "the modifier survived the wait");
         assert_eq!(got[2], 0x04, "and the key");
+    }
+
+    /// An event block after a report says the report arrived, and says how
+    /// big it was.
+    ///
+    /// Both halves of that were wrong. The block was never reached, because
+    /// the endpoint only ran while the device still had something to say —
+    /// so the bytes landed in the driver's buffer and nothing told it. And
+    /// the length it carries is what the transfer *moved*, the opposite of
+    /// the leftover count every other block on the ring reports; zero there
+    /// says a report of no bytes arrived.
+    #[test]
+    fn an_event_block_after_a_report_carries_its_length() {
+        let mut bus = PhysBus::new(1 << 20);
+        let mut c = started(&mut bus);
+        addressed(&mut bus, &mut c, 1);
+
+        bus.write32(0xC000 + 4, 1 << 3);
+        bus.write32(0xC000 + 32 + 3 * 32 + 8, 0x11000 | 1);
+        put_command(&mut bus, 0xB020, kind::CONFIGURE_ENDPOINT, 1, 0xC000);
+        c.doorbell(&mut bus, 0, 0);
+
+        // A buffer, then the block the driver wants to be told on.
+        let mut n = Trb {
+            parameter: 0x12000,
+            ..Default::default()
+        };
+        n.set_kind(kind::NORMAL);
+        n.set_transfer_length(8);
+        n.set_cycle(true);
+        n.write(&mut bus, 0x11000);
+        let mut e = Trb {
+            parameter: 0xDEAD_BEEF,
+            ..Default::default()
+        };
+        e.set_kind(kind::EVENT_DATA);
+        e.set_cycle(true);
+        e.control |= 1 << 5; // interrupt on completion
+        e.write(&mut bus, 0x11010);
+
+        let from = c.events.index;
+        c.keyboard().push_keyboard(0x02, &[0x04]);
+        c.poll(&mut bus);
+
+        let mut got = [0u8; 8];
+        bus.read_bytes(0x12000, &mut got);
+        assert_eq!(got[2], 0x04, "the key reached the buffer");
+
+        // Polling also announces the ports, so the event wanted is somewhere
+        // among what was produced rather than first.
+        let ev = (from..c.events.index)
+            .map(|i| Trb::read(&bus, 0x9000 + u64::from(i) * TRB_SIZE))
+            .find(|t| t.parameter == 0xDEAD_BEEF)
+            .expect("the driver's own tag came back on an event");
+        assert_eq!(ev.status >> 24, u32::from(completion::SUCCESS));
+        assert_eq!(ev.status & 0xFF_FFFF, 8, "eight bytes moved, not zero");
     }
 
     /// A transfer that succeeded is reported only when software asked to hear

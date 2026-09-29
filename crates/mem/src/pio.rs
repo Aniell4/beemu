@@ -8,6 +8,7 @@
 //! read).
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 /// Low-level port-I/O target. Devices implement this and register themselves
@@ -60,6 +61,14 @@ pub struct PioBusImpl {
     /// path the machine has — a scan of the region list per access showed up
     /// as real time spent reading a disc.
     by_port: Box<[u16; 0x10000]>,
+    /// A record of what the guest has touched, when one was asked for.
+    ///
+    /// Behind a `RefCell` because the dispatch that would fill it holds only a
+    /// shared borrow, and behind an `Option` because this sits on the hottest
+    /// path the machine has — a disc read moves a sector two bytes at a time
+    /// through here — and a machine that is not being investigated should pay
+    /// a null check and nothing more.
+    log: Option<RefCell<PortLog>>,
 }
 
 /// Marker for a port with nothing registered.
@@ -70,6 +79,7 @@ impl PioBusImpl {
         Self {
             regions: Vec::new(),
             by_port: vec![NO_REGION; 0x10000].into_boxed_slice().try_into().unwrap(),
+            log: None,
         }
     }
 
@@ -106,11 +116,68 @@ impl PioBusImpl {
     }
 
     fn find(&self, port: u16) -> Option<&PioRegion> {
+        self.note(port);
         match self.by_port[port as usize] {
             NO_REGION => None,
             idx => Some(&self.regions[idx as usize]),
         }
     }
+
+    /// Record an access, if anyone asked for a record.
+    ///
+    /// A guest that has stopped making progress usually stopped waiting for a
+    /// device, and the last few ports it touched name which one. There is no
+    /// way to see that from inside a guest that has already given up, and from
+    /// out here every access looks the same as every other unless they are
+    /// counted.
+    fn note(&self, port: u16) {
+        if let Some(log) = &self.log {
+            let mut log = log.borrow_mut();
+            *log.counts.entry(port).or_insert(0) += 1;
+            let n = log.total;
+            log.recent[n % RECENT] = port;
+            log.total += 1;
+        }
+    }
+
+    /// Begin counting port accesses.
+    pub fn trace(&mut self) {
+        self.log = Some(RefCell::new(PortLog {
+            counts: BTreeMap::new(),
+            recent: [0; RECENT],
+            total: 0,
+        }));
+    }
+
+    /// What has been touched: the busiest ports, and the last few in order.
+    pub fn traced(&self) -> Option<PortTrace> {
+        let log = self.log.as_ref()?.borrow();
+        let mut counts: Vec<(u16, u64)> = log.counts.iter().map(|(&p, &c)| (p, c)).collect();
+        counts.sort_by_key(|&(_, c)| std::cmp::Reverse(c));
+        let shown = RECENT.min(log.total);
+        let recent = (0..shown)
+            .map(|i| log.recent[(log.total - shown + i) % RECENT])
+            .collect();
+        Some(PortTrace { counts, recent })
+    }
+}
+
+/// What the guest has been touching.
+pub struct PortTrace {
+    /// Every port that has been accessed and how often, busiest first.
+    pub counts: Vec<(u16, u64)>,
+    /// The most recent accesses, oldest first.
+    pub recent: Vec<u16>,
+}
+
+/// How many of the most recent accesses to keep.
+const RECENT: usize = 48;
+
+/// A record of what the guest has been touching.
+struct PortLog {
+    counts: BTreeMap<u16, u64>,
+    recent: [u16; RECENT],
+    total: usize,
 }
 
 impl Default for PioBusImpl {

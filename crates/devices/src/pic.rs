@@ -32,7 +32,7 @@ pub const ICW4_8086: u8 = 0x01;
 pub struct Pic {
     /// Where a raised line goes when this model is not the live controller.
     /// See [`Pic::set_line_sink`].
-    line_sink: Option<Box<dyn Fn(u8)>>,
+    line_sink: Option<Box<dyn Fn(u8, bool)>>,
     /// Interrupt Request Register: bits set by devices calling `raise`.
     pub(crate) irr: u8,
     /// In-Service Register: bits set when an IRQ is acknowledged.
@@ -101,8 +101,42 @@ impl Pic {
     /// and never reach this model at all. A device that raises a line still
     /// calls `raise`, so that is where the forwarding belongs — the devices
     /// themselves stay unaware of which controller is live.
-    pub fn set_line_sink(&mut self, sink: Box<dyn Fn(u8)>) {
+    pub fn set_line_sink(&mut self, sink: Box<dyn Fn(u8, bool)>) {
         self.line_sink = Some(sink);
+    }
+
+    /// Drive a line to a level and leave it there.
+    ///
+    /// This is what a device on a shared, level-triggered line does: it holds
+    /// the line until its own status register says it has been dealt with.
+    /// Pulsing instead loses interrupts under load — a second completion
+    /// arriving before the first has been acknowledged finds the controller
+    /// still holding the previous one, and by the time the acknowledgement
+    /// comes the pulse is long over, so nothing is redelivered. The guest
+    /// waits for a completion that already happened. Windows applying an
+    /// image stopped dead after three gigabytes on exactly that.
+    pub fn set_line(&mut self, irq: u8, level: bool) {
+        if let Some(sink) = &self.line_sink {
+            sink(irq, level);
+            return;
+        }
+        if !level {
+            self.lower(irq);
+            return;
+        }
+        self.raise(irq);
+    }
+
+    /// Clear a line this model is holding.
+    fn lower(&mut self, irq: u8) {
+        if (8..16).contains(&irq) {
+            self.slave_irr &= !(1 << (irq - 8));
+            if self.slave_irr == 0 {
+                self.irr &= !(1 << CASCADE_IRQ);
+            }
+        } else if irq < 8 {
+            self.irr &= !(1 << irq);
+        }
     }
 
     /// Signal an IRQ (set the corresponding IRR bit). Called by devices.
@@ -111,7 +145,11 @@ impl Pic {
     /// cascade input, so raising one of them also asserts IRQ 2.
     pub fn raise(&mut self, irq: u8) {
         if let Some(sink) = &self.line_sink {
-            sink(irq);
+            // An edge: asserted and released, which is what a device that
+            // signals once and forgets is doing. Devices on a shared,
+            // level-triggered line use `set_line` instead and hold it.
+            sink(irq, true);
+            sink(irq, false);
             return;
         }
         if (8..16).contains(&irq) {

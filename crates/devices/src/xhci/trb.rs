@@ -98,6 +98,17 @@ impl Trb {
         ((self.control >> 16) & 0x1F) as u8
     }
 
+    /// Block Set Address Request: set up the slot but do not give the device
+    /// an address yet.
+    ///
+    /// A host uses this to read the device descriptor while the device is
+    /// still at address zero, then addresses it for real with a second
+    /// command. The two have to be told apart, because what the driver checks
+    /// afterwards is the address in the context this controller publishes.
+    pub fn block_set_address(&self) -> bool {
+        self.control & (1 << 9) != 0
+    }
+
     pub fn set_endpoint_id(&mut self, ep: u8) {
         self.control = (self.control & !(0x1F << 16)) | (u32::from(ep & 0x1F) << 16);
     }
@@ -149,6 +160,16 @@ pub mod kind {
     pub const DATA_STAGE: u8 = 3;
     pub const STATUS_STAGE: u8 = 4;
     pub const LINK: u8 = 6;
+    /// A block that produces an event and moves no data.
+    ///
+    /// A driver puts one at the end of a transfer and asks for the interrupt
+    /// there rather than on the last stage, so that the event it gets back
+    /// carries a value of its own choosing instead of an address on the ring.
+    /// Windows does this for every control transfer, which means a controller
+    /// that does not implement it completes nothing: the transfer finishes,
+    /// the driver is never told, and it eventually tears the device down and
+    /// starts again.
+    pub const EVENT_DATA: u8 = 7;
 
     // Command ring.
     pub const ENABLE_SLOT: u8 = 9;

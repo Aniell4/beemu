@@ -95,6 +95,10 @@ const ASC_INVALID_COMMAND: u8 = 0x20;
 const ASC_LBA_OUT_OF_RANGE: u8 = 0x21;
 /// Additional sense code: invalid field in the command descriptor block.
 const ASC_INVALID_FIELD_IN_CDB: u8 = 0x24;
+/// Sense key: the medium could not be read.
+const SENSE_MEDIUM_ERROR: u8 = 0x03;
+/// Additional sense code: unrecovered read error.
+const ASC_UNRECOVERED_READ: u8 = 0x11;
 
 /// Mode page 0x2A: CD/DVD capabilities and mechanical status.
 const MODE_PAGE_CD_CAPABILITIES: u8 = 0x2A;
@@ -217,13 +221,19 @@ pub struct IdeController {
     xfer_pos: usize,
     /// Whether this is a disk or an optical drive.
     medium: Medium,
-    /// ATAPI: the SCSI response not yet staged into a data block.
+    /// ATAPI: the SCSI response being handed over a block at a time.
     packet_rest: Vec<u8>,
+    /// How far through `packet_rest` the host has been given.
+    packet_pos: usize,
     /// ATAPI: the host's byte-count limit for one data block, from the
     /// cylinder registers of the PACKET command.
     byte_limit: u16,
     /// ATAPI: sense data for the next REQUEST SENSE.
     sense: (u8, u8, u8),
+    /// Whether to report every optical read. A guest that stops booting
+    /// stopped after some particular read, and which one it was is not
+    /// visible from inside the guest once the loader has given up.
+    trace: bool,
     /// Direction of the transfer in progress, if any.
     transfer: Transfer,
     /// Sectors still to move, counting the one in the buffer.
@@ -272,8 +282,10 @@ impl IdeController {
             xfer_pos: 0,
             medium: Medium::Disk,
             packet_rest: Vec::new(),
+            packet_pos: 0,
             byte_limit: 0,
             sense: (SENSE_NONE, 0, 0),
+            trace: std::env::var_os("BEEMU_CDTRACE").is_some(),
             transfer: Transfer::Idle,
             sectors_left: 0,
             xfer_lba: 0,
@@ -380,6 +392,7 @@ impl IdeController {
         self.xfer.clear();
         self.xfer_pos = 0;
         self.packet_rest.clear();
+        self.packet_pos = 0;
     }
 
     /// Finish a command that moved no data.
@@ -475,6 +488,7 @@ impl IdeController {
         self.xfer.clear();
         self.xfer_pos = 0;
         self.packet_rest.clear();
+        self.packet_pos = 0;
         // A reset leaves device 0 selected.
         self.device_reg &= !DEV_SELECT;
     }
@@ -628,6 +642,7 @@ impl IdeController {
     fn packet_error(&mut self, key: u8, asc: u8) {
         self.sense = (key, asc, 0);
         self.packet_rest.clear();
+        self.packet_pos = 0;
         self.status = STS_DRDY | STS_DSC | STS_ERR;
         // The error register carries the sense key in its high nibble.
         self.error = key << 4;
@@ -654,10 +669,18 @@ impl IdeController {
             return;
         }
         self.packet_rest = data;
+        self.packet_pos = 0;
         self.next_packet_block();
     }
 
     /// Stage the next chunk of a packet response.
+    ///
+    /// The response is walked with a cursor rather than being cut up. Cutting
+    /// it up is the obvious way to write this and it is quadratic: every block
+    /// handed over allocated a fresh copy of everything still to come, so a
+    /// single sixty-kilobyte read churned a megabyte of allocation, and
+    /// reading a DVD-sized image churned gigabytes. The guest saw a working
+    /// disc the whole time; the machine was killed for running out of memory.
     fn next_packet_block(&mut self) {
         // A zero limit means "no limit given"; 64 KB is the most a single
         // block can describe anyway.
@@ -665,21 +688,32 @@ impl IdeController {
             0 => 0xFFFE,
             n => n & !1,
         } as usize;
-        let take = self.packet_rest.len().min(limit);
-        let rest = self.packet_rest.split_off(take);
-        let block = std::mem::replace(&mut self.packet_rest, rest);
-        let len = block.len();
-        self.stage_to_host(block);
-        self.set_phase(IR_IO, len);
+        let take = (self.packet_rest.len() - self.packet_pos).min(limit);
+        let from = self.packet_pos;
+        self.packet_pos += take;
+
+        // Reuse the staging buffer's allocation rather than handing over a
+        // new one: this runs once per block for the whole length of a disc.
+        self.xfer.clear();
+        self.xfer.extend_from_slice(&self.packet_rest[from..from + take]);
+        self.xfer_pos = 0;
+        self.transfer = Transfer::ToHost;
+        self.status = STS_DRDY | STS_DSC | STS_DRQ;
+
+        self.set_phase(IR_IO, take);
         self.raise_irq();
     }
 
     /// A packet data block has been drained.
     fn finish_packet_block(&mut self) {
-        if !self.packet_rest.is_empty() {
+        if self.packet_pos < self.packet_rest.len() {
             self.next_packet_block();
             return;
         }
+        // Nothing more to hand over: let the response go rather than holding
+        // its buffer until the next command happens to replace it.
+        self.packet_rest = Vec::new();
+        self.packet_pos = 0;
         self.complete();
         self.set_phase(IR_CD | IR_IO, 0);
         self.raise_irq();
@@ -747,6 +781,14 @@ impl IdeController {
                 };
                 let end = lba.saturating_add(count);
                 if end > self.cd_blocks() as usize {
+                    // Worth saying out loud rather than only in the sense
+                    // data: a guest that asks past the end has been told a
+                    // wrong size somewhere, and it will report the refusal as
+                    // a missing file rather than as the bad geometry it is.
+                    eprintln!(
+                        "beemu: atapi read past the end — lba {lba} + {count} of {}",
+                        self.cd_blocks()
+                    );
                     self.packet_error(SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE);
                     return;
                 }
@@ -755,7 +797,18 @@ impl IdeController {
                 let per_block = (CD_BLOCK_SIZE / SECTOR_SIZE) as u64;
                 let len = count * CD_BLOCK_SIZE;
                 let mut data = vec![0u8; len];
-                let _ = self.disk.read(lba as u64 * per_block, &mut data);
+                // A read the host could not serve must not be handed over as
+                // the zeroes the buffer already holds: a guest cannot tell
+                // that from a file full of zeroes, and goes looking for the
+                // fault everywhere except here.
+                if let Err(e) = self.disk.read(lba as u64 * per_block, &mut data) {
+                    eprintln!("beemu: atapi read of lba {lba} +{count} failed: {e}");
+                    self.packet_error(SENSE_MEDIUM_ERROR, ASC_UNRECOVERED_READ);
+                    return;
+                }
+                if self.trace {
+                    eprintln!("beemu: atapi read lba {lba} +{count}");
+                }
                 self.packet_data(data, len);
             }
             SCSI_READ_TOC => {
@@ -1215,6 +1268,7 @@ impl Device for IdeController {
         self.xfer.clear();
         self.xfer_pos = 0;
         self.packet_rest.clear();
+        self.packet_pos = 0;
         self.sense = (SENSE_NONE, 0, 0);
         self.transfer = Transfer::Idle;
         self.sectors_left = 0;
@@ -1506,6 +1560,32 @@ mod tests {
             "command complete"
         );
         out
+    }
+
+    /// A read larger than one data block comes back whole, in order, however
+    /// many blocks the byte-count limit breaks it into.
+    ///
+    /// The cheap way to write the drive side of this is to cut the response
+    /// up as it goes, which costs a copy of everything still to come for
+    /// every block handed over. It works — this test passed against that
+    /// version too — and it is quadratic: reading a DVD-sized image that way
+    /// churned gigabytes and the machine was killed for running out of
+    /// memory, hours into a boot that looked healthy from the guest.
+    #[test]
+    fn a_multi_block_read_arrives_whole_and_in_order() {
+        let img = make_iso();
+        let mut ide = IdeController::cdrom(img.clone());
+        // Four blocks at once, handed over 2 KiB at a time: four data blocks.
+        let cdb = [SCSI_READ_10, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0];
+        let out = atapi_packet(&mut ide, &cdb, CD_BLOCK_SIZE as u16);
+        assert_eq!(out.len(), CD_BLOCK_SIZE * 4);
+        assert_eq!(out, img, "every block, in the order they were asked for");
+
+        // And again with an odd limit, so the blocks do not line up with the
+        // sectors: the cursor has to survive a partial block.
+        let mut ide = IdeController::cdrom(img.clone());
+        let out = atapi_packet(&mut ide, &cdb, 512);
+        assert_eq!(out, img, "the same bytes, cut differently");
     }
 
     fn make_iso() -> Vec<u8> {
