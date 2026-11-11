@@ -52,6 +52,15 @@ pub trait Bus {
     fn read_bytes(&self, addr: u64, dst: &mut [u8]);
     fn write_bytes(&mut self, addr: u64, src: &[u8]);
 
+    /// Move the device window that starts at `from` so that it starts at
+    /// `to`, keeping its length and its device.
+    ///
+    /// A PCI device's window is wherever software last told it to be, and an
+    /// operating system is entitled to tell it: Windows rebalances a bus and
+    /// moves cards whose firmware addresses it does not like. A bus with no
+    /// windows to move — a test's mock — has nothing to do.
+    fn move_mmio(&mut self, _from: u64, _to: u64) {}
+
     /// The host address of guest physical zero, and the half-open range of
     /// guest physical addresses that may be reached through it directly.
     ///
@@ -433,6 +442,15 @@ impl Bus for PhysBus {
         }
         for (i, b) in src.iter().enumerate() {
             self.write8(addr + i as u64, *b);
+        }
+    }
+
+    fn move_mmio(&mut self, from: u64, to: u64) {
+        if let Some(r) = self.mmio.iter_mut().find(|r| r.base == from) {
+            r.base = to;
+            // The pure-RAM window is bounded by the lowest device above the
+            // first megabyte, which may just have changed.
+            self.recompute_fast_ram();
         }
     }
 

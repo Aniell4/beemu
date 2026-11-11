@@ -33,6 +33,14 @@ const VENDOR_INTEL: u32 = 0x8086;
 const DEVICE_82574L: u32 = 0x10D3;
 const CLASS_ETHERNET: u32 = 0x0200_0000; // class 02, subclass 00, prog-if 00
 
+/// The status bit that says the capability pointer leads somewhere.
+const STATUS_CAP_LIST: u32 = 1 << 4;
+/// Where the pointer is, and where the two capabilities sit — the offsets the
+/// real card uses for them.
+const CAP_POINTER: usize = 0x34;
+const CAP_PM: usize = 0xC8;
+const CAP_EXPRESS: usize = 0xE0;
+
 /// The register window. The real card asks for 128 KB.
 pub const BAR_LEN: u64 = 128 * 1024;
 
@@ -195,6 +203,9 @@ pub struct E1000 {
     config: [u32; 64],
     /// Where the register window is mapped, once the BIOS has assigned it.
     pub bar_addr: u64,
+    /// Where the bus currently has the window, which lags `bar_addr` between
+    /// software writing a new address and the machine acting on it.
+    mapped_at: u64,
     /// Whether software is currently sizing the window rather than reading
     /// back its address.
     sizing: bool,
@@ -312,11 +323,9 @@ impl E1000 {
     pub fn new(bdf: u32, mac: [u8; 6], tap: Option<Tap>) -> Self {
         let mut config = [0u32; 64];
         config[0] = VENDOR_INTEL | (DEVICE_82574L << 16);
-        // Status and command. The capability-list bit is deliberately *not*
-        // set: this card has no capability pointer, and claiming a list that
-        // is not there sends a driver looking for MSI-X, then MSI, then
-        // finding neither.
-        config[1] = 0;
+        // Status and command, with the bit that says a capability list
+        // follows. The list is short — see below — but it has to exist.
+        config[1] = STATUS_CAP_LIST << 16;
         config[2] = CLASS_ETHERNET; // revision 0
         config[3] = 0x0000_0000;
         // BAR0: 32-bit memory, not prefetchable. The size is discovered by
@@ -334,6 +343,30 @@ impl E1000 {
         // fall back to.
         config[15] = (1 << 8) | DEFAULT_IRQ as u32;
 
+        // The capabilities: power management, then PCI Express.
+        //
+        // The second is what the card *is*: an 82574L is an Express endpoint,
+        // and one with no such capability is a part that does not exist. An
+        // operating system reads this to decide what kind of device it is
+        // talking to before any driver has mapped a register.
+        //
+        // The real part also lists MSI and MSI-X. Those are left out on
+        // purpose until there is a mechanism behind them: a driver that sees
+        // them uses them, and an interrupt signalled into a table nothing
+        // reads is an adapter that starts and then never hears a thing. With
+        // neither listed, every driver falls back to the pin, which works.
+        config[CAP_POINTER / 4] = CAP_PM as u32;
+        // Version 2, device-specific initialisation, and able to signal a
+        // wake from D0, D3hot and D3cold — what the real card says.
+        config[CAP_PM / 4] = 0x01 | ((CAP_EXPRESS as u32) << 8) | (0xC822 << 16);
+        config[CAP_PM / 4 + 1] = 0; // control and status: D0
+        // Version 1, an endpoint.
+        config[CAP_EXPRESS / 4] = 0x10 | (0x0001 << 16);
+        config[CAP_EXPRESS / 4 + 1] = 0x0000_8000; // role-based error reporting
+        config[CAP_EXPRESS / 4 + 2] = 0x2810; // device control, as it resets
+        config[CAP_EXPRESS / 4 + 3] = 0x0000_0011; // one lane at 2.5 GT/s
+        config[CAP_EXPRESS / 4 + 4] = 0x1011 << 16; // and trained at that
+
         Self {
             bdf,
             config,
@@ -342,6 +375,7 @@ impl E1000 {
             // windows the way a full BIOS does, and an operating system that
             // finds a card with no window generally leaves it alone.
             bar_addr: DEFAULT_BAR,
+            mapped_at: DEFAULT_BAR,
             sizing: false,
             ctrl: 0,
             icr: std::cell::Cell::new(0),
@@ -422,8 +456,22 @@ impl E1000 {
             return;
         }
         self.icr.set(icr | ICR_INT_ASSERTED);
+        self.update_line();
+    }
+
+    /// Hold the interrupt line at what the registers say it should be:
+    /// asserted for as long as a cause the driver has unmasked is pending.
+    ///
+    /// A level, not a pulse. A pulse is gone by the time the controller is
+    /// ready to hear another, so a frame arriving while the driver is still
+    /// inside its handler for the last one raises nothing — the cause sits in
+    /// the register, the line is low, and no interrupt ever comes for it or
+    /// for anything after it. Windows received sixty-four frames, answered a
+    /// ping to the host, and then never took another frame off the ring.
+    fn update_line(&self) {
         if let Some(p) = &self.pic {
-            p.borrow_mut().raise(self.irq);
+            p.borrow_mut()
+                .set_line(self.irq, self.icr.get() & self.ims != 0);
         }
     }
 
@@ -685,6 +733,7 @@ impl E1000 {
     fn reset(&mut self) {
         self.icr.set(0);
         self.ims = 0;
+        self.update_line();
         self.rctl = 0;
         self.tctl = 0;
         self.rdh = 0;
@@ -783,14 +832,34 @@ impl PciDevice for E1000 {
                 // Sizing: all ones asks how large the window is, and the
                 // answer is the size mask with the low bits describing it.
                 //
-                // Anything else is refused. The window is registered with the
-                // bus at a fixed address before the guest starts, and this
-                // model cannot move it afterwards — so accepting a new
-                // address would leave the driver reading somewhere nothing
-                // answers, every register zero, and the PHY apparently
-                // absent. Reporting the address unchanged is what a card with
-                // a fixed window does.
+                // Anything else is an address, and the window goes there.
+                // Refusing — keeping the firmware's address whatever was
+                // written — looks harmless and is not: Windows moves this
+                // card when it rebalances the bus, hands the driver the new
+                // address as its resource, and the driver looks for the
+                // resource that matches what the register says. With the
+                // register still reading the old address nothing matched, it
+                // mapped nothing, and the adapter failed to start with a
+                // message about map registers and not one access to the card.
+                //
+                // The move itself needs the bus, which a config write does
+                // not have, so it is recorded here and done in `kick`.
                 self.sizing = val == 0xFFFF_FFFF;
+                if !self.sizing {
+                    self.bar_addr = u64::from(val) & !(BAR_LEN - 1);
+                    DOORBELL.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            // The capabilities' control registers hold what is written to
+            // them: software sets a power state or a link option and reads it
+            // back to see that it took. The status halves above them are the
+            // card's own and are left alone.
+            i if i == CAP_PM / 4 + 1 => {
+                // Power state and wake enable; nothing here powers down.
+                self.config[i] = val & 0x0103;
+            }
+            i if i == CAP_EXPRESS / 4 + 2 || i == CAP_EXPRESS / 4 + 4 => {
+                self.config[i] = (self.config[i] & 0xFFFF_0000) | (val & 0xFFFF);
             }
             _ => {}
         }
@@ -893,6 +962,8 @@ impl Mmio for E1000 {
             REG_ICR => {
                 let v = self.icr.get();
                 self.icr.set(0);
+                // Nothing pending any more, so the line goes down with it.
+                self.update_line();
                 v
             }
             REG_IMS => self.ims,
@@ -969,14 +1040,16 @@ impl Mmio for E1000 {
             REG_IMS => {
                 self.ims |= v;
                 // Unmasking a cause that is already pending delivers it.
-                if self.icr.get() & self.ims != 0 {
-                    if let Some(p) = &self.pic {
-                        p.borrow_mut().raise(self.irq);
-                    }
-                }
+                self.update_line();
             }
-            REG_IMC => self.ims &= !v,
-            REG_ICR => self.icr.set(self.icr.get() & !v),
+            REG_IMC => {
+                self.ims &= !v;
+                self.update_line();
+            }
+            REG_ICR => {
+                self.icr.set(self.icr.get() & !v);
+                self.update_line();
+            }
             REG_RCTL => {
                 self.rctl = v;
                 // Enabling reception means the link is worth announcing.
@@ -1021,6 +1094,14 @@ impl E1000 {
     /// register access and nothing more — so the machine calls this after one,
     /// which is where transmission and reception actually happen.
     pub fn kick(&mut self, bus: &mut dyn Bus) {
+        // Follow the window to wherever software has put it. An address in
+        // the first megabyte is not one: it is what the register holds while
+        // it is being cleared or probed, and a window there would sit on top
+        // of memory every device reaches through this same bus.
+        if self.bar_addr != self.mapped_at && self.bar_addr >= 0x10_0000 {
+            bus.move_mmio(self.mapped_at, self.bar_addr);
+            self.mapped_at = self.bar_addr;
+        }
         self.transmit(bus);
         self.poll_link(bus);
     }
@@ -1057,14 +1138,37 @@ mod tests {
         assert_eq!(reg & 0xFF, DEFAULT_IRQ as u32, "and the line it is on");
     }
 
-    /// A capability list that is not there sends a driver hunting for MSI-X
-    /// and MSI before it falls back to a pin that must then work.
+    /// The card says it is a PCI Express endpoint, which is what decides
+    /// whether a driver will hand it 64-bit buffers — and says nothing of the
+    /// message-signalled interrupts it has no mechanism for, so that every
+    /// driver falls back to the pin.
     #[test]
-    fn it_does_not_claim_capabilities_it_lacks() {
-        let c = card();
+    fn it_is_an_express_endpoint_with_only_the_capabilities_it_has() {
+        let mut c = card();
         let status = c.config_read(4) >> 16;
-        assert_eq!(status & 0x10, 0, "no capability list is advertised");
-        assert_eq!(c.config_read(0x34) & 0xFF, 0, "and no pointer to one");
+        assert_ne!(status & 0x10, 0, "a capability list is advertised");
+
+        let mut seen = Vec::new();
+        let mut at = (c.config_read(0x34) & 0xFF) as u8;
+        while at != 0 {
+            let head = c.config_read(at);
+            seen.push(head & 0xFF);
+            at = ((head >> 8) & 0xFF) as u8;
+            assert!(seen.len() < 8, "the list ends");
+        }
+        assert_eq!(seen, [0x01, 0x10], "power management, then Express");
+        assert!(!seen.contains(&0x05) && !seen.contains(&0x11), "no MSI, no MSI-X");
+
+        let express = c.config_read(CAP_EXPRESS as u8);
+        assert_eq!((express >> 20) & 0xF, 0, "an endpoint");
+        assert_eq!((c.config_read(CAP_EXPRESS as u8 + 0x10) >> 16) & 0x3F0, 0x10, "one lane up");
+
+        // Enabling the card must not disturb the status half of the word.
+        c.config_write(4, 0x0000_0006);
+        assert_ne!((c.config_read(4) >> 16) & 0x10, 0);
+        // And a power state written is the power state read back.
+        c.config_write(CAP_PM as u8 + 4, 0x0003);
+        assert_eq!(c.config_read(CAP_PM as u8 + 4) & 3, 3);
     }
 
     /// The driver identifies the PHY before it will go any further, by

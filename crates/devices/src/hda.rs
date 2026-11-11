@@ -224,8 +224,6 @@ struct Codec {
     dac_stream: u8,
     /// The pin's control byte — whether its output is enabled.
     pin_ctl: u8,
-    /// Amplifier gain/mute words, stored and echoed.
-    amp: u16,
 }
 
 impl Codec {
@@ -235,7 +233,6 @@ impl Codec {
             dac_format: 0,
             dac_stream: 0,
             pin_ctl: 0,
-            amp: 0,
         }
     }
 
@@ -250,17 +247,17 @@ impl Codec {
         let payload16 = (command & 0xFFFF) as u16;
 
         match short_verb {
-            // Set converter format / set amplifier: the two writes wide
-            // enough to need the short form.
+            // Set converter format: the write wide enough to need the short
+            // form.
             0x2 if nid == 2 => {
                 self.dac_format = payload16;
                 return 0;
             }
-            0x3 => {
-                self.amp = payload16;
-                return 0;
-            }
-            0xB => return u32::from(self.amp),
+            // Set and get amplifier gain. There is no amplifier, so a gain
+            // written goes nowhere and the gain read back is none — not the
+            // word that was last written, which is what this used to return
+            // and which a driver reads as a gain and a mute bit.
+            0x3 | 0xB => return 0,
             _ => {}
         }
 
@@ -347,15 +344,24 @@ impl Codec {
             (1, 0x0A) | (2, 0x0A) => (1 << 17) | (1 << 6) | (1 << 5),
             (1, 0x0B) | (2, 0x0B) => 0x1, // PCM
             // The widgets. Type lives in bits 23:20: 0 is an output
-            // converter, 4 is a pin complex. Both are stereo, both have an
-            // output amplifier, the pin has a connection list.
-            (2, 0x09) => 1 | (1 << 2) | (1 << 10),
-            (3, 0x09) => (4 << 20) | 1 | (1 << 2) | (1 << 8) | (1 << 10),
+            // converter, 4 is a pin complex. Both are stereo and can be
+            // powered down; the pin has a connection list.
+            //
+            // Neither claims an amplifier, because neither has one: the
+            // samples go out at the level they arrive at. Both used to set
+            // the amplifier bit while describing no amplifier — no steps, no
+            // range, no mute — which is a volume control with nothing behind
+            // it. With no amplifier here the operating system does the
+            // volume itself, in software.
+            //
+            // This did not by itself make Windows play: its endpoint still
+            // refuses every format (`waveOutOpen` answers WAVERR_BADFORMAT)
+            // before anything reaches the controller. That is still open.
+            (2, 0x09) => 1 | (1 << 10),
+            (3, 0x09) => (4 << 20) | 1 | (1 << 8) | (1 << 10),
             // The pin can drive an output. Without this bit the jack is
             // considered input-only and the DAC behind it is unreachable.
             (3, 0x0C) => 1 << 4,
-            // Output amplifier: fixed gain, can mute.
-            (2, 0x12) | (3, 0x12) => 1 << 31,
             // The pin is fed by exactly one thing.
             (3, 0x0E) => 1,
             // Everything supports D0 through D3.
@@ -502,6 +508,17 @@ impl Hda {
             self.corb_rp = (self.corb_rp + 1) % 256;
             let verb = bus.read32(self.corb_base + u64::from(self.corb_rp) * 4);
             let response = self.codec.verb(verb);
+            // `BEEMU_HDADBG`: the conversation a driver builds its picture of
+            // the codec from. A driver that dislikes one answer does not say
+            // which; it just presents a sound card that plays nothing.
+            if beemu_mem::debug_flag!("BEEMU_HDADBG") {
+                eprintln!(
+                    "beemu: hda verb codec{} nid{} {:#07x} -> {response:#010x}",
+                    verb >> 28,
+                    (verb >> 20) & 0x7F,
+                    verb & 0xF_FFFF
+                );
+            }
 
             self.rirb_wp = (self.rirb_wp + 1) % 256;
             let at = self.rirb_base + u64::from(self.rirb_wp) * 8;
@@ -621,11 +638,18 @@ impl Hda {
         v
     }
 
+    /// Hold the interrupt line at what `INTSTS` says: asserted while
+    /// anything enabled is pending, released when the driver has
+    /// acknowledged it.
+    ///
+    /// A level rather than a pulse, for the reason the network card's is: a
+    /// buffer finishing while the driver is still in its handler for the
+    /// last one would otherwise raise nothing, and a stream that misses one
+    /// buffer-complete interrupt is never refilled again.
     fn update_irq(&mut self) {
-        if self.intsts() & INTSTS_GLOBAL != 0 {
-            if let Some(pic) = &self.pic {
-                pic.borrow_mut().raise(self.irq);
-            }
+        if let Some(pic) = &self.pic {
+            pic.borrow_mut()
+                .set_line(self.irq, self.intsts() & INTSTS_GLOBAL != 0);
         }
     }
 
@@ -783,19 +807,20 @@ impl Mmio for Hda {
             if off == 2 && len == 1 {
                 let s = &mut self.streams[idx];
                 s.ctl = (s.ctl & 0x00FFFF) | (v << 16);
-                return;
-            }
-            if off == SD_STS && len == 1 {
+            } else if off == SD_STS && len == 1 {
                 self.stream_write(idx, SD_STS, v, 1);
-                return;
+            } else {
+                self.stream_write(idx, off, v, len);
             }
-            self.stream_write(idx, off, v, len);
+            // Acknowledging a stream's status is what lets the line go.
+            self.update_irq();
             return;
         }
         match offset {
             REG_GCTL => {
                 if v & GCTL_CRST == 0 {
                     self.reset();
+                    self.update_irq();
                     return;
                 }
                 if self.gctl & GCTL_CRST == 0 {
@@ -826,7 +851,16 @@ impl Mmio for Hda {
                     self.corb_rp = 0;
                 }
             }
-            REG_CORBCTL => self.corb_ctl = v as u8,
+            // Starting a ring is a doorbell too. Windows queues its first
+            // verbs, advances the write pointer, and only then sets the run
+            // bit — so the pointer write finds the ring stopped and does
+            // nothing, and unless the run bit looks again the verbs sit there
+            // unanswered. The driver waited, saw no response, shut the
+            // controller down and reported a sound card with no codec on it.
+            REG_CORBCTL => {
+                self.corb_ctl = v as u8;
+                self.kicked = true;
+            }
             REG_RIRBLBASE => self.rirb_base = (self.rirb_base & !0xFFFF_FFFF) | u64::from(v & !0x7F),
             REG_RIRBUBASE => self.rirb_base = (self.rirb_base & 0xFFFF_FFFF) | (u64::from(v) << 32),
             REG_RIRBWP => {
@@ -835,7 +869,11 @@ impl Mmio for Hda {
                 }
             }
             REG_RINTCNT => self.rintcnt = v as u16,
-            REG_RIRBCTL => self.rirb_ctl = v as u8,
+            REG_RIRBCTL => {
+                self.rirb_ctl = v as u8;
+                // The same, from the other side: answers need both rings.
+                self.kicked = true;
+            }
             REG_RIRBSTS => self.rirbsts &= !(v as u8),
             // The immediate interface: one verb in, one response out, no
             // memory involved — which is why it can answer inside the write.
@@ -859,6 +897,8 @@ impl Mmio for Hda {
             REG_DPUBASE => self.dp_base = (self.dp_base & 0xFFFF_FFFF) | (u64::from(v) << 32),
             _ => {}
         }
+        // Whatever was written may have acknowledged or masked something.
+        self.update_irq();
     }
 }
 

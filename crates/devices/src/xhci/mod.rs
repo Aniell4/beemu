@@ -107,6 +107,10 @@ const PORT_LINK_ACTIVE: u32 = 0 << 5;
 /// A driver reads this before queueing anything and will not touch an
 /// endpoint that is not running.
 const EP_STATE_RUNNING: u32 = 1;
+/// Halted: a transfer failed, and nothing moves until software resets it.
+const EP_STATE_HALTED: u32 = 2;
+/// Stopped: software asked, or a reset left it here; a doorbell restarts it.
+const EP_STATE_STOPPED: u32 = 3;
 
 /// A port as it looks with a device sitting on it, which is how both of these
 /// start: an integrated keyboard and mouse are not plugged in later.
@@ -178,6 +182,9 @@ struct Endpoint {
     /// descriptor, is told nothing came back, tears the endpoint down and
     /// enumerates the device again — for ever.
     moved: u32,
+    /// Whether the transfer under way came up short, which the Event Data
+    /// block that closes it has to report in place of success.
+    short: bool,
 }
 
 /// A device the driver has given a slot to.
@@ -391,6 +398,73 @@ impl Xhci {
         self.raise_event(bus, ev);
     }
 
+    /// The event an Event Data block asks for.
+    ///
+    /// Not the same shape as any other transfer event, in three ways, and a
+    /// driver that uses these blocks depends on all of them. The parameter is
+    /// the value the driver put in the block rather than an address on the
+    /// ring; a flag says so, because nothing else distinguishes the two; and
+    /// the length is how much the transfer moved, in twenty-four bits.
+    ///
+    /// The flag is the one that was missing. Without it Windows took its own
+    /// cookie for the address of a block, found no such block on the ring,
+    /// and treated the controller as broken: it stopped the endpoint, reset
+    /// the whole controller, enumerated again, and after five rounds of that
+    /// failed the root hub with code 43 — a machine with no USB at all.
+    fn event_data_event(
+        &mut self,
+        bus: &mut dyn Bus,
+        cookie: u64,
+        code: u8,
+        slot: u8,
+        dci: u8,
+        moved: u32,
+    ) {
+        let mut ev = Trb {
+            parameter: cookie,
+            status: moved & 0x00FF_FFFF,
+            ..Default::default()
+        };
+        ev.set_kind(kind::TRANSFER_EVENT);
+        ev.set_completion(code);
+        ev.set_slot_id(slot);
+        ev.set_endpoint_id(dci);
+        ev.set_event_data();
+        self.raise_event(bus, ev);
+    }
+
+    /// Write an endpoint's state into the context the driver reads.
+    ///
+    /// The state is the controller's to keep. A driver that stops an
+    /// endpoint reads this back to see that it stopped, and one that finds it
+    /// still Running after being told the command succeeded has a controller
+    /// that says one thing and does another.
+    fn publish_endpoint_state(&mut self, bus: &mut dyn Bus, id: u8, dci: usize, state: u32) {
+        let out = self.device_context(bus, id);
+        if out == 0 || !(1..32).contains(&dci) {
+            return;
+        }
+        let ctx = out + dci as u64 * 32;
+        let info = bus.read32(ctx);
+        bus.write32(ctx, (info & !7) | state);
+    }
+
+    /// Write where an endpoint's ring has got to into the same context,
+    /// which is where a driver that has stopped it looks to find out.
+    fn publish_dequeue(&mut self, bus: &mut dyn Bus, id: u8, dci: usize) {
+        let out = self.device_context(bus, id);
+        let Some(ring) = self.endpoint(id, dci).map(|ep| ep.ring) else {
+            return;
+        };
+        if out == 0 {
+            return;
+        }
+        let ctx = out + dci as u64 * 32;
+        let v = (ring.dequeue & !0xF) | u64::from(ring.cycle);
+        bus.write32(ctx + 8, v as u32);
+        bus.write32(ctx + 12, (v >> 32) as u32);
+    }
+
     /// Work through the command ring. Called when doorbell zero is rung.
     fn run_commands(&mut self, bus: &mut dyn Bus) {
         if !self.command_running {
@@ -446,6 +520,7 @@ impl Xhci {
                                 ConsumerRing::new(cmd.parameter & !0xF, cmd.parameter & 1 != 0);
                         }
                     }
+                    self.publish_dequeue(bus, id, dci);
                     self.command_completion(bus, at, completion::SUCCESS, id);
                 }
                 // Clearing a stall is the whole point of this command, and it
@@ -464,13 +539,27 @@ impl Xhci {
                         ep.halted = false;
                         ep.reply = None;
                     }
+                    // Reset leaves it stopped, not running: it starts again
+                    // at the next doorbell.
+                    self.publish_endpoint_state(bus, id, dci, EP_STATE_STOPPED);
+                    self.command_completion(bus, at, completion::SUCCESS, id);
+                }
+                // Nothing is ever in flight here — a transfer is finished in
+                // the same call that started it — so stopping is only a
+                // matter of saying so and of saying where the ring stands.
+                kind::STOP_ENDPOINT => {
+                    let id = cmd.slot_id();
+                    let dci = cmd.endpoint_id() as usize;
+                    if self.endpoint(id, dci).is_some_and(|ep| !ep.halted) {
+                        self.publish_endpoint_state(bus, id, dci, EP_STATE_STOPPED);
+                        self.publish_dequeue(bus, id, dci);
+                    }
                     self.command_completion(bus, at, completion::SUCCESS, id);
                 }
                 // Nothing here keeps state these would change, but a driver
                 // waits for the completion before going on, so they are
                 // answered rather than left silent.
                 kind::EVALUATE_CONTEXT
-                | kind::STOP_ENDPOINT
                 | kind::RESET_DEVICE
                 | kind::NO_OP_COMMAND => {
                     let id = cmd.slot_id();
@@ -512,6 +601,7 @@ impl Xhci {
             stalled: false,
             halted: false,
             moved: 0,
+            short: false,
         });
 
         // Addressed, and with an address — or left in Default with none, if
@@ -623,6 +713,7 @@ impl Xhci {
                 stalled: false,
                 halted: false,
                 moved: 0,
+                short: false,
             });
         }
         // Configured. The address it was given when it was addressed stays
@@ -639,6 +730,11 @@ impl Xhci {
         let port = slot.port;
         if slot.endpoints.get(dci).map(|e| e.is_none()).unwrap_or(true) {
             return;
+        }
+        // A doorbell is what restarts a stopped endpoint. A halted one stays
+        // halted until it is reset, however often it is rung.
+        if self.endpoint(id, dci).is_some_and(|ep| !ep.halted) {
+            self.publish_endpoint_state(bus, id, dci, EP_STATE_RUNNING);
         }
         if dci == 1 {
             self.run_control(bus, id, port);
@@ -690,6 +786,7 @@ impl Xhci {
                         ep.reply = answer;
                         // A new transfer has moved nothing yet.
                         ep.moved = 0;
+                        ep.short = false;
                     }
                     if t.interrupt_on_completion() {
                         self.transfer_event(bus, at, completion::SUCCESS, id, 1, 0);
@@ -704,6 +801,7 @@ impl Xhci {
                         // for: the driver has to be told a transfer failed or
                         // it waits for it for ever. And then nothing more
                         // happens on this ring until it is reset.
+                        self.publish_endpoint_state(bus, id, 1, EP_STATE_HALTED);
                         self.transfer_event(bus, at, completion::STALL, id, 1, want as u32);
                         return;
                     }
@@ -717,6 +815,7 @@ impl Xhci {
                     // which is how a host learns a descriptor was shorter than
                     // the room it offered.
                     let left = (want - n) as u32;
+                    ep.short |= left > 0;
                     let code = if left > 0 {
                         completion::SHORT_PACKET
                     } else {
@@ -737,6 +836,9 @@ impl Xhci {
                         ep.halted = true;
                     }
                     ep.reply = None;
+                    if stalled {
+                        self.publish_endpoint_state(bus, id, 1, EP_STATE_HALTED);
+                    }
                     let code = if stalled {
                         completion::STALL
                     } else {
@@ -765,8 +867,14 @@ impl Xhci {
                     let moved = self.endpoint(id, 1).map_or(0, |ep| ep.moved);
                     // Counted from here on for whatever comes next: the block
                     // after the status stage moved nothing and must say so.
+                    // A transfer that came up short says that here too,
+                    // since this may be the only event the driver gets.
+                    let mut code = completion::SUCCESS;
                     if let Some(ep) = self.endpoint(id, 1) {
                         ep.moved = 0;
+                        if std::mem::replace(&mut ep.short, false) {
+                            code = completion::SHORT_PACKET;
+                        }
                     }
                     trace(|| {
                         format!(
@@ -775,14 +883,7 @@ impl Xhci {
                         )
                     });
                     if t.interrupt_on_completion() {
-                        self.transfer_event(
-                            bus,
-                            t.parameter,
-                            completion::SUCCESS,
-                            id,
-                            1,
-                            moved,
-                        );
+                        self.event_data_event(bus, t.parameter, code, id, 1, moved);
                     }
                 }
                 kind::LINK => {}
@@ -820,18 +921,15 @@ impl Xhci {
             // it, and how much the transfer before it moved.
             if t.kind() == kind::EVENT_DATA {
                 let moved = self.endpoint(id, dci).map_or(0, |ep| ep.moved);
+                let mut code = completion::SUCCESS;
                 if let Some(ep) = self.endpoint(id, dci) {
                     ep.moved = 0;
+                    if std::mem::replace(&mut ep.short, false) {
+                        code = completion::SHORT_PACKET;
+                    }
                 }
                 if t.interrupt_on_completion() {
-                    self.transfer_event(
-                        bus,
-                        t.parameter,
-                        completion::SUCCESS,
-                        id,
-                        dci as u8,
-                        moved,
-                    );
+                    self.event_data_event(bus, t.parameter, code, id, dci as u8, moved);
                 }
                 continue;
             }
@@ -848,12 +946,21 @@ impl Xhci {
             if n > 0 {
                 bus.write_bytes(t.parameter, &report[..n]);
             }
+            let left = (want - n) as u32;
             if let Some(ep) = self.endpoint(id, dci) {
                 ep.moved += n as u32;
+                ep.short |= left > 0;
             }
-            let left = (want - n) as u32;
+            // A report shorter than the buffer offered is a short packet, and
+            // says so: the length alone does not, to a driver that checks the
+            // code first.
+            let code = if left > 0 {
+                completion::SHORT_PACKET
+            } else {
+                completion::SUCCESS
+            };
             if t.interrupt_on_completion() || (left > 0 && t.interrupt_on_short()) {
-                self.transfer_event(bus, at, completion::SUCCESS, id, dci as u8, left);
+                self.transfer_event(bus, at, code, id, dci as u8, left);
             }
         }
     }
@@ -1588,6 +1695,10 @@ mod tests {
             .expect("the driver's own tag came back on an event");
         assert_eq!(ev.status >> 24, u32::from(completion::SUCCESS));
         assert_eq!(ev.status & 0xFF_FFFF, 8, "eight bytes moved, not zero");
+        assert!(
+            ev.is_event_data(),
+            "and flagged, or the driver takes its own cookie for a ring address"
+        );
     }
 
     /// A transfer that succeeded is reported only when software asked to hear

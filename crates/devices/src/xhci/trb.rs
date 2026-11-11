@@ -123,6 +123,16 @@ impl Trb {
         self.status = (self.status & 0x00FF_FFFF) | (u32::from(code) << 24);
     }
 
+    /// Event Data, on a transfer event: the parameter is the value software
+    /// put in an Event Data block, not the address of a block on the ring.
+    pub fn set_event_data(&mut self) {
+        self.control |= 1 << 2;
+    }
+
+    pub fn is_event_data(&self) -> bool {
+        self.control & (1 << 2) != 0
+    }
+
     pub fn set_transfer_length(&mut self, len: u32) {
         self.status = (self.status & !0x1_FFFF) | (len & 0x1_FFFF);
     }

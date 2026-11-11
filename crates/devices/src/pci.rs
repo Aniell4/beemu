@@ -150,7 +150,17 @@ impl PciHostBridge {
         let reg = self.config_addr.reg();
 
         match self.find(bus, dev, fun) {
-            Some(d) => d.config_read(reg),
+            Some(d) => {
+                let v = d.config_read(reg);
+                // `BEEMU_PCIDBG`: what software asked each function and what
+                // it was told. A driver that gives up before touching its
+                // device's registers gave up over something it read here,
+                // and there is no other record of what.
+                if beemu_mem::debug_flag!("BEEMU_PCIDBG") {
+                    eprintln!("beemu: pci {bus:02x}:{dev:02x}.{fun} read  {reg:#04x} = {v:#010x}");
+                }
+                v
+            }
             None => 0xFFFFFFFF, // No device at this BDF → reads as all-1s
         }
     }
@@ -166,6 +176,9 @@ impl PciHostBridge {
         let reg = self.config_addr.reg();
 
         if let Some(d) = self.find_mut(bus, dev, fun) {
+            if beemu_mem::debug_flag!("BEEMU_PCIDBG") {
+                eprintln!("beemu: pci {bus:02x}:{dev:02x}.{fun} write {reg:#04x} = {val:#010x}");
+            }
             d.config_write(reg, val);
         }
     }

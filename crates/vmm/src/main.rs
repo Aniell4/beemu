@@ -310,6 +310,12 @@ mod key_tests {
         assert!(keys[2].extended, "sent with the prefix byte");
         assert_eq!(keys[3].code, 0x1C, "enter");
 
+        // The key that opens a desktop's run box, and control.
+        let run = parse_keys("{WIN+R}{CTRL+C}");
+        assert!(run[0].win && !run[0].ctrl, "the Windows key, alone");
+        assert_eq!(run[0].code, 0x13, "with the letter r");
+        assert!(run[1].ctrl && !run[1].win);
+
         // A brace that opens nothing is text, not a swallowed key.
         assert_eq!(parse_keys("a{b").len(), 3);
         // And an unknown name is dropped rather than typed as its letters.
@@ -371,12 +377,22 @@ fn send_key(kbc: &Rc<RefCell<Kbc8042>>, k: Key) {
         return; // a wait
     }
     const LEFT_ALT: u8 = 0x38;
+    const LEFT_CTRL: u8 = 0x1D;
+    const LEFT_WIN: u8 = 0x5B;
     let mut kbc = kbc.borrow_mut();
     if k.shift {
         kbc.push_scancode(LEFT_SHIFT);
     }
     if k.alt {
         kbc.push_scancode(LEFT_ALT);
+    }
+    if k.ctrl {
+        kbc.push_scancode(LEFT_CTRL);
+    }
+    if k.win {
+        // One of the keys added later, so it carries the prefix too.
+        kbc.push_scancode(EXTENDED);
+        kbc.push_scancode(LEFT_WIN);
     }
     // The prefix goes with each half of the key, press and release alike.
     if k.extended {
@@ -387,6 +403,13 @@ fn send_key(kbc: &Rc<RefCell<Kbc8042>>, k: Key) {
         kbc.push_scancode(EXTENDED);
     }
     kbc.push_scancode(k.code | 0x80);
+    if k.win {
+        kbc.push_scancode(EXTENDED);
+        kbc.push_scancode(LEFT_WIN | 0x80);
+    }
+    if k.ctrl {
+        kbc.push_scancode(LEFT_CTRL | 0x80);
+    }
     if k.alt {
         kbc.push_scancode(LEFT_ALT | 0x80);
     }
@@ -408,6 +431,14 @@ struct Key {
     /// expects alt and that letter; reaching them by counting tab presses
     /// instead means knowing the tab order of a window nobody here can see.
     alt: bool,
+    /// Whether control is held for it.
+    ctrl: bool,
+    /// Whether the Windows key is held for it.
+    ///
+    /// The way into a desktop that has no command line on screen: `{WIN+R}`
+    /// opens a box that runs whatever is typed next, which is how a script
+    /// asks a graphical guest a question and gets the answer written to disk.
+    win: bool,
     /// Whether it is one of the keys the original layout had no code for and
     /// which are sent with a prefix byte.
     extended: bool,
@@ -430,12 +461,18 @@ fn parse_keys(script: &str) -> Vec<Key> {
                 rest = &after[1..];
                 let mut shift = false;
                 let mut alt = false;
+                let mut ctrl = false;
+                let mut win = false;
                 let mut key = name;
                 for part in name.split('+') {
                     if part.eq_ignore_ascii_case("shift") {
                         shift = true;
                     } else if part.eq_ignore_ascii_case("alt") {
                         alt = true;
+                    } else if part.eq_ignore_ascii_case("ctrl") {
+                        ctrl = true;
+                    } else if part.eq_ignore_ascii_case("win") {
+                        win = true;
                     } else {
                         key = part;
                     }
@@ -449,7 +486,7 @@ fn parse_keys(script: &str) -> Vec<Key> {
                         .flatten()
                 });
                 if let Some((code, extended)) = found {
-                    out.push(Key { code, shift, alt, extended });
+                    out.push(Key { code, shift, alt, ctrl, win, extended });
                 }
                 continue;
             }
@@ -457,7 +494,7 @@ fn parse_keys(script: &str) -> Vec<Key> {
         let c = rest.chars().next().expect("not empty");
         rest = &rest[c.len_utf8()..];
         if let Some((code, shift)) = scancode_for(c) {
-            out.push(Key { code, shift, alt: false, extended: false });
+            out.push(Key { code, shift, alt: false, ctrl: false, win: false, extended: false });
         }
     }
     out
@@ -610,7 +647,12 @@ fn type_key_usb(usb: &Rc<RefCell<beemu_devices::xhci::Xhci>>, k: Key) {
     let Some(usage) = usage_for_scancode(k.code) else {
         return;
     };
-    let mods = if k.shift { SHIFT } else { 0 } | if k.alt { ALT } else { 0 };
+    const CTRL: u8 = 0x01;
+    const WIN: u8 = 0x08;
+    let mods = if k.shift { SHIFT } else { 0 }
+        | if k.alt { ALT } else { 0 }
+        | if k.ctrl { CTRL } else { 0 }
+        | if k.win { WIN } else { 0 };
     let mut usb = usb.borrow_mut();
     let kbd = usb.keyboard();
     kbd.push_keyboard(mods, &[usage]);
