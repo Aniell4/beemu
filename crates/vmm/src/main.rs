@@ -682,9 +682,33 @@ fn restart_machine(why: &str) -> ! {
     // Anything the run left on the terminal belongs to the run that is over.
     use std::io::Write;
     let _ = std::io::stdout().flush();
-    let exe = env::current_exe().unwrap_or_else(|_| "beemu".into());
+    // The running image itself, not its name. A name stops being true the
+    // moment the binary is rebuilt underneath a running machine — the old
+    // file is unlinked, the path resolves to "beemu (deleted)", and a guest
+    // that asks for a restart partway through an installation gets "No such
+    // file or directory" instead.
+    let own_image = std::path::PathBuf::from("/proc/self/exe");
+    let exe = if own_image.exists() {
+        own_image
+    } else {
+        env::current_exe().unwrap_or_else(|_| "beemu".into())
+    };
     let args: Vec<String> = env::args().skip(1).collect();
-    let e = std::process::Command::new(exe).args(&args).exec();
+    // The hardware path's wakeup timer would otherwise outlive this process
+    // and kill the next one before it has a handler for it.
+    beemu_kvm::stop_periodic_interrupt();
+    // A key script is a sequence of steps through one boot, and the restarted
+    // machine is not at the screen those steps were written for. Carried over,
+    // the script that drove an installer to its restart is typed again into
+    // whatever comes up next — the same installer, started over, or the
+    // half-installed system's first boot.
+    let e = std::process::Command::new(exe)
+        // Still called what it was called, so the restarted machine is the
+        // same line in a process listing rather than one named for a link.
+        .arg0(env::args().next().unwrap_or_else(|| "beemu".into()))
+        .args(&args)
+        .env_remove("BEEMU_KEYS")
+        .exec();
     eprintln!("beemu: the machine could not be restarted: {e}");
     std::process::exit(1);
 }
@@ -926,6 +950,10 @@ fn main() {
         Some(m) => unsafe { PhysBus::with_external_ram(m.as_ptr(), m.len()) },
         None => PhysBus::new(ram_size),
     };
+    // RAM stops at the 32-bit device windows and resumes above 4 GiB. The
+    // memory map tells the guest so and the hardware path maps it so; the bus
+    // has to agree, or a device handed a buffer above 4 GiB cannot find it.
+    bus.split_at(beemu::firmware::PCI_HOLE);
 
     // VGA text device at 0xB8000.
     let vga: Rc<RefCell<VgaText>> = VgaText::shared();
@@ -1161,12 +1189,11 @@ fn main() {
     // A machine booting its own hard disk has no disc in the drive: the IDE
     // controller is still fitted, and still enumerates, but there is no
     // medium in it.
-    let ide: Rc<RefCell<IdeController>> = if booting_disk && disk_path.is_some() {
+    let ide: Rc<RefCell<IdeController>> = if let Some(path) = disk_path.filter(|_| booting_disk) {
         let controller = if boot_is_optical {
             println!("beemu: attaching the image as an ATAPI CD-ROM");
             // Opened, not loaded: a disc is read a few hundred megabytes at a
             // time out of something that may be five gigabytes.
-            let path = disk_path.expect("a disk path, since one was read");
             match beemu_devices::disk::SparseImage::open_read_only(std::path::Path::new(path)) {
                 Ok(image) => IdeController::cdrom_disk(Box::new(image)),
                 Err(e) => {
@@ -1177,7 +1204,6 @@ fn main() {
         } else {
             // Opened rather than loaded, and writable: booting from an
             // installed system means writing to it as it runs.
-            let path = disk_path.expect("a disk path, since one was read");
             match beemu_devices::disk::SparseImage::open(std::path::Path::new(path), 0) {
                 Ok(image) => IdeController::with_disk(Box::new(image)),
                 Err(e) => {
@@ -2572,19 +2598,6 @@ fn run_on_hardware(
             .expect("map guest memory above 4 GiB");
         }
     }
-    if ram_size > low_len {
-        // The bus reaches guest RAM by treating a physical address as an
-        // offset into one mapping, which stops being true once memory is
-        // split. The guest itself is unaffected — it runs on the mappings
-        // above — but everything that reaches into its memory from outside
-        // does so through the bus: device transfers, and the debug reads.
-        // Rather than let those quietly read the wrong bytes, say so.
-        eprintln!(
-            "beemu: {} MiB is above the 4 GiB line; device transfers to it are \
-             not addressable yet and may fail",
-            (ram_size - low_len) / (1024 * 1024)
-        );
-    }
 
     // Video memory, on the same terms and for the same reason. A framebuffer
     // is written by the processor a pixel at a time; trapping that would put a
@@ -2613,6 +2626,7 @@ fn run_on_hardware(
     // place that can say which line it is.
     let lines = Rc::new(Cell::new(0u32));
     let held = lines.clone();
+    let irq_view = vm.irq_handle();
     pic.borrow_mut().set_line_sink(Box::new(move |line, level| {
         let bit = 1u32 << u32::from(line & 31);
         held.set(if level {
@@ -2980,6 +2994,33 @@ fn run_on_hardware(
                         .map(|i| i.to_string())
                         .collect();
                     eprintln!("beemu: irq lines held [{}]", names.join(" "));
+                    // And what the controllers themselves think, which is
+                    // not the same question: a line nobody here is holding
+                    // can still be one the kernel believes is asserted.
+                    for (chip, name) in [(0, "master"), (1, "slave")] {
+                        if let Ok((irr, imr, isr, elcr, base)) = irq_view.pic_state(chip) {
+                            eprintln!(
+                                "beemu: pic {name} irr={irr:#04x} imr={imr:#04x} \
+                                 isr={isr:#04x} elcr={elcr:#04x} vectors from {base:#04x}"
+                            );
+                        }
+                    }
+                    // Without paging the stack is where the registers say,
+                    // and the top of it is the frame of whatever was
+                    // interrupted — which names the code that is waiting.
+                    let unpaged = machine
+                        .vcpu
+                        .sregs()
+                        .ok()
+                        .filter(|now| now.cr0 & (1 << 31) == 0);
+                    if let Some(now) = unpaged {
+                        let top = bus.ram_view(now.ss.base + (r.rsp & 0xFFFF), 24);
+                        let words: Vec<String> = top
+                            .chunks(2)
+                            .map(|w| format!("{:04x}", u16::from_le_bytes([w[0], w[1]])))
+                            .collect();
+                        eprintln!("beemu: kvm stack16 [{}]", words.join(" "));
+                    }
                 }
                 let m = bus.ram_view(DBG + 0x168, 4);
                 // Where the guest actually drew. Text and graphics are

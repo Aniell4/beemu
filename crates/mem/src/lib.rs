@@ -91,6 +91,10 @@ struct MmioRegion {
 /// through the MMIO dispatch. At or above it (up to `fast_ram_end`) is pure RAM.
 const LOW_MMIO_TOP: u64 = 0x10_0000;
 
+/// Where RAM resumes when there is more of it than fits below the 32-bit
+/// device windows.
+const HIGH_RAM_BASE: u64 = 0x1_0000_0000;
+
 /// Guest physical address space.
 /// Where a bus keeps its RAM.
 ///
@@ -142,6 +146,9 @@ pub struct PhysBus {
     /// `LOW_MMIO_TOP`. Accesses in `[LOW_MMIO_TOP, fast_ram_end)` skip the MMIO
     /// scan entirely — the hot path for kernel/decompressor code and data.
     fast_ram_end: u64,
+    /// How much of the RAM sits below 4 GiB, when not all of it does. The
+    /// rest resumes at `HIGH_RAM_BASE`; see [`PhysBus::split_at`].
+    split: Option<u64>,
     /// Optional debug watchpoint: logs writes into `[addr, addr+8)`.
     watch: Option<u64>,
     /// Set when the watchpoint fires; the CPU loop reads it to report the RIP of
@@ -168,11 +175,43 @@ impl PhysBus {
     /// memory and not a device register. Returns an empty slice if the window
     /// is not entirely inside RAM.
     pub fn ram_view(&self, addr: u64, len: usize) -> &[u8] {
-        let a = addr as usize;
-        match self.ram.get(a..a + len) {
-            Some(s) => s,
+        match self.ram_offset(addr, len as u64) {
+            Some(a) => &self.ram[a..a + len],
             None => &[],
         }
+    }
+
+    /// Say that only the first `low_len` bytes of RAM sit below 4 GiB, and
+    /// the rest resumes at 4 GiB — the layout of any machine with more memory
+    /// than fits under its 32-bit device windows, and the one the firmware's
+    /// memory map describes to the guest.
+    ///
+    /// Without this a physical address is taken as an offset into the
+    /// backing, which is wrong twice over once memory is split: an address
+    /// above 4 GiB reads as absent, and an address in the device hole reads
+    /// RAM that belongs somewhere else. What that looked like from outside
+    /// was Windows' USB driver placing its event ring above 4 GiB, the
+    /// controller reading the ring's segment table back as all ones, and then
+    /// posting an event to address `0xFFFF_FFFF_FFFF_FFF0`.
+    pub fn split_at(&mut self, low_len: u64) {
+        self.split = ((self.ram.len() as u64) > low_len).then_some(low_len);
+        self.recompute_fast_ram();
+    }
+
+    /// Where in the backing `[addr, addr + len)` is, if all of it is RAM.
+    ///
+    /// Written so that nothing can wrap: these addresses come from the guest,
+    /// and a device handed `0xFFFF_FFFF_FFFF_FFFC` must find that it is not
+    /// memory rather than find that `addr + 4` is zero and therefore in range.
+    #[inline]
+    fn ram_offset(&self, addr: u64, len: u64) -> Option<usize> {
+        let total = self.ram.len() as u64;
+        let (off, limit) = match self.split {
+            Some(low) if addr >= HIGH_RAM_BASE => ((addr - HIGH_RAM_BASE).checked_add(low)?, total),
+            Some(low) => (addr, low),
+            None => (addr, total),
+        };
+        (off < limit && len <= limit - off).then_some(off as usize)
     }
 
     /// Create a bus with `ram_size` bytes of flat RAM (zero-initialized).
@@ -184,6 +223,7 @@ impl PhysBus {
             ram: Ram(RamBacking::Owned(vec![0; ram_size])),
             mmio: Vec::new(),
             fast_ram_end: ram_size as u64,
+            split: None,
             watch,
             watch_hit: std::cell::Cell::new(false),
         }
@@ -197,13 +237,18 @@ impl PhysBus {
     /// True if `[addr, addr+len)` lies wholly in the pure-RAM fast window.
     #[inline(always)]
     fn is_fast_ram(&self, addr: u64, len: u64) -> bool {
-        addr >= LOW_MMIO_TOP && addr + len <= self.fast_ram_end
+        // Compared without adding to `addr`: an address near the top of the
+        // space plus a length wraps to a small number, passes, and then
+        // panics on the index — taking the machine down on a guest's say-so.
+        addr >= LOW_MMIO_TOP && addr < self.fast_ram_end && len <= self.fast_ram_end - addr
     }
 
     /// Recompute the pure-RAM window after MMIO registration. Any device that
     /// overlaps `[LOW_MMIO_TOP, ram_end)` caps the window at its base.
     fn recompute_fast_ram(&mut self) {
-        let mut end = self.ram.len() as u64;
+        // The window is one span indexed by address, so it cannot reach past
+        // the point where address and offset part company.
+        let mut end = (self.ram.len() as u64).min(self.split.unwrap_or(u64::MAX));
         for r in &self.mmio {
             if r.base < end && r.base + r.len > LOW_MMIO_TOP {
                 end = end.min(r.base.max(LOW_MMIO_TOP));
@@ -267,8 +312,10 @@ impl Bus for PhysBus {
         if let Some(r) = self.find_mmio(addr) {
             r.dev.borrow().mmio_read(addr - r.base, 1) as u8
         } else {
-            let a = addr as usize;
-            if a < self.ram.len() { self.ram[a] } else { 0xFF }
+            match self.ram_offset(addr, 1) {
+                Some(a) => self.ram[a],
+                None => 0xFF,
+            }
         }
     }
 
@@ -280,11 +327,9 @@ impl Bus for PhysBus {
         if let Some(r) = self.find_mmio(addr) {
             r.dev.borrow().mmio_read(addr - r.base, 2) as u16
         } else {
-            let a = addr as usize;
-            if a + 2 <= self.ram.len() {
-                u16::from_le_bytes([self.ram[a], self.ram[a + 1]])
-            } else {
-                0xFFFF
+            match self.ram_offset(addr, 2) {
+                Some(a) => u16::from_le_bytes([self.ram[a], self.ram[a + 1]]),
+                None => 0xFFFF,
             }
         }
     }
@@ -297,11 +342,9 @@ impl Bus for PhysBus {
         if let Some(r) = self.find_mmio(addr) {
             r.dev.borrow().mmio_read(addr - r.base, 4) as u32
         } else {
-            let a = addr as usize;
-            if a + 4 <= self.ram.len() {
-                u32::from_le_bytes([self.ram[a], self.ram[a + 1], self.ram[a + 2], self.ram[a + 3]])
-            } else {
-                0xFFFFFFFF
+            match self.ram_offset(addr, 4) {
+                Some(a) => u32::from_le_bytes([self.ram[a], self.ram[a + 1], self.ram[a + 2], self.ram[a + 3]]),
+                None => 0xFFFFFFFF,
             }
         }
     }
@@ -315,8 +358,9 @@ impl Bus for PhysBus {
         if let Some(r) = self.find_mmio(addr) {
             r.dev.borrow_mut().mmio_write(addr - r.base, 1, v as u64);
         } else {
-            let a = addr as usize;
-            if a < self.ram.len() { self.ram[a] = v; }
+            if let Some(a) = self.ram_offset(addr, 1) {
+                self.ram[a] = v;
+            }
         }
     }
 
@@ -330,8 +374,7 @@ impl Bus for PhysBus {
         if let Some(r) = self.find_mmio(addr) {
             r.dev.borrow_mut().mmio_write(addr - r.base, 2, v as u64);
         } else {
-            let a = addr as usize;
-            if a + 2 <= self.ram.len() {
+            if let Some(a) = self.ram_offset(addr, 2) {
                 self.ram[a..a + 2].copy_from_slice(&v.to_le_bytes());
             }
         }
@@ -347,8 +390,7 @@ impl Bus for PhysBus {
         if let Some(r) = self.find_mmio(addr) {
             r.dev.borrow_mut().mmio_write(addr - r.base, 4, v as u64);
         } else {
-            let a = addr as usize;
-            if a + 4 <= self.ram.len() {
+            if let Some(a) = self.ram_offset(addr, 4) {
                 self.ram[a..a + 4].copy_from_slice(&v.to_le_bytes());
             }
         }
@@ -363,6 +405,15 @@ impl Bus for PhysBus {
             dst.copy_from_slice(&self.ram[start..start + dst.len()]);
             return;
         }
+        // Memory above 4 GiB has no devices in it, so a run there is one copy
+        // too. This is where a 64-bit guest puts its disk buffers, and a
+        // sector moved a dispatched byte at a time is 512 dispatches.
+        if addr >= HIGH_RAM_BASE {
+            if let Some(start) = self.ram_offset(addr, dst.len() as u64) {
+                dst.copy_from_slice(&self.ram[start..start + dst.len()]);
+                return;
+            }
+        }
         for (i, b) in dst.iter_mut().enumerate() {
             *b = self.read8(addr + i as u64);
         }
@@ -373,6 +424,12 @@ impl Bus for PhysBus {
             let start = addr as usize;
             self.ram[start..start + src.len()].copy_from_slice(src);
             return;
+        }
+        if addr >= HIGH_RAM_BASE {
+            if let Some(start) = self.ram_offset(addr, src.len() as u64) {
+                self.ram[start..start + src.len()].copy_from_slice(src);
+                return;
+            }
         }
         for (i, b) in src.iter().enumerate() {
             self.write8(addr + i as u64, *b);
@@ -472,5 +529,64 @@ mod prefetch_tests {
         let bus = bus_with_vga();
         assert_eq!(bus.prefetch_span(0x10_0000, 128), 128);
         assert_eq!(bus.prefetch_span(64 << 20, 128), 0);
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    /// A small machine laid out like a large one: 4 MiB below the line, 4 MiB
+    /// resuming at 4 GiB.
+    fn split_bus() -> PhysBus {
+        let mut bus = PhysBus::new(8 << 20);
+        bus.split_at(4 << 20);
+        bus
+    }
+
+    /// Memory above 4 GiB is the back half of the backing, and the same bytes
+    /// whichever accessor reaches them.
+    #[test]
+    fn memory_above_four_gigabytes_is_reachable() {
+        let mut bus = split_bus();
+        bus.write32(HIGH_RAM_BASE + 0x1000, 0xDEAD_BEEF);
+        assert_eq!(bus.read32(HIGH_RAM_BASE + 0x1000), 0xDEAD_BEEF);
+        assert_eq!(bus.ram()[(4 << 20) + 0x1000..][..4], 0xDEAD_BEEFu32.to_le_bytes());
+
+        bus.write_bytes(HIGH_RAM_BASE + 0x2000, b"sector");
+        let mut back = [0u8; 6];
+        bus.read_bytes(HIGH_RAM_BASE + 0x2000, &mut back);
+        assert_eq!(&back, b"sector");
+        assert_eq!(bus.ram_view(HIGH_RAM_BASE + 0x2000, 6), b"sector");
+    }
+
+    /// The hole between the two halves is not memory: it must not read the
+    /// bytes that belong above 4 GiB, which is what an address used as an
+    /// offset finds there.
+    #[test]
+    fn the_hole_is_not_the_memory_above_it() {
+        let mut bus = split_bus();
+        bus.write32(HIGH_RAM_BASE, 0x1234_5678);
+        assert_eq!(bus.read32(4 << 20), 0xFFFF_FFFF);
+        bus.write32(4 << 20, 0);
+        assert_eq!(bus.read32(HIGH_RAM_BASE), 0x1234_5678);
+        assert!(bus.ram_view(4 << 20, 4).is_empty());
+        // And the end of the upper half is an end.
+        assert_eq!(bus.read32(HIGH_RAM_BASE + (4 << 20)), 0xFFFF_FFFF);
+    }
+
+    /// An address at the very top of the space is not memory, and finding
+    /// that out must not wrap or panic: a guest can hand a device any pointer
+    /// it likes.
+    #[test]
+    fn the_top_of_the_address_space_does_not_wrap() {
+        for mut bus in [split_bus(), PhysBus::new(8 << 20)] {
+            bus.write32(u64::MAX - 3, 1);
+            bus.write16(u64::MAX - 1, 1);
+            bus.write8(u64::MAX, 1);
+            assert_eq!(bus.read32(u64::MAX - 3), 0xFFFF_FFFF);
+            assert_eq!(bus.read16(u64::MAX - 1), 0xFFFF);
+            assert_eq!(bus.read8(u64::MAX), 0xFF);
+        }
     }
 }

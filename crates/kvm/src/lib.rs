@@ -211,6 +211,26 @@ impl IrqHandle {
         Ok(())
     }
 
+    /// What one of the kernel's two interrupt controllers is holding:
+    /// `(requested, masked, in service, level-triggered)`, a bit per line,
+    /// and then the vector its first line is delivered on.
+    /// `chip` is 0 for the master and 1 for the slave.
+    ///
+    /// The controller is in the kernel, so a guest going round an interrupt
+    /// handler for ever makes no exit and shows nothing here but a fixed
+    /// instruction pointer. This is the only way to see which line it is.
+    pub fn pic_state(&self, chip: u32) -> io::Result<(u8, u8, u8, u8, u8)> {
+        // `struct kvm_irqchip`: the chip's number, padding, then a 512-byte
+        // union whose first member for these chips is `struct kvm_pic_state`.
+        let mut raw = [0u8; 520];
+        raw[..4].copy_from_slice(&chip.to_ne_bytes());
+        // SAFETY: the request reads and fills exactly this structure.
+        unsafe { ioctl(self.0.as_raw_fd(), KVM_GET_IRQCHIP, raw.as_mut_ptr() as u64)? };
+        // last_irr, irr, imr, isr, priority_add, irq_base, ... and elcr
+        // fourteen bytes in.
+        Ok((raw[8 + 1], raw[8 + 2], raw[8 + 3], raw[8 + 14], raw[8 + 5]))
+    }
+
     pub fn pulse(&self, irq: u32) -> io::Result<()> {
         for level in [1u32, 0] {
             let l = KvmIrqLevel { irq, level };
@@ -783,6 +803,23 @@ pub unsafe fn interrupt_periodically(micros: i64) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Stop the periodic wakeup [`interrupt_periodically`] started.
+///
+/// For a process about to replace itself. An interval timer survives `exec`
+/// and a signal handler does not, so the timer left running delivers its next
+/// `SIGALRM` to a program that has not yet installed anything to catch it —
+/// and the default action for that signal is to die. A machine restarted by
+/// its guest lasted a tenth of a second: Windows' installer copied its files,
+/// asked for the restart, and the process exited 142 with nothing on the
+/// screen and nothing in the log.
+pub fn stop_periodic_interrupt() {
+    // SAFETY: disarming a timer touches no memory but the argument.
+    unsafe {
+        let off: libc::itimerval = std::mem::zeroed();
+        libc::setitimer(libc::ITIMER_REAL, &off, std::ptr::null_mut());
+    }
 }
 
 /// Page-aligned guest RAM.

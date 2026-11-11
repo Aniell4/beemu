@@ -1017,6 +1017,13 @@ int16:
     ; in the buffer has either a character or a scan code by construction —
     ; IRQ 1 refuses to store one with neither.
     or ax, ax
+    ; Dropping the caller's flags drops its interrupt flag with them, and
+    ; `INT` cleared ours on the way in — so without this the caller comes
+    ; back with interrupts off and nothing ever turns them on again. The
+    ; timer stops, the tick count freezes, and a loop that polls for a key
+    ; until some ticks have passed polls for ever: "Press any key to boot
+    ; from CD or DVD" stayed on screen with the count stuck at ten.
+    sti
     retf 2                      ; drop the caller's flags: ZF is the answer
 .empty:
     pop bx
@@ -1024,6 +1031,7 @@ int16:
     xor ax, ax
     ; ZF set, meaning nothing is waiting.
     cmp ax, ax
+    sti                         ; as above: the caller's own flag is gone
     retf 2
 
 ; AH=02h — what is being held down. Software that draws a menu asks this to
@@ -2343,6 +2351,25 @@ ahci_write:
 
 ahci_rw:
     pushad
+    ; The four-gigabyte FS is borrowed again on every call, and what the
+    ; caller had is put back afterwards. Setting it up once at start-up only
+    ; lasts until something reloads FS, and a loader does: Windows' boot
+    ; manager goes into protected mode and back between its disk reads and
+    ; comes back with an ordinary sixty-four kilobyte FS. The doorbell write
+    ; below then faults, the fault's vector is one the interrupt controller
+    ; also uses, so it lands on a handler that acknowledges and returns — to
+    ; the same instruction, for ever. From outside: the machine boots its
+    ; freshly installed disk, reads for a second, and stops with the timer
+    ; frozen and not one exit.
+    ;
+    ; The descriptor table register is the caller's too. A loader thunking
+    ; down to real mode for a disk read expects its own table still loaded
+    ; when it goes back up.
+    push fs
+    sub sp, 6
+    mov bp, sp
+    o32 sgdt [bp]
+    call unreal_init
     push es
     push ds
 
@@ -2447,12 +2474,20 @@ ahci_rw:
 
     pop ds
     pop es
+    mov bp, sp
+    o32 lgdt [bp]
+    add sp, 6
+    pop fs
     popad
     clc
     ret
 .fail:
     pop ds
     pop es
+    mov bp, sp
+    o32 lgdt [bp]
+    add sp, 6
+    pop fs
     popad
     stc
     ret

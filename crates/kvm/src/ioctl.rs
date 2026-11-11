@@ -56,6 +56,7 @@ pub const KVM_SET_TSS_ADDR: u64 = io(0x47);
 pub const KVM_SET_IDENTITY_MAP_ADDR: u64 = iow(0x48, 8);
 pub const KVM_CREATE_IRQCHIP: u64 = io(0x60);
 pub const KVM_IRQ_LINE: u64 = iow(0x61, std::mem::size_of::<KvmIrqLevel>());
+pub const KVM_GET_IRQCHIP: u64 = iowr(0x62, 520);
 pub const KVM_CREATE_PIT2: u64 = iow(0x77, std::mem::size_of::<KvmPitConfig>());
 pub const KVM_RUN: u64 = io(0x80);
 
