@@ -57,6 +57,8 @@ pub const DEFAULT_IRQ: u8 = 5;
 const REG_GCAP: u64 = 0x00;
 const REG_VMIN: u64 = 0x02;
 const REG_VMAJ: u64 = 0x03;
+const REG_OUTPAY: u64 = 0x04;
+const REG_INPAY: u64 = 0x06;
 const REG_GCTL: u64 = 0x08;
 const REG_WAKEEN: u64 = 0x0C;
 const REG_STATESTS: u64 = 0x0E;
@@ -224,7 +226,17 @@ struct Codec {
     dac_stream: u8,
     /// The pin's control byte — whether its output is enabled.
     pin_ctl: u8,
+    /// The DAC's output amplifier: gain in steps for left and right, and
+    /// whether each is muted. This is the machine's volume control — an
+    /// operating system that finds it moves its master volume here rather
+    /// than scaling samples itself.
+    gain: [u8; 2],
+    mute: [bool; 2],
 }
+
+/// The amplifier's range: this many one-decibel steps, with the top step
+/// being no attenuation at all.
+const AMP_STEPS: u8 = 0x4A;
 
 impl Codec {
     fn new() -> Self {
@@ -233,6 +245,33 @@ impl Codec {
             dac_format: 0,
             dac_stream: 0,
             pin_ctl: 0,
+            gain: [AMP_STEPS; 2],
+            mute: [false; 2],
+        }
+    }
+
+    /// Apply the amplifier to sixteen-bit stereo samples, in place.
+    ///
+    /// Without this the amplifier is a pair of registers: the guest turns
+    /// its volume down, the registers change, and the sound is exactly as
+    /// loud as before.
+    fn amplify(&self, samples: &mut [u8]) {
+        if self.gain == [AMP_STEPS; 2] && self.mute == [false; 2] {
+            return; // unity: nothing to do, and the common case
+        }
+        let factor = |ch: usize| -> f32 {
+            if self.mute[ch] {
+                0.0
+            } else {
+                // One decibel a step, counted down from the top.
+                let db = f32::from(self.gain[ch].min(AMP_STEPS)) - f32::from(AMP_STEPS);
+                10f32.powf(db / 20.0)
+            }
+        };
+        let f = [factor(0), factor(1)];
+        for (i, s) in samples.chunks_exact_mut(2).enumerate() {
+            let v = f32::from(i16::from_le_bytes([s[0], s[1]])) * f[i & 1];
+            s.copy_from_slice(&(v as i16).to_le_bytes());
         }
     }
 
@@ -253,11 +292,31 @@ impl Codec {
                 self.dac_format = payload16;
                 return 0;
             }
-            // Set and get amplifier gain. There is no amplifier, so a gain
-            // written goes nowhere and the gain read back is none — not the
-            // word that was last written, which is what this used to return
-            // and which a driver reads as a gain and a mute bit.
-            0x3 | 0xB => return 0,
+            // Set amplifier gain and mute. The payload says which amplifier
+            // (output, bit 15) and which channels (left 13, right 12), then
+            // carries mute in bit 7 and the gain step below it.
+            0x3 => {
+                if nid == 2 && payload16 & (1 << 15) != 0 {
+                    for (ch, bit) in [(0, 13), (1, 12)] {
+                        if payload16 & (1 << bit) != 0 {
+                            self.gain[ch] = (payload16 & 0x7F) as u8;
+                            self.mute[ch] = payload16 & 0x80 != 0;
+                        }
+                    }
+                }
+                return 0;
+            }
+            // Get it back: one channel at a time, left if bit 13 is set. The
+            // answer is the mute bit and the step — not the word that was
+            // last written, which is what this once returned and which a
+            // driver reads as a gain it never set.
+            0xB => {
+                if nid != 2 || payload16 & (1 << 15) == 0 {
+                    return 0;
+                }
+                let ch = usize::from(payload16 & (1 << 13) == 0);
+                return u32::from(self.gain[ch]) | (u32::from(self.mute[ch]) << 7);
+            }
             _ => {}
         }
 
@@ -347,18 +406,20 @@ impl Codec {
             // converter, 4 is a pin complex. Both are stereo and can be
             // powered down; the pin has a connection list.
             //
-            // Neither claims an amplifier, because neither has one: the
-            // samples go out at the level they arrive at. Both used to set
-            // the amplifier bit while describing no amplifier — no steps, no
-            // range, no mute — which is a volume control with nothing behind
-            // it. With no amplifier here the operating system does the
-            // volume itself, in software.
-            //
-            // This did not by itself make Windows play: its endpoint still
-            // refuses every format (`waveOutOpen` answers WAVERR_BADFORMAT)
-            // before anything reaches the controller. That is still open.
-            (2, 0x09) => 1 | (1 << 10),
+            // The converter describes itself rather than leaning on the
+            // group's defaults: its own formats (bit 4) and its own
+            // amplifier (bits 2 and 3), which is the one volume control this
+            // card has. Both widgets used to set the amplifier bit while
+            // describing no amplifier at all — no steps, no range, no mute —
+            // which is a volume control with nothing behind it. The pin has
+            // none, and no longer says it does.
+            (2, 0x09) => 1 | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 10),
             (3, 0x09) => (4 << 20) | 1 | (1 << 8) | (1 << 10),
+            // The amplifier: it can mute, and runs from the bottom step up
+            // to no attenuation in steps of one decibel.
+            (2, 0x12) => {
+                (1 << 31) | (3 << 16) | (u32::from(AMP_STEPS) << 8) | u32::from(AMP_STEPS)
+            }
             // The pin can drive an output. Without this bit the jack is
             // considered input-only and the DAC behind it is unreachable.
             (3, 0x0C) => 1 << 4,
@@ -380,8 +441,6 @@ pub struct Hda {
     wakeen: u16,
     statests: u16,
     intctl: u32,
-    /// Per-stream interrupt flags; the controller bit lives in `rirbsts`.
-    stream_ints: u32,
 
     corb_base: u64,
     corb_wp: u16,
@@ -434,7 +493,6 @@ impl Hda {
             wakeen: 0,
             statests: 0,
             intctl: 0,
-            stream_ints: 0,
             corb_base: 0,
             corb_wp: 0,
             corb_rp: 0,
@@ -557,10 +615,15 @@ impl Hda {
         let mut budget = (total / 1_000_000_000) as usize;
         s.carry_ns_bytes = total % 1_000_000_000;
         budget = budget.min(MAX_BURST);
+        // Whole frames only, with the odd bytes left owing. A sample cut in
+        // half between two passes cannot be scaled by the amplifier — and is
+        // not a sample to whatever plays it, either.
+        let odd = budget % 4;
+        budget -= odd;
+        s.carry_ns_bytes += odd as u128 * 1_000_000_000;
 
         let is_output = idx >= NUM_INPUT;
         let mut moved: Vec<u8> = Vec::new();
-        let mut interrupt = false;
 
         while budget > 0 {
             let s = &self.streams[idx];
@@ -596,10 +659,9 @@ impl Hda {
             if s.entry_offset >= len {
                 s.entry_offset = 0;
                 if ioc {
+                    // Whether this interrupts is `intsts`' business: it
+                    // reads this bit against the stream's enable.
                     s.sts |= SDSTS_BCIS;
-                    if s.ctl & SDCTL_IOCE != 0 {
-                        interrupt = true;
-                    }
                 }
                 // Past the last valid entry, the list is a ring.
                 s.entry = if s.entry >= s.lvi as usize { 0 } else { s.entry + 1 };
@@ -608,6 +670,7 @@ impl Hda {
 
         if is_output && !moved.is_empty() {
             self.played_bytes += moved.len() as u64;
+            self.codec.amplify(&mut moved);
             if let Some(sink) = &mut self.sink {
                 sink.play(&moved);
             }
@@ -619,16 +682,29 @@ impl Hda {
             let lpib = self.streams[idx].lpib;
             bus.write32(self.dp_base + (idx as u64) * 8, lpib);
         }
-        if interrupt {
-            self.stream_ints |= 1 << idx;
-        }
     }
 
     /// What `INTSTS` reads: per-stream bits, the controller bit, and the
     /// global OR — each gated by its enable, because a masked interrupt is
     /// not pending, it is ignored.
     fn intsts(&self) -> u32 {
-        let mut v = self.stream_ints & self.intctl;
+        // A stream's bit is its own status showing through: pending while
+        // "buffer complete" is set and the stream asked to be told, and gone
+        // the moment the driver writes that status bit back.
+        //
+        // It was once a separate flag, set when a buffer finished and never
+        // cleared by anything. With the line pulsed that went unnoticed.
+        // With the line held as a level it is an interrupt that cannot be
+        // acknowledged: the first buffer to finish left the handler running
+        // back to back for as long as the stream played — forty million
+        // exits, and three seconds of tone taking two minutes to finish.
+        let mut v = 0u32;
+        for (i, s) in self.streams.iter().enumerate() {
+            if s.sts & SDSTS_BCIS != 0 && s.ctl & SDCTL_IOCE != 0 {
+                v |= 1 << i;
+            }
+        }
+        v &= self.intctl;
         if self.rirbsts & RIRBSTS_RESPONSE != 0 && self.intctl & INTCTL_CONTROLLER_ENABLE != 0 {
             v |= INTSTS_CONTROLLER;
         }
@@ -758,6 +834,20 @@ impl Mmio for Hda {
             REG_GCAP => u64::from((NUM_OUTPUT as u32) << 12 | (NUM_INPUT as u32) << 8 | 1),
             REG_VMIN => 0,
             REG_VMAJ => 1,
+            // How much the link can carry in each direction per frame, in
+            // sixteen-bit words: sixty out and twenty-nine in, which is what
+            // a single data line at 48 kHz frames holds.
+            //
+            // These read zero for a long time, and zero is not "unspecified",
+            // it is "none". Windows adds up what a stream needs against this
+            // before it allocates one, found no room for anything, and
+            // refused every stream without touching a stream register or
+            // sending the codec a format. The endpoint appeared, reported
+            // itself working, and had no format at all — so every attempt to
+            // play failed with "unsupported format", for a card whose formats
+            // were never the problem.
+            REG_OUTPAY => 0x3C,
+            REG_INPAY => 0x1D,
             REG_GCTL => u64::from(self.gctl),
             REG_WAKEEN => u64::from(self.wakeen),
             REG_STATESTS => u64::from(self.statests),
@@ -975,6 +1065,59 @@ mod tests {
         assert_eq!(c.config_read(8), CLASS_HDA);
         assert_eq!(c.mmio_read(REG_GCAP, 2), (4 << 12) | (4 << 8) | 1);
         assert_eq!(c.mmio_read(REG_VMAJ, 1), 1, "HDA 1.0");
+    }
+
+    /// The link has room for streams, and says so. Zero here is a card on
+    /// which no stream can ever be allocated, however sound the rest is.
+    #[test]
+    fn the_link_reports_room_for_streams() {
+        let c = controller();
+        assert_eq!(c.mmio_read(REG_OUTPAY, 2), 0x3C, "sixty words out per frame");
+        assert_eq!(c.mmio_read(REG_INPAY, 2), 0x1D, "twenty-nine in");
+    }
+
+    /// The converter has a real amplifier: what is set is what is read back,
+    /// a channel at a time, and it changes the samples.
+    #[test]
+    fn the_amplifier_holds_its_setting_and_scales_the_samples() {
+        let mut codec = Codec::new();
+        let ask = |c: &mut Codec, nid: u32, verb: u32| c.verb((nid << 20) | verb);
+        assert_ne!(ask(&mut codec, 2, 0xF0009) & (1 << 2), 0, "the DAC has an output amp");
+        assert_eq!(ask(&mut codec, 3, 0xF0009) & (1 << 2), 0, "the pin has none");
+        let caps = ask(&mut codec, 2, 0xF0012);
+        assert_ne!(caps & (1 << 31), 0, "it can mute");
+        assert_eq!((caps >> 8) & 0x7F, u32::from(AMP_STEPS), "and has a range");
+
+        // Unity to begin with: samples pass through untouched.
+        let mut pcm = 1000i16.to_le_bytes().repeat(2);
+        codec.amplify(&mut pcm);
+        assert_eq!(i16::from_le_bytes([pcm[0], pcm[1]]), 1000);
+
+        // Left down twenty decibels, right muted.
+        ask(&mut codec, 2, 0x30000 | 0xA000 | u32::from(AMP_STEPS - 20));
+        ask(&mut codec, 2, 0x30000 | 0x9000 | 0x80);
+        assert_eq!(ask(&mut codec, 2, 0xB0000 | 0xA000), u32::from(AMP_STEPS - 20));
+        assert_eq!(ask(&mut codec, 2, 0xB0000 | 0x8000) & 0x80, 0x80, "right reads muted");
+        codec.amplify(&mut pcm);
+        assert_eq!(i16::from_le_bytes([pcm[0], pcm[1]]), 100, "a tenth of the amplitude");
+        assert_eq!(i16::from_le_bytes([pcm[2], pcm[3]]), 0, "and silence on the right");
+    }
+
+    /// A stream's interrupt is its status showing through, so acknowledging
+    /// the status is what ends it. A flag kept apart from the status could
+    /// not be acknowledged at all once the line was held as a level.
+    #[test]
+    fn acknowledging_a_stream_ends_its_interrupt() {
+        let mut c = controller();
+        c.mmio_write(REG_GCTL, 4, u64::from(GCTL_CRST));
+        c.mmio_write(REG_INTCTL, 4, 0xC000_0000 | (1 << NUM_INPUT));
+        let out = NUM_INPUT;
+        c.streams[out].ctl = SDCTL_IOCE;
+        c.streams[out].sts |= SDSTS_BCIS;
+        assert_ne!(c.intsts() & INTSTS_GLOBAL, 0, "a finished buffer interrupts");
+        let sd = STREAM_BASE + out as u64 * STREAM_STRIDE;
+        c.mmio_write(sd + SD_STS, 1, u64::from(SDSTS_BCIS));
+        assert_eq!(c.intsts(), 0, "and writing the bit back clears it");
     }
 
     /// Coming out of reset is when the codec announces itself. A driver reads
