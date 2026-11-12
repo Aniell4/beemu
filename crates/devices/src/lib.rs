@@ -43,6 +43,10 @@ pub mod rtc;
 /// guest on the real network as a layer-two peer of its own.
 pub mod tap;
 
+/// The one service that link is missing: something to hand the guest an
+/// address when it asks for one.
+pub mod dhcp;
+
 /// The card the guest sees: an Intel 82574L, whose driver is in the box on
 /// both Linux and Windows.
 pub mod e1000;

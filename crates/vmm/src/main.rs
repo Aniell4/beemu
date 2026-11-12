@@ -192,15 +192,43 @@ fn ide_hard_disk(
 /// would then talk to a command engine, display pipes and power wells that are
 /// not there. A display that is claimed and then not driven is a black screen.
 ///
-/// So the adapter answers as something no vendor driver will claim, which
-/// leaves both systems on the generic path they already have for a VESA
-/// framebuffer — Windows' Basic Display Adapter, and Linux's `bochs-drm`,
-/// which is in-tree and gives real kernel modesetting for nothing. It is a
-/// recognisable identity to anyone looking for one, and pinning that down
-/// belongs with the rest of the machine profile rather than here; `BEEMU_GPU_ID`
-/// overrides it in the meantime.
-const DISPLAY_VENDOR: u16 = 0x1234;
-const DISPLAY_DEVICE: u16 = 0x1111;
+/// So the adapter answers as a real card that no current driver claims: a
+/// Tseng Labs ET6000, a PCI VGA card with a VESA BIOS and a linear
+/// framebuffer, which is all this adapter is either. Windows has no driver
+/// for it and runs it with its Basic Display Adapter; Linux has none in the
+/// kernel and runs it through the firmware's framebuffer. Both are the
+/// generic VESA path, which is the path this adapter actually implements.
+///
+/// It used to answer as `1234:1111`, which gets Linux's `bochs-drm` and real
+/// kernel modesetting for nothing — and is the identity of an emulator's
+/// display, readable by anything that lists the bus. `BEEMU_GPU_ID=1234:1111`
+/// brings that back for a guest where modesetting matters more than what the
+/// machine admits to.
+const DISPLAY_VENDOR: u16 = 0x100C;
+const DISPLAY_DEVICE: u16 = 0x3208;
+
+/// The display's identity, with `BEEMU_GPU_ID=vvvv:dddd` overriding it.
+fn display_identity() -> (u16, u16) {
+    let Ok(text) = std::env::var("BEEMU_GPU_ID") else {
+        return (DISPLAY_VENDOR, DISPLAY_DEVICE);
+    };
+    match parse_pci_id(&text) {
+        Some(id) => id,
+        None => {
+            eprintln!("beemu: BEEMU_GPU_ID={text} is not vvvv:dddd in hex; ignoring it");
+            (DISPLAY_VENDOR, DISPLAY_DEVICE)
+        }
+    }
+}
+
+/// A PCI identity written the way `lspci -n` prints one.
+fn parse_pci_id(text: &str) -> Option<(u16, u16)> {
+    let (vendor, device) = text.trim().split_once(':')?;
+    Some((
+        u16::from_str_radix(vendor, 16).ok()?,
+        u16::from_str_radix(device, 16).ok()?,
+    ))
+}
 
 /// Safety cap per batch of instructions before yielding to the event loop.
 const BATCH_SIZE: u64 = 500_000;
@@ -1027,7 +1055,10 @@ fn main() {
     };
     let gpu: Rc<RefCell<beemu_gpu::vbe::Display>> = Rc::new(RefCell::new(
         // Bus 0, device 2, function 0.
-        beemu_gpu::vbe::Display::new(2 << 11, DISPLAY_VENDOR, DISPLAY_DEVICE),
+        {
+            let (vendor, device) = display_identity();
+            beemu_gpu::vbe::Display::new(2 << 11, vendor, device)
+        },
     ));
 
     // Reachable through the bus for the software backends. Under KVM the same
@@ -1185,9 +1216,10 @@ fn main() {
     // link, which is a machine with an unplugged cable rather than a machine
     // whose network mysteriously does not exist.
     let tap = match beemu_devices::tap::Tap::open("beemu0") {
-        Ok(t) => {
+        Ok(mut t) => {
             // This is the interface the guest sits behind, so it is the one
-            // that gets an address, forwarding and translation.
+            // that gets an address, forwarding and translation — and a DHCP
+            // server, so the guest finds all of that out without being told.
             t.provision_host();
             println!("beemu: network on {}", t.name());
             Some(t)
@@ -1201,8 +1233,13 @@ fn main() {
         beemu_devices::e1000::E1000::new(
             // Bus 0, device 3, function 0.
             3 << 11,
-            // Locally administered, so it cannot collide with a real card.
-            [0x52, 0x54, 0x00, 0xBE, 0xEE, 0x00],
+            // An address from Intel's own block, as the card it claims to be
+            // would carry. The obvious alternative, a locally administered
+            // one, is what every virtual machine uses, and the prefix this
+            // had (52:54:00) is the single best-known of them. Colliding with
+            // a real card is not a risk: the guest's link is routed, not
+            // bridged, so no other card ever sees this address.
+            [0x00, 0x1B, 0x21, 0xBE, 0xEE, 0x00],
             tap,
         )
         .with_irq(pic.clone(), 11),
@@ -3509,6 +3546,17 @@ impl beemu_mem::Pio for A20Port {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The override is typed by hand, in the form `lspci -n` prints. A value
+    /// that does not parse must not quietly become some other card.
+    #[test]
+    fn a_display_identity_is_read_as_lspci_writes_it() {
+        assert_eq!(parse_pci_id("1234:1111"), Some((0x1234, 0x1111)));
+        assert_eq!(parse_pci_id(" 100c:3208\n"), Some((0x100C, 0x3208)));
+        assert_eq!(parse_pci_id("1234"), None);
+        assert_eq!(parse_pci_id("12345:1111"), None);
+        assert_eq!(parse_pci_id("vga:card"), None);
+    }
 
     /// The scancode table has to agree with set 1, or a scripted keystroke
     /// arrives as a different character than the one asked for.

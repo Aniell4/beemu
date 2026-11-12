@@ -13,6 +13,9 @@
 //! type rather than failing quietly and leaving a machine with no network and
 //! no explanation.
 
+use crate::dhcp::{self, Lease};
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::Command;
@@ -22,6 +25,17 @@ use std::process::Command;
 /// guest's link cannot collide with the real one this host is on.
 pub const HOST_CIDR: &str = "172.20.0.1/24";
 pub const GUEST_NET: &str = "172.20.0.0/24";
+/// The same network as the DHCP server speaks of it: the host's address, the
+/// one address it leases, and the mask. A test holds these to the strings
+/// above, since a guest told a gateway the host does not answer at is a guest
+/// with an address and nothing else.
+pub const HOST_IP: [u8; 4] = [172, 20, 0, 1];
+pub const GUEST_IP: [u8; 4] = [172, 20, 0, 2];
+pub const NETMASK: [u8; 4] = [255, 255, 255, 0];
+/// Handed out only when the host's own configuration names no server a guest
+/// could reach. A guest with an address and no resolver looks, to whoever is
+/// sitting at it, exactly like a guest with no network.
+const FALLBACK_DNS: [u8; 4] = [1, 1, 1, 1];
 
 /// `TUNSETIFF`, from `linux/if_tun.h`.
 const TUNSETIFF: libc::c_ulong = 0x4004_54CA;
@@ -41,6 +55,14 @@ struct IfReq {
 pub struct Tap {
     fd: OwnedFd,
     name: String,
+    /// What a guest asking for an address is told, once the host end has been
+    /// set up as its gateway. `None` until then: an interface that was only
+    /// attached to makes no promises about what is on it.
+    lease: Option<Lease>,
+    /// Answers from the DHCP server, waiting for the card to take them. They
+    /// are frames for the guest like any other and leave by `recv`, ahead of
+    /// whatever the kernel has queued.
+    answers: RefCell<VecDeque<Vec<u8>>>,
 }
 
 impl Tap {
@@ -76,9 +98,43 @@ impl Tap {
     ///
     /// Only the machine calls this, and only for the interface it is actually
     /// putting a guest behind.
-    pub fn provision_host(&self) {
+    pub fn provision_host(&mut self) {
         self.ensure_address();
         self.ensure_route_outward();
+        self.serve_addresses();
+    }
+
+    /// Start answering the guest's requests for an address.
+    ///
+    /// The host end has an address and routes outward, but nothing on the
+    /// link says so, and a guest does not guess: Windows straight out of its
+    /// installer sat on a 169.254 address with a healthy card until somebody
+    /// typed 172.20.0.2 into it by hand. So the link answers DHCP itself, as
+    /// the router at the far end of a real cable would.
+    ///
+    /// The answers have to come from the hardware address the host's
+    /// interface really has. The guest takes the gateway's address from them
+    /// and the kernel only accepts frames sent to its own.
+    fn serve_addresses(&mut self) {
+        let Some(server_mac) = hardware_address(&self.name) else {
+            println!(
+                "beemu: cannot read the hardware address of {}; the guest will \
+                 have to be given an address by hand",
+                self.name
+            );
+            return;
+        };
+        let mut dns = host_resolvers();
+        if dns.is_empty() {
+            dns.push(FALLBACK_DNS);
+        }
+        self.lease = Some(Lease {
+            server: HOST_IP,
+            server_mac,
+            client: GUEST_IP,
+            mask: NETMASK,
+            dns,
+        });
     }
 
     /// Give the host end an address on the guest's link, if it has none.
@@ -220,6 +276,8 @@ impl Tap {
         Ok(Self {
             fd,
             name: name.to_string(),
+            lease: None,
+            answers: RefCell::new(VecDeque::new()),
         })
     }
 
@@ -234,6 +292,14 @@ impl Tap {
     /// signals arrive without `SA_RESTART`, so an unretried write loses a
     /// frame every time one lands in this window.
     pub fn send(&self, frame: &[u8]) -> io::Result<usize> {
+        // A request for an address is answered here and goes no further. The
+        // host's kernel has nothing listening for it, and if something on the
+        // host did answer as well the guest would be choosing between two
+        // servers with one address.
+        if let Some(reply) = self.lease.as_ref().and_then(|l| dhcp::answer(frame, l)) {
+            self.answers.borrow_mut().push_back(reply);
+            return Ok(frame.len());
+        }
         loop {
             // SAFETY: writing `frame.len()` bytes from a slice we hold.
             let n = unsafe {
@@ -258,6 +324,11 @@ impl Tap {
     /// `Ok(None)` means nothing is queued, which is the common case and not
     /// an error.
     pub fn recv(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        if let Some(reply) = self.answers.borrow_mut().pop_front() {
+            let n = reply.len().min(buf.len());
+            buf[..n].copy_from_slice(&reply[..n]);
+            return Ok(Some(n));
+        }
         // SAFETY: reading into a slice we hold, at most its length.
         let n = unsafe {
             libc::read(
@@ -346,6 +417,32 @@ fn create(name: &str) -> io::Result<()> {
     )))
 }
 
+/// The interface's own hardware address, as the kernel publishes it.
+fn hardware_address(name: &str) -> Option<[u8; 6]> {
+    let text = std::fs::read_to_string(format!("/sys/class/net/{name}/address")).ok()?;
+    let mut mac = [0u8; 6];
+    let mut parts = text.trim().split(':');
+    for byte in &mut mac {
+        *byte = u8::from_str_radix(parts.next()?, 16).ok()?;
+    }
+    parts.next().is_none().then_some(mac)
+}
+
+/// The name servers the host itself uses, for the guest to use through it.
+///
+/// The resolver's own list is tried before `/etc/resolv.conf`: where a local
+/// resolver runs, the latter names only that resolver's loopback address,
+/// which is no use to another machine, and the former has the servers behind
+/// it.
+fn host_resolvers() -> Vec<[u8; 4]> {
+    ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"]
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .map(|conf| dhcp::resolvers_in(&conf))
+        .find(|found| !found.is_empty())
+        .unwrap_or_default()
+}
+
 /// Whether the interface has an address of its own yet.
 fn has_address(name: &str) -> bool {
     Command::new("ip")
@@ -383,6 +480,19 @@ mod tests {
     #[test]
     fn ifreq_is_the_size_the_kernel_expects() {
         assert_eq!(std::mem::size_of::<IfReq>(), 40);
+    }
+
+    /// The network is written down twice, once for `ip` and once for the DHCP
+    /// server. If they part company the guest is leased an address on a
+    /// network the host is not on.
+    #[test]
+    fn the_leased_network_is_the_one_the_host_is_given() {
+        let dotted = |a: [u8; 4]| std::net::Ipv4Addr::from(a).to_string();
+        assert_eq!(HOST_CIDR, format!("{}/24", dotted(HOST_IP)));
+        assert_eq!(GUEST_NET, "172.20.0.0/24");
+        assert_eq!(NETMASK, [255, 255, 255, 0], "which is what /24 means");
+        assert_eq!(GUEST_IP[..3], HOST_IP[..3], "the guest is on the host's network");
+        assert_ne!(GUEST_IP, HOST_IP);
     }
 
     /// A name that does not fit the field is refused rather than truncated

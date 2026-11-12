@@ -423,6 +423,14 @@ fn pci_root(m: &Machine) -> aml::Aml {
         // the devices below, not by the bridge.
         .word_io(0x0000, 0x0CF7, 0)
         .word_io(0x0D00, 0xFFFF, 0)
+        // The legacy video window. A VGA-class device owns this range by
+        // definition — it is not in any of its address registers — and an
+        // operating system adds it to what the display adapter needs. With
+        // the bridge not forwarding it, the adapter needed memory that no
+        // bridge above it could supply: Windows marked the display "cannot
+        // find enough free resources" (code 12) and ran it with no driver
+        // started, on whatever mode the firmware had left behind.
+        .dword_memory(0x000A_0000, 0x000B_FFFF)
         // Everything between the top of RAM and the local APIC belongs to
         // devices on the bus.
         .dword_memory(m.pci_hole, 0xFEBF_FFFF)

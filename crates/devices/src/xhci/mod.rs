@@ -39,9 +39,18 @@ use trb::{completion, kind, ConsumerRing, EventRing, Trb};
 /// PCI identity. The class is what matters: `0C0330` is a USB controller with
 /// an xHCI programming interface, and it is how both Linux and Windows decide
 /// to load the driver they already ship.
+///
+/// The vendor and device are the controller in the chipset the rest of the
+/// machine claims to have (see `docs/MACHINE_PROFILE.md`). Nothing binds on
+/// them, which is exactly why they were once left as an emulator's own
+/// numbers — and those numbers were then the first line of Device Manager
+/// saying what this machine is. Linux does key a few Intel quirks on the
+/// vendor: it writes port-routing registers in config space during hand-off,
+/// which land in registers this model does not have and are ignored, as
+/// writes to reserved config space are.
 const CLASS_XHCI: u32 = 0x0C03_3000;
-const VENDOR: u32 = 0x1B36;
-const DEVICE: u32 = 0x000D;
+const VENDOR: u32 = 0x8086;
+const DEVICE: u32 = 0xA36D;
 
 /// Where the register window sits, and how big it is.
 pub const DEFAULT_BAR: u64 = 0xFEA0_0000;
@@ -133,6 +142,8 @@ const PORT_INITIAL: u32 = PORT_POWER
 /// identical from outside — the device simply never appears. Reading the
 /// exchange back is the only way to see which step it was.
 pub static TRACE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+const TRACE_HEAD: usize = 120;
+const TRACE_TAIL: usize = 200;
 
 fn trace(what: impl FnOnce() -> String) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -140,9 +151,21 @@ fn trace(what: impl FnOnce() -> String) {
         return;
     }
     if let Ok(mut t) = TRACE.lock() {
-        if t.len() < 400 {
-            t.push(what());
+        let line = what();
+        // Something that happens every round while a report waits says it
+        // once, or it is all the trace would hold.
+        if t.last() == Some(&line) {
+            return;
         }
+        // The beginning and the end are both kept and the middle is what
+        // goes. Enumeration is at the beginning; whatever went wrong after it
+        // — a keyboard that enumerated and then never delivered a key — is at
+        // the end, and a trace that stopped when it was full showed only the
+        // half that had worked.
+        if t.len() >= TRACE_HEAD + TRACE_TAIL {
+            t.remove(TRACE_HEAD);
+        }
+        t.push(line);
     }
 }
 
@@ -739,6 +762,7 @@ impl Xhci {
         if dci == 1 {
             self.run_control(bus, id, port);
         } else {
+            trace(|| format!("bell slot{id} dci{dci}"));
             self.run_interrupt(bus, id, dci, port);
         }
     }
@@ -914,6 +938,12 @@ impl Xhci {
                 return;
             };
             let Some((t, at)) = self.endpoint(id, dci).and_then(|ep| ep.ring.pop(bus, 64)) else {
+                trace(|| {
+                    format!(
+                        "int slot{id} dci{dci}: a report waits and nothing is queued at {:#x}",
+                        mark.0
+                    )
+                });
                 return;
             };
 
@@ -946,6 +976,12 @@ impl Xhci {
             if n > 0 {
                 bus.write_bytes(t.parameter, &report[..n]);
             }
+            trace(|| {
+                format!(
+                    "int slot{id} dci{dci} want{want} gave{n} ioc={}",
+                    t.interrupt_on_completion()
+                )
+            });
             let left = (want - n) as u32;
             if let Some(ep) = self.endpoint(id, dci) {
                 ep.moved += n as u32;

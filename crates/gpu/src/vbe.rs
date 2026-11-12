@@ -522,7 +522,7 @@ mod tests {
     use super::*;
 
     fn adapter() -> Display {
-        Display::new(2 << 11, 0x1234, 0x1111)
+        Display::new(2 << 11, 0x100C, 0x3208)
     }
 
     fn set(d: &mut Display, index: u16, value: u16) {
