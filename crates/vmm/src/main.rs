@@ -1082,6 +1082,24 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // Which machine this is. With the host's processor in the guest, the
+    // board and chipset are the host's too, so the three agree; otherwise
+    // they are the profile's, which goes with the profile's processor.
+    let processor = if kvm_requested {
+        beemu::smbios::Processor::host()
+    } else {
+        beemu::smbios::Processor::profile()
+    };
+    let (chipset, board) = match kvm_requested
+        .then(|| beemu::identity::host(processor.signature))
+        .flatten()
+    {
+        Some((c, b)) => {
+            println!("beemu: this machine is a {} {}", b.vendor, b.name);
+            (Some(c), b)
+        }
+        None => (None, beemu::identity::Board::profile()),
+    };
     let display_id = display_identity();
     // The Bochs identity is a promise of the Bochs interface: Linux's driver
     // for it binds on the one and then goes looking for the other.
@@ -1230,12 +1248,18 @@ fn main() {
 
     // PCI host bridge.
     let pci_hb: Rc<RefCell<PciHostBridge>> = Rc::new(RefCell::new(PciHostBridge::new()));
-    pci_hb.borrow_mut().register(Box::new(IntelHostBridge::new()));
+    pci_hb.borrow_mut().register(Box::new(match chipset {
+        Some(c) => IntelHostBridge::new().with_identity(c.host_bridge),
+        None => IntelHostBridge::new(),
+    }));
     // Advertise the IDE controller so the kernel binds a storage
     // driver to the legacy ports and enumerates the disk.
     pci_hb.borrow_mut().register(Box::new(beemu_devices::PiixIdeController::new()));
     // The bridge the legacy devices are described as sitting behind.
-    pci_hb.borrow_mut().register(Box::new(beemu_devices::LpcBridge::new()));
+    pci_hb.borrow_mut().register(Box::new(match chipset {
+        Some(c) => beemu_devices::LpcBridge::new().with_identity(c.lpc),
+        None => beemu_devices::LpcBridge::new(),
+    }));
     // The display, so an operating system can find it and read where its
     // framebuffer is. A VGA-compatible controller in config space is how both
     // Linux and Windows decide which device is the machine's screen.
@@ -1248,7 +1272,14 @@ fn main() {
     // has loaded, which is the same job it does on real hardware.
     let usb = Rc::new(RefCell::new(
         // 00:14.0, where the chipset has it.
-        beemu_devices::xhci::Xhci::new(beemu_devices::pci::SLOT_XHCI).with_irq(pic.clone(), beemu_devices::xhci::DEFAULT_IRQ),
+        {
+            let x = beemu_devices::xhci::Xhci::new(beemu_devices::pci::SLOT_XHCI);
+            match chipset {
+                Some(c) => x.with_identity(c.xhci),
+                None => x,
+            }
+        }
+        .with_irq(pic.clone(), beemu_devices::xhci::DEFAULT_IRQ),
     ));
     pci_hb
         .borrow_mut()
@@ -1358,7 +1389,13 @@ fn main() {
     // rather than a machine with no sound card.
     let hda = Rc::new(RefCell::new(
         // 00:1F.3, a function of the same device as the LPC bridge.
-        beemu_devices::hda::Hda::new(beemu_devices::pci::SLOT_AUDIO)
+        {
+            let h = beemu_devices::hda::Hda::new(beemu_devices::pci::SLOT_AUDIO);
+            match chipset {
+                Some(c) => h.with_identity(c.audio),
+                None => h,
+            }
+        }
             .with_irq(pic.clone(), beemu_devices::hda::DEFAULT_IRQ),
     ));
     if env::var("BEEMU_HEADLESS").is_err() {
@@ -1385,7 +1422,13 @@ fn main() {
     let sata_sectors = sata.as_ref().map(|d| d.sectors()).unwrap_or(0);
     let ahci = Rc::new(RefCell::new(
         // 00:17.0.
-        beemu_devices::ahci::Ahci::new(beemu_devices::pci::SLOT_SATA, vec![sata])
+        {
+            let a = beemu_devices::ahci::Ahci::new(beemu_devices::pci::SLOT_SATA, vec![sata]);
+            match chipset {
+                Some(c) => a.with_identity(c.sata),
+                None => a,
+            }
+        }
             .with_irq(pic.clone(), beemu_devices::ahci::DEFAULT_IRQ),
     ));
     pci_hb
@@ -1624,14 +1667,8 @@ fn main() {
                 &mut bus,
                 &beemu::smbios::Machine {
                     ram_bytes: ram_size as u64,
-                    // Under hardware virtualisation the guest's processor is
-                    // this one, and the table has to agree with what the
-                    // guest finds when it asks the processor directly.
-                    cpu: if kvm_requested {
-                        beemu::smbios::Processor::host()
-                    } else {
-                        beemu::smbios::Processor::profile()
-                    },
+                    cpu: processor.clone(),
+                    board: board.clone(),
                     seed: h.finish(),
                 },
             );

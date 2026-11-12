@@ -74,6 +74,17 @@ const PORT_REGS: u64 = 0x400;
 /// How many devices can be addressed at once, and how many ports there are.
 const MAX_SLOTS: u8 = 32;
 const NUM_PORTS: usize = 2;
+/// SuperSpeed ports, after the others, with nothing plugged into them.
+///
+/// The keyboard and mouse are full-speed devices and need none of these.
+/// They are here because the controller is a USB 3 one and a USB 3
+/// controller has USB 3 ports: with none declared, Linux registered the
+/// controller's SuperSpeed root hub and then logged `hub doesn't have any
+/// ports!` about it, on every boot — a line no real machine produces.
+const SS_PORTS: usize = 2;
+/// What an empty, powered SuperSpeed port reads as: power on, the link
+/// listening for a partner (RxDetect).
+const PORT_SS_EMPTY: u32 = PORT_POWER | (5 << 5);
 
 /// Bits of `USBCMD`.
 const CMD_RUN: u32 = 1 << 0;
@@ -312,6 +323,13 @@ impl Xhci {
             port_changed: [true; NUM_PORTS],
             pending: Vec::new(),
         }
+    }
+
+    /// Answer as a particular generation's controller. See
+    /// [`crate::pci::Identity`].
+    pub fn with_identity(mut self, id: crate::pci::Identity) -> Self {
+        id.apply(&mut self.config);
+        self
     }
 
     pub fn with_irq(
@@ -1100,7 +1118,7 @@ impl Xhci {
             // CAPLENGTH in the low byte, HCIVERSION in the high half.
             0x00 => (CAP_LENGTH as u32) | (0x0110 << 16),
             // HCSPARAMS1: slots, one interrupter, and the ports.
-            0x04 => u32::from(MAX_SLOTS) | (1 << 8) | ((NUM_PORTS as u32) << 24),
+            0x04 => u32::from(MAX_SLOTS) | (1 << 8) | (((NUM_PORTS + SS_PORTS) as u32) << 24),
             0x08 => 0, // HCSPARAMS2: no scratchpad buffers wanted
             0x0C => 0, // HCSPARAMS3
             // HCCPARAMS1: 64-bit addressing, thirty-two byte contexts, and
@@ -1119,11 +1137,17 @@ impl Xhci {
     /// the devices never appear however well the rest of this works.
     fn ext_cap_read(&self, offset: u64) -> u32 {
         match offset - EXT_CAP_OFFSET {
-            // Supported Protocol: capability 2, no next one, USB 2.00.
-            0x00 => 2 | (0x02 << 24),
+            // Supported Protocol: capability 2, USB 2.00, and the next
+            // capability four dwords on.
+            0x00 => 2 | (4 << 8) | (0x02 << 24),
             0x04 => u32::from_le_bytes(*b"USB "),
             // The ports it covers: from port one, both of them.
             0x08 => 1 | ((NUM_PORTS as u32) << 8),
+            // The same again for USB 3.00, the last capability: the ports
+            // after those.
+            0x10 => 2 | (0x03 << 24),
+            0x14 => u32::from_le_bytes(*b"USB "),
+            0x18 => (NUM_PORTS as u32 + 1) | ((SS_PORTS as u32) << 8),
             _ => 0,
         }
     }
@@ -1156,7 +1180,7 @@ impl Mmio for Xhci {
     fn mmio_read(&self, offset: u64, _len: u8) -> u64 {
         let v: u32 = if offset < CAP_LENGTH {
             self.cap_read(offset)
-        } else if (EXT_CAP_OFFSET..EXT_CAP_OFFSET + 0x10).contains(&offset) {
+        } else if (EXT_CAP_OFFSET..EXT_CAP_OFFSET + 0x20).contains(&offset) {
             self.ext_cap_read(offset)
         } else if offset >= DOORBELL_OFFSET {
             0
@@ -1177,6 +1201,18 @@ impl Mmio for Xhci {
                 let port = ((op - PORT_REGS) / 0x10) as usize;
                 if (op - PORT_REGS).is_multiple_of(0x10) {
                     self.portsc[port]
+                } else {
+                    0
+                }
+            } else if (PORT_REGS + (NUM_PORTS as u64) * 0x10
+                ..PORT_REGS + ((NUM_PORTS + SS_PORTS) as u64) * 0x10)
+                .contains(&op)
+            {
+                // A SuperSpeed port. Nothing is ever plugged into one, so it
+                // has no state to keep: writes to it fall through to nothing
+                // and it always reads as empty.
+                if (op - PORT_REGS).is_multiple_of(0x10) {
+                    PORT_SS_EMPTY
                 } else {
                     0
                 }
@@ -1381,7 +1417,7 @@ mod tests {
         assert_eq!(c.mmio_read(0x18, 4), RUNTIME_OFFSET, "runtime");
         let hcs1 = c.mmio_read(0x04, 4);
         assert_eq!(hcs1 & 0xFF, u64::from(MAX_SLOTS), "slots");
-        assert_eq!(hcs1 >> 24, NUM_PORTS as u64, "ports");
+        assert_eq!(hcs1 >> 24, (NUM_PORTS + SS_PORTS) as u64, "ports");
         assert_eq!(
             (c.mmio_read(0x10, 4) >> 16) * 4,
             EXT_CAP_OFFSET,
@@ -1409,6 +1445,29 @@ mod tests {
     /// until software reset the controller, the kernel's hand-off quirk sat
     /// waiting for it to clear before it would even issue the reset — seven
     /// and a half seconds of every boot, spent on a wait that could never end.
+    /// A USB 3 controller has USB 3 ports, declared after the others, and
+    /// with nothing in them they read as empty whatever is written.
+    #[test]
+    fn the_superspeed_ports_exist_and_are_empty() {
+        let mut c = controller();
+        let d0 = c.mmio_read(EXT_CAP_OFFSET, 4);
+        assert_eq!((d0 >> 8) & 0xFF, 4, "the first capability points at a second");
+        let d1 = c.mmio_read(EXT_CAP_OFFSET + 0x10, 4);
+        assert_eq!(d1 & 0xFF, 2, "another Supported Protocol capability");
+        assert_eq!(d1 >> 24, 3, "USB 3");
+        assert_eq!((d1 >> 8) & 0xFF, 0, "and the last");
+        let ports = c.mmio_read(EXT_CAP_OFFSET + 0x18, 4);
+        assert_eq!(ports & 0xFF, NUM_PORTS as u64 + 1, "starting after the USB 2 ports");
+        assert_eq!((ports >> 8) & 0xFF, SS_PORTS as u64);
+
+        let at = CAP_LENGTH + PORT_REGS + (NUM_PORTS as u64) * 0x10;
+        let sc = c.mmio_read(at, 4) as u32;
+        assert_eq!(sc & PORT_CONNECTED, 0, "nothing plugged in");
+        assert_eq!(sc & PORT_POWER, PORT_POWER, "but powered");
+        c.mmio_write(at, 4, u64::from(PORT_RESET));
+        assert_eq!(c.mmio_read(at, 4) as u32, sc, "and a reset finds nothing to reset");
+    }
+
     #[test]
     fn it_starts_halted_but_ready() {
         let mut c = controller();

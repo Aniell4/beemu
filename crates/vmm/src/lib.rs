@@ -24,6 +24,10 @@ pub mod acpi;
 /// firmware is, what processor and memory are fitted.
 pub mod smbios;
 
+/// Which machine that is: the board and chipset that go with the processor
+/// the guest will find.
+pub mod identity;
+
 /// The window, on a thread of its own, so that drawing and executing do not
 /// wait on each other.
 pub mod screen;

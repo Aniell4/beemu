@@ -13,12 +13,11 @@
 //! Windows showed a BIOS version consisting of the ACPI vendor string and a
 //! blank where the manufacturer goes.
 //!
-//! What they say follows `docs/MACHINE_PROFILE.md`: an ASUS Q370 board with
-//! AMI firmware. Two things do not, because they are not the profile's to
-//! decide. The processor is described as whatever the guest will actually
-//! find when it asks the processor, since a table naming one chip above a
-//! CPUID naming another is a contradiction nobody has to look hard for. And
-//! the memory is whatever was really given to the machine.
+//! Which board they name is decided in [`crate::identity`], because it has to
+//! go with the processor. The processor is described as whatever the guest
+//! will actually find when it asks the processor, since a table naming one
+//! chip above a CPUID naming another is a contradiction nobody has to look
+//! hard for. And the memory is whatever was really given to the machine.
 
 use beemu_mem::Bus;
 
@@ -133,6 +132,9 @@ impl Processor {
 pub struct Machine {
     pub ram_bytes: u64,
     pub cpu: Processor,
+    /// The board and its firmware. See [`crate::identity`] for where this
+    /// comes from and why it follows the processor.
+    pub board: crate::identity::Board,
     /// Something particular to this machine — its disk, say — from which its
     /// serial numbers are drawn. Every machine carrying the same serials
     /// would be as recognisable as carrying none.
@@ -246,48 +248,46 @@ fn structures(m: &Machine) -> Vec<Vec<u8>> {
     // Type 0: the firmware.
     out.push(
         Structure::new(0, HANDLE_BIOS)
-            .string("American Megatrends Inc.")
-            .string("2401")
+            .string(&m.board.bios_vendor)
+            .string(&m.board.bios_version)
             .u16(0xF000) // where the firmware's code segment starts
-            .string("07/12/2019")
+            .string(&m.board.bios_date)
             .u8(0xFF) // a sixteen-megabyte flash part
             // What the firmware can do: PCI, upgradeable, shadowed, boots
             // from CD, selectable boot, enhanced disk services.
             .u64((1 << 7) | (1 << 11) | (1 << 12) | (1 << 15) | (1 << 16) | (1 << 19))
             .u8(0x03) // ACPI, USB legacy
             .u8(0x05) // boot specification, targeted content distribution
-            .u8(5) // firmware release 5.12
-            .u8(12)
+            .u8(m.board.bios_release.0)
+            .u8(m.board.bios_release.1)
             .u8(0xFF) // no embedded controller firmware to report
             .u8(0xFF)
             .finish(),
     );
 
-    // Type 1: the system. A retail board is sold without a system around it
-    // and its maker leaves these as the placeholders they are; that is what
-    // one of these boards really reports.
+    // Type 1: the system.
     let mut uuid = [0u8; 16];
     uuid[..8].copy_from_slice(&mix(m.seed, 1).to_le_bytes());
     uuid[8..].copy_from_slice(&mix(m.seed, 2).to_le_bytes());
     out.push(
         Structure::new(1, HANDLE_SYSTEM)
-            .string("System manufacturer")
-            .string("System Product Name")
-            .string("System Version")
+            .string(&m.board.system_vendor)
+            .string(&m.board.system_name)
+            .string(&m.board.system_version)
             .string("System Serial Number")
             .raw(&uuid)
             .u8(0x06) // woken by the power switch
-            .string("SKU")
-            .string("To be filled by O.E.M.")
+            .string(&m.board.system_sku)
+            .string(&m.board.system_family)
             .finish(),
     );
 
     // Type 2: the board, which is where the real name is.
     out.push(
         Structure::new(2, HANDLE_BOARD)
-            .string("ASUSTeK COMPUTER INC.")
-            .string("PRIME Q370M-C")
-            .string("Rev X.0x")
+            .string(&m.board.vendor)
+            .string(&m.board.name)
+            .string(&m.board.version)
             .string(&format!("{:015}", mix(m.seed, 3) % 1_000_000_000_000_000))
             .string("Default string")
             .u8(0x09) // a hosting board, and replaceable
@@ -323,7 +323,7 @@ fn structures(m: &Machine) -> Vec<Vec<u8>> {
     let mhz = m.cpu.mhz();
     out.push(
         Structure::new(4, HANDLE_CPU)
-            .string("LGA1151")
+            .string(&m.board.socket)
             .u8(0x03) // central processor
             .u8(m.cpu.family())
             .string(m.cpu.maker())
@@ -489,6 +489,7 @@ mod tests {
         Machine {
             ram_bytes: 4 << 30,
             cpu: Processor::profile(),
+            board: crate::identity::Board::profile(),
             seed: 7,
         }
     }

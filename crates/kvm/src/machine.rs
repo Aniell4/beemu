@@ -43,10 +43,12 @@ fn msr_read(index: u32) -> Option<u64> {
         // must not be zero — it is a divisor in anything that partitions work
         // by core.
         0x35 => Some((1 << 16) | 1),
-        // MSR_PLATFORM_INFO: the non-turbo ratio in bits 15:8. A ratio of
-        // zero is a processor that runs at zero hertz, so it has to carry
-        // something plausible: 24, for the 2.4 GHz a modest part ships at.
-        0xCE => Some(24 << 8),
+        // MSR_PLATFORM_INFO: the non-turbo ratio in bits 15:8, in units of
+        // the 100 MHz bus clock. A ratio of zero is a processor that runs at
+        // zero hertz, and a fixed one is a processor whose name says one
+        // speed while this register says another — it was 24, on a guest
+        // whose brand string read 3.60GHz. So it is the speed in the name.
+        0xCE => Some(u64::from(rated_ratio()) << 8),
         // MSR_RAPL_POWER_UNIT: the energy/power/time units the power meters
         // are denominated in. The customary value on client parts.
         0x606 => Some(0x000A_0E03),
@@ -55,6 +57,38 @@ fn msr_read(index: u32) -> Option<u64> {
         0x1A2 => Some(100 << 16),
         _ => None,
     }
+}
+
+/// The processor's rated speed as a multiple of 100 MHz, read from the one
+/// place it is stated: the "@ 3.60GHz" at the end of the brand string, which
+/// is the host's and therefore the guest's.
+fn rated_ratio() -> u8 {
+    static RATIO: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *RATIO.get_or_init(|| {
+        let mut brand = Vec::new();
+        for leaf in 0x8000_0002u32..=0x8000_0004 {
+            let r = core::arch::x86_64::__cpuid(leaf);
+            for reg in [r.eax, r.ebx, r.ecx, r.edx] {
+                brand.extend_from_slice(&reg.to_le_bytes());
+            }
+        }
+        ratio_in(&String::from_utf8_lossy(&brand))
+    })
+}
+
+/// The ratio a brand string states, or a plausible one where it states none.
+fn ratio_in(brand: &str) -> u8 {
+    brand
+        .rfind("GHz")
+        .and_then(|at| {
+            let start = brand[..at]
+                .rfind(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .map_or(0, |i| i + 1);
+            brand[start..at].parse::<f32>().ok()
+        })
+        .map(|ghz| (ghz * 10.0).round() as u8)
+        .filter(|r| *r > 0)
+        .unwrap_or(32)
 }
 
 /// A vCPU bound to a bus, run until something needs the caller's attention.
@@ -352,5 +386,20 @@ pub fn mode_of(sregs: &KvmSregs) -> &'static str {
         "protected"
     } else {
         "real"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The speed register has to say what the name says.
+    #[test]
+    fn the_rated_ratio_is_the_speed_in_the_name() {
+        assert_eq!(ratio_in("Intel(R) Core(TM) i9-10850K CPU @ 3.60GHz"), 36);
+        assert_eq!(ratio_in("Intel(R) Core(TM) i7-8700 CPU @ 3.20GHz"), 32);
+        assert_eq!(ratio_in("Intel(R) Xeon(R) CPU @ 2.2GHz"), 22);
+        assert_eq!(ratio_in("AMD Ryzen 7 5800X 8-Core Processor"), 32, "none stated");
+        assert_eq!(ratio_in(""), 32);
     }
 }

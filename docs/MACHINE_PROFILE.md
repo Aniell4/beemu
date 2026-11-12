@@ -71,6 +71,13 @@ Implement the **whitelist** a real i7-8700 exposes, with values matching a bare-
 
 Chipset functions carry the board's subsystem identity, 1043:8694.
 
+**Under KVM this table is a fallback.** The guest's processor is the host's
+there, so the chipset and board that go with it are the host's too: when the
+host has an Intel chipset with these five functions at these addresses, the
+machine takes their device, revision and subsystem numbers and the board's
+name from the host (`crates/vmm/src/identity.rs`). Serial numbers are never
+copied. `BEEMU_IDENTITY=profile` keeps the table above regardless.
+
 Two things on the bus are not part of this chipset. The network card is an
 82574L on an add-in card (subsystem 8086:A01F, Intel's Gigabit CT Desktop
 Adapter) at 00:03.0. And the CD-ROM still hangs off a PIIX3 IDE function at

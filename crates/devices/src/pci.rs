@@ -296,6 +296,39 @@ impl Device for PciHostBridge {
 /// function on no board at all, which is not something a real one can be.
 pub const BOARD_SUBSYSTEM: u32 = 0x8694_1043;
 
+/// Which part a chipset function is, where that is not the default.
+///
+/// The functions default to one chipset's numbers, but the chipset has to be
+/// the one that goes with the processor, and under hardware virtualisation
+/// the processor is whatever the host has. A tenth-generation processor on a
+/// board whose every function says "300 series" is a machine that cannot be
+/// built — the socket is different. So the machine can tell each function
+/// which generation it belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub device: u16,
+    pub revision: u8,
+    /// Subsystem vendor in the low half, subsystem device in the high.
+    pub subsystem: u32,
+}
+
+impl Identity {
+    /// Write this identity into a config space held as dwords, leaving the
+    /// vendor and the class code as the device set them.
+    pub fn apply(&self, config: &mut [u32; 64]) {
+        config[0] = (config[0] & 0xFFFF) | (u32::from(self.device) << 16);
+        config[2] = (config[2] & !0xFF) | u32::from(self.revision);
+        config[11] = self.subsystem;
+    }
+
+    /// The same, into a config space held as bytes.
+    fn apply_bytes(&self, cs: &mut [u8; 256]) {
+        cs[2..4].copy_from_slice(&self.device.to_le_bytes());
+        cs[0x08] = self.revision;
+        cs[0x2C..0x30].copy_from_slice(&self.subsystem.to_le_bytes());
+    }
+}
+
 /// Where the chipset's functions sit, which is fixed by the chipset and the
 /// same on every board built round it. Operating systems do not care, but
 /// anything comparing the machine against a real one of its kind finds the
@@ -335,6 +368,11 @@ impl LpcBridge {
         cs[0x0E] = 0x80; // header type 0, multi-function
         cs[0x2C..0x30].copy_from_slice(&BOARD_SUBSYSTEM.to_le_bytes());
         Self { config_space: cs }
+    }
+
+    pub fn with_identity(mut self, id: Identity) -> Self {
+        id.apply_bytes(&mut self.config_space);
+        self
     }
 }
 
@@ -407,6 +445,11 @@ impl IntelHostBridge {
             bdf: 0x0000, // bus=0, device=0, function=0
             config_space: cs,
         }
+    }
+
+    pub fn with_identity(mut self, id: Identity) -> Self {
+        id.apply_bytes(&mut self.config_space);
+        self
     }
 
     fn bdf_from(bus: u8, device: u8, function: u8) -> u32 {

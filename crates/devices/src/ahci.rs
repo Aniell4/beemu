@@ -253,6 +253,13 @@ impl Ahci {
         }
     }
 
+    /// Answer as a particular generation's controller. See
+    /// [`crate::pci::Identity`].
+    pub fn with_identity(mut self, id: crate::pci::Identity) -> Self {
+        id.apply(&mut self.config);
+        self
+    }
+
     pub fn with_irq(
         mut self,
         pic: std::rc::Rc<std::cell::RefCell<crate::pic::Pic>>,
