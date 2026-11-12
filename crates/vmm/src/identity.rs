@@ -34,6 +34,11 @@ pub struct Chipset {
     pub sata: Identity,
     pub lpc: Identity,
     pub audio: Identity,
+    /// The ports cards go in: the processor's graphics port and one of the
+    /// chipset's. Optional, because a board with nothing in a slot hides
+    /// the slot's port, and the absence says nothing about the chipset.
+    pub graphics_port: Option<Identity>,
+    pub root_port: Option<Identity>,
 }
 
 /// What the firmware tables say about the board and its firmware.
@@ -145,6 +150,12 @@ pub fn host_chipset_at(root: &Path) -> Option<Chipset> {
         sata: host_function(root, "0000:00:17.0", 0x0106)?,
         lpc: host_function(root, "0000:00:1f.0", 0x0601)?,
         audio: host_function(root, "0000:00:1f.3", 0x0403)?,
+        graphics_port: host_function(root, "0000:00:01.0", 0x0604),
+        // Whichever of the chipset's ports the host has in use; they are
+        // the same part under consecutive numbers.
+        root_port: ["0000:00:1c.0", "0000:00:1d.0", "0000:00:1b.0"]
+            .iter()
+            .find_map(|at| host_function(root, at, 0x0604)),
     })
 }
 

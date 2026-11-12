@@ -875,7 +875,23 @@ fn machine_description(pio: &mut PioBusImpl) -> beemu::acpi::Machine {
                 continue; // nothing at this function
             }
 
-            pio.pio_write32(PCI_CONFIG_ADDRESS, at(0x3C));
+            // A bridge interrupts on behalf of the card behind it: the
+            // card's pin reaches the interrupt controller as one of the
+            // bridge's, and an operating system looks the route up under the
+            // bridge's slot. So for a bridge, the pin and line to describe
+            // are the card's — the one device on the bus the bridge leads
+            // to. Without this the network card, once it was put in a slot,
+            // had a pin that led nowhere any table mentioned.
+            pio.pio_write32(PCI_CONFIG_ADDRESS, at(0x0C));
+            let is_bridge = (pio.pio_read32(PCI_CONFIG_DATA) >> 16) & 0x7F == 1;
+            let interrupt_at = if is_bridge {
+                pio.pio_write32(PCI_CONFIG_ADDRESS, at(0x18));
+                let secondary = (pio.pio_read32(PCI_CONFIG_DATA) >> 8) & 0xFF;
+                0x8000_0000u32 | (secondary << 16) | 0x3C
+            } else {
+                at(0x3C)
+            };
+            pio.pio_write32(PCI_CONFIG_ADDRESS, interrupt_at);
             let intr = pio.pio_read32(PCI_CONFIG_DATA);
             let line = intr as u8;
             let pin = (intr >> 8) as u8;
@@ -1083,7 +1099,7 @@ fn main() {
     let gpu: Rc<RefCell<beemu_gpu::vbe::Display>> = Rc::new(RefCell::new(
         // Bus 0, device 2, function 0.
         {
-            let d = beemu_gpu::vbe::Display::new(2 << 11, display_id.0, display_id.1);
+            let d = beemu_gpu::vbe::Display::new(0, display_id.0, display_id.1);
             if bochs_display {
                 d.with_bochs_interface()
             } else {
@@ -1236,9 +1252,29 @@ fn main() {
     // The display, so an operating system can find it and read where its
     // framebuffer is. A VGA-compatible controller in config space is how both
     // Linux and Windows decide which device is the machine's screen.
-    pci_hb
-        .borrow_mut()
-        .register(Box::new(beemu_gpu::vbe::DisplayPci(gpu.clone())));
+    //
+    // It is a card, so it is in a slot: the graphics port at 00:01.0, with
+    // the card on the bus behind it. The port forwards what the card
+    // occupies — its framebuffer, its register block, and the legacy VGA
+    // ranges that make it the display the machine starts on.
+    {
+        use beemu_devices::pci::{RootPort, Windows, SLOT_GRAPHICS_PORT};
+        use beemu_gpu::vbe::{LFB_BASE, REGISTER_BASE, VRAM_BYTES};
+        let port = RootPort::new(SLOT_GRAPHICS_PORT, 0x1901, 1, 2);
+        let port = match chipset.and_then(|c| c.graphics_port) {
+            Some(id) => port.with_identity(id),
+            None => port,
+        };
+        pci_hb.borrow_mut().register(Box::new(port.with_card(
+            Box::new(beemu_gpu::vbe::DisplayPci(gpu.clone())),
+            Windows {
+                io: Some((REGISTER_BASE & 0xF000, REGISTER_BASE | 0x0FFF)),
+                memory: None,
+                prefetchable: Some((LFB_BASE as u32, (LFB_BASE + VRAM_BYTES - 1) as u32)),
+                vga: true,
+            },
+        )));
+    }
 
     // The USB controller, and the keyboard and mouse on it. This is where
     // input is meant to arrive: the 8042 above is what answers before a driver
@@ -1283,8 +1319,8 @@ fn main() {
     };
     let nic = Rc::new(RefCell::new(
         beemu_devices::e1000::E1000::new(
-            // Bus 0, device 3, function 0.
-            3 << 11,
+            // The only device on its bus: see the slot it is put in, below.
+            0,
             // An address from Intel's own block, as the card it claims to be
             // would carry. The obvious alternative, a locally administered
             // one, is what every virtual machine uses, and the prefix this
@@ -1296,9 +1332,24 @@ fn main() {
         )
         .with_irq(pic.clone(), 11),
     ));
-    pci_hb
-        .borrow_mut()
-        .register(Box::new(beemu_devices::e1000::E1000Pci(nic.clone())));
+    // A card as well, in the chipset's first slot at 00:1C.0.
+    {
+        use beemu_devices::e1000::DEFAULT_BAR;
+        use beemu_devices::pci::{RootPort, Windows, SLOT_ROOT_PORT};
+        let port = RootPort::new(SLOT_ROOT_PORT, 0xA338, 2, 5);
+        let port = match chipset.and_then(|c| c.root_port) {
+            Some(id) => port.with_identity(id),
+            None => port,
+        };
+        pci_hb.borrow_mut().register(Box::new(port.with_card(
+            Box::new(beemu_devices::e1000::E1000Pci(nic.clone())),
+            Windows {
+                // The megabyte the card's registers are in.
+                memory: Some((DEFAULT_BAR as u32 & 0xFFF0_0000, DEFAULT_BAR as u32 | 0x000F_FFFF)),
+                ..Windows::default()
+            },
+        )));
+    }
     bus.register_mmio(
         beemu_devices::e1000::DEFAULT_BAR,
         beemu_devices::e1000::BAR_LEN,

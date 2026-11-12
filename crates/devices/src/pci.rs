@@ -31,6 +31,20 @@ pub trait PciDevice {
     fn name(&self) -> &str {
         "pci device"
     }
+    /// A device behind this one, for a function that is a bridge: the device
+    /// at `device.function` on bus `bus`, if that bus is the one this bridge
+    /// leads to. Everything that is not a bridge has nothing behind it.
+    fn behind(&self, _bus: u8, _device: u8, _function: u8) -> Option<&dyn PciDevice> {
+        None
+    }
+    fn behind_mut(
+        &mut self,
+        _bus: u8,
+        _device: u8,
+        _function: u8,
+    ) -> Option<&mut (dyn PciDevice + 'static)> {
+        None
+    }
 }
 
 /// PCI configuration address register state.
@@ -124,7 +138,17 @@ impl PciHostBridge {
 
     /// Find a device by bus:device.function.
     fn find(&self, bus: u8, device: u8, function: u8) -> Option<&dyn PciDevice> {
-        let bdf = (bus as u32) << 16 | (device as u32) << 11 | (function as u32) << 8;
+        // Anything not on the root bus is behind a bridge, and which bridge
+        // is the bridges' to say: the bus number a bridge leads to is a
+        // register software writes, not a fact fixed when the machine was
+        // built.
+        if bus != 0 {
+            return self
+                .devices
+                .iter()
+                .find_map(|d| d.behind(bus, device, function));
+        }
+        let bdf = (device as u32) << 11 | (function as u32) << 8;
         self.devices
             .iter()
             .find(|d| d.bdf() == bdf)
@@ -132,7 +156,13 @@ impl PciHostBridge {
     }
 
     fn find_mut(&mut self, bus: u8, device: u8, function: u8) -> Option<&mut (dyn PciDevice + 'static)> {
-        let bdf = (bus as u32) << 16 | (device as u32) << 11 | (function as u32) << 8;
+        if bus != 0 {
+            return self
+                .devices
+                .iter_mut()
+                .find_map(|d| d.behind_mut(bus, device, function));
+        }
+        let bdf = (device as u32) << 11 | (function as u32) << 8;
         self.devices
             .iter_mut()
             .find(|d| d.bdf() == bdf)
@@ -337,6 +367,192 @@ pub const SLOT_XHCI: u32 = 0x14 << 11;
 pub const SLOT_SATA: u32 = 0x17 << 11;
 pub const SLOT_LPC: u32 = 0x1F << 11;
 pub const SLOT_AUDIO: u32 = (0x1F << 11) | (3 << 8);
+
+/// Where the two slots a card can go are: the processor's own graphics port,
+/// and the first of the chipset's general-purpose ones.
+pub const SLOT_GRAPHICS_PORT: u32 = 0x01 << 11;
+pub const SLOT_ROOT_PORT: u32 = 0x1C << 11;
+
+/// What a bridge forwards to the bus behind it: the address ranges its
+/// card occupies. `None` is a window closed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Windows {
+    /// I/O ports, first and last, in units the bridge can express (4 KiB).
+    pub io: Option<(u16, u16)>,
+    /// Memory, first and last byte, in megabytes.
+    pub memory: Option<(u32, u32)>,
+    /// Prefetchable memory, likewise.
+    pub prefetchable: Option<(u32, u32)>,
+    /// Whether the legacy VGA ranges go this way, which is what makes the
+    /// card behind this bridge the machine's display.
+    pub vga: bool,
+}
+
+/// A PCI Express root port: a bridge from the root bus to one slot, with
+/// one card in it.
+///
+/// Nothing on a real board that came on a card sits on the root bus. The
+/// root bus holds the chipset; a card is in a slot, and a slot is the far
+/// side of a bridge. The network card and the display used to answer at
+/// 00:03.0 and 00:02.0, beside the chipset's own functions — an arrangement
+/// that works, since nothing an operating system does needs the bridge, and
+/// that no machine with slots has.
+///
+/// The bridge does no forwarding of its own here. The card's registers are
+/// reached wherever the card says they are; what the bridge contributes is
+/// the structure a guest sees when it walks the bus, and windows that agree
+/// with where the card is.
+pub struct RootPort {
+    bdf: u32,
+    config: [u32; 64],
+    card: Option<Box<dyn PciDevice>>,
+}
+
+/// Offsets of the capabilities in a root port's config space.
+const PORT_CAP_EXPRESS: usize = 0x40;
+const PORT_CAP_SUBSYSTEM: usize = 0x80;
+
+impl RootPort {
+    /// A port at `bdf` whose slot is bus `secondary`, as firmware numbers
+    /// buses before an operating system gets to them. `number` is the port's
+    /// own number, which its link capabilities report.
+    pub fn new(bdf: u32, device: u16, secondary: u8, number: u8) -> Self {
+        let mut config = [0u32; 64];
+        config[0] = 0x8086 | (u32::from(device) << 16);
+        // I/O, memory and bus mastering on; a capability list.
+        config[1] = 0x0010_0007;
+        config[2] = 0x0604_0000; // PCI-to-PCI bridge
+        config[3] = 0x0001_0000; // header type 1
+        // Primary bus 0, the slot's bus, and nothing beyond it.
+        config[6] = (u32::from(secondary) << 8) | (u32::from(secondary) << 16);
+        config[13] = PORT_CAP_EXPRESS as u32;
+
+        // PCI Express: version 2, a root port, with a slot.
+        let e = PORT_CAP_EXPRESS / 4;
+        config[e] = 0x10 | ((PORT_CAP_SUBSYSTEM as u32) << 8) | (0x0142 << 16);
+        config[e + 1] = 0x8000; // role-based error reporting
+        // Link: 8 GT/s, one lane, and this port's number.
+        config[e + 3] = 0x13 | (u32::from(number) << 24);
+        // Link status: trained, at 2.5 GT/s, one lane, data link up.
+        config[e + 4] = 0x2011 << 16;
+        // Slot status: a card is present.
+        config[e + 6] = 0x0040 << 16;
+
+        // The board's subsystem identity. A bridge has no room for it in
+        // its header, so it has a capability for the purpose.
+        let s = PORT_CAP_SUBSYSTEM / 4;
+        config[s] = 0x0D;
+        config[s + 1] = BOARD_SUBSYSTEM;
+
+        let mut port = Self {
+            bdf,
+            config,
+            card: None,
+        };
+        port.set_windows(Windows::default());
+        port
+    }
+
+    /// Answer as a particular generation's port.
+    pub fn with_identity(mut self, id: Identity) -> Self {
+        self.config[0] = (self.config[0] & 0xFFFF) | (u32::from(id.device) << 16);
+        self.config[2] = (self.config[2] & !0xFF) | u32::from(id.revision);
+        self.config[PORT_CAP_SUBSYSTEM / 4 + 1] = id.subsystem;
+        self
+    }
+
+    /// Put a card in the slot, and open the windows it needs.
+    pub fn with_card(mut self, card: Box<dyn PciDevice>, windows: Windows) -> Self {
+        self.card = Some(card);
+        self.set_windows(windows);
+        self
+    }
+
+    /// Write the forwarding windows. A closed window is one whose base is
+    /// above its limit, which is the only way the registers can say "none".
+    fn set_windows(&mut self, w: Windows) {
+        let (io_base, io_limit) = match w.io {
+            Some((first, last)) => ((first >> 8) as u32 & 0xF0, (last >> 8) as u32 & 0xF0),
+            None => (0xF0, 0x00),
+        };
+        self.config[7] = io_base | (io_limit << 8);
+        let megabytes = |range: Option<(u32, u32)>| match range {
+            Some((first, last)) => ((first >> 16) & 0xFFF0) | (((last >> 16) & 0xFFF0) << 16),
+            None => 0x0000_FFF0,
+        };
+        self.config[8] = megabytes(w.memory);
+        self.config[9] = megabytes(w.prefetchable);
+        let control = if w.vga { 1 << 3 } else { 0 };
+        self.config[15] = (self.config[15] & 0xFFFF) | (control << 16);
+    }
+
+    /// The bus number software has given the slot.
+    fn secondary(&self) -> u8 {
+        (self.config[6] >> 8) as u8
+    }
+
+    /// Whether `device.function` is the card: a slot holds one device.
+    fn is_card(&self, bus: u8, device: u8, function: u8) -> bool {
+        bus != 0 && bus == self.secondary() && device == 0 && function == 0
+    }
+}
+
+impl PciDevice for RootPort {
+    fn config_read(&self, offset: u8) -> u32 {
+        self.config.get((offset / 4) as usize).copied().unwrap_or(0)
+    }
+
+    fn config_write(&mut self, offset: u8, val: u32) {
+        let i = (offset / 4) as usize;
+        let e = PORT_CAP_EXPRESS / 4;
+        match i {
+            // Command; the status half is not software's.
+            1 => self.config[1] = (self.config[1] & 0xFFFF_0000) | (val & 0x0547),
+            // Bus numbers. Software may renumber the buses, and where the
+            // card is found follows what is written here.
+            6 => self.config[6] = val,
+            // The windows: software's to move, as long as it keeps the
+            // read-only low bits that say how wide the addresses are.
+            7 => self.config[7] = (self.config[7] & 0xFFFF_0000) | (val & 0xF0F0),
+            8 | 9 => self.config[i] = val & 0xFFF0_FFF0,
+            // Interrupt line, and the bridge control word above it.
+            15 => self.config[15] = (self.config[15] & 0x0000_FF00) | (val & 0x00FF_00FF),
+            // The control halves of the Express registers, which software
+            // sets and reads back; the status halves stay as they are.
+            _ if i == e + 2 || i == e + 4 || i == e + 6 || i == e + 7 => {
+                self.config[i] = (self.config[i] & 0xFFFF_0000) | (val & 0xFFFF);
+            }
+            _ => {}
+        }
+    }
+
+    fn bdf(&self) -> u32 {
+        self.bdf
+    }
+
+    fn name(&self) -> &str {
+        "PCI Express root port"
+    }
+
+    fn behind(&self, bus: u8, device: u8, function: u8) -> Option<&dyn PciDevice> {
+        if !self.is_card(bus, device, function) {
+            return None;
+        }
+        self.card.as_deref()
+    }
+
+    fn behind_mut(
+        &mut self,
+        bus: u8,
+        device: u8,
+        function: u8,
+    ) -> Option<&mut (dyn PciDevice + 'static)> {
+        if !self.is_card(bus, device, function) {
+            return None;
+        }
+        self.card.as_deref_mut()
+    }
+}
 
 /// The LPC bridge (00:1F.0): the chipset function the legacy devices hang
 /// off — the interrupt controllers, the timers, the keyboard controller, the
@@ -645,6 +861,72 @@ mod tests {
         assert_eq!(ca.device(), 3);
         assert_eq!(ca.function(), 2);
         assert_eq!(ca.reg(), 0x10);
+    }
+
+    /// A card behind a port, as the machine fits one.
+    fn a_slot_with_a_card() -> PciHostBridge {
+        let mut hb = PciHostBridge::new();
+        hb.register(Box::new(IntelHostBridge::new()));
+        hb.register(Box::new(RootPort::new(SLOT_ROOT_PORT, 0xA338, 2, 5).with_card(
+            // Any device will do for a card; this one has an identity to read.
+            Box::new(LpcBridge::new()),
+            Windows {
+                io: Some((0xC000, 0xCFFF)),
+                memory: Some((0xFEB0_0000, 0xFEBF_FFFF)),
+                prefetchable: None,
+                vga: true,
+            },
+        )));
+        hb
+    }
+
+    fn read_config(hb: &mut PciHostBridge, bus: u32, device: u32, offset: u32) -> u32 {
+        hb.pio_write(CONFIG_ADDRESS, 4, u64::from(0x8000_0000 | (bus << 16) | (device << 11) | offset));
+        hb.pio_read(CONFIG_DATA, 4) as u32
+    }
+
+    /// The card is on the bus the port leads to and nowhere else — and that
+    /// bus is whichever one software last said it was. An operating system
+    /// is free to renumber, and a card that stayed at its old number would
+    /// vanish the moment it did.
+    #[test]
+    fn a_card_is_found_on_whatever_bus_its_port_leads_to() {
+        let mut hb = a_slot_with_a_card();
+        assert_eq!(read_config(&mut hb, 2, 0, 0) >> 16, 0xA306, "the card, on bus 2");
+        assert_eq!(read_config(&mut hb, 1, 0, 0), 0xFFFF_FFFF, "and not on bus 1");
+        assert_eq!(read_config(&mut hb, 2, 1, 0), 0xFFFF_FFFF, "a slot holds one device");
+        assert_eq!(read_config(&mut hb, 0, 0x1C, 0) >> 16, 0xA338, "the port, on the root bus");
+
+        // Renumber: primary 0, secondary 7, subordinate 7.
+        hb.pio_write(CONFIG_ADDRESS, 4, u64::from(0x8000_0000u32 | (0x1C << 11) | 0x18));
+        hb.pio_write(CONFIG_DATA, 4, 0x0007_0700);
+        assert_eq!(read_config(&mut hb, 7, 0, 0) >> 16, 0xA306, "the card moved with it");
+        assert_eq!(read_config(&mut hb, 2, 0, 0), 0xFFFF_FFFF);
+    }
+
+    /// What the port says about itself: a bridge, with Express and subsystem
+    /// capabilities, forwarding the ranges its card occupies.
+    #[test]
+    fn a_port_describes_itself_and_what_it_forwards() {
+        let mut hb = a_slot_with_a_card();
+        let port = |hb: &mut PciHostBridge, off| read_config(hb, 0, 0x1C, off);
+        assert_eq!(port(&mut hb, 0x08) >> 8, 0x06_0400, "a PCI-to-PCI bridge");
+        assert_eq!((port(&mut hb, 0x0C) >> 16) & 0x7F, 1, "with a bridge's header");
+        assert_eq!((port(&mut hb, 0x18) >> 8) & 0xFF, 2, "leading to bus 2");
+
+        let io = port(&mut hb, 0x1C);
+        assert_eq!((io & 0xF0, (io >> 8) & 0xF0), (0xC0, 0xC0), "ports C000 to CFFF");
+        assert_eq!(port(&mut hb, 0x20), 0xFEB0_FEB0, "one megabyte of memory");
+        let pref = port(&mut hb, 0x24);
+        assert!(pref & 0xFFFF > pref >> 16, "and the prefetchable window closed");
+        assert_ne!(port(&mut hb, 0x3C) & (1 << 19), 0, "VGA goes this way");
+
+        let express = port(&mut hb, 0x40);
+        assert_eq!(express & 0xFF, 0x10, "PCI Express");
+        assert_eq!((express >> 20) & 0xF, 4, "a root port");
+        let subsystem = (express >> 8) & 0xFF;
+        assert_eq!(port(&mut hb, subsystem) & 0xFF, 0x0D, "then the subsystem capability");
+        assert_eq!(port(&mut hb, subsystem + 4), BOARD_SUBSYSTEM);
     }
 
     #[test]

@@ -78,9 +78,14 @@ machine takes their device, revision and subsystem numbers and the board's
 name from the host (`crates/vmm/src/identity.rs`). Serial numbers are never
 copied. `BEEMU_IDENTITY=profile` keeps the table above regardless.
 
-One thing on the bus besides the display is not part of this chipset: the
-network card, an 82574L on an add-in card (subsystem 8086:A01F, Intel's
-Gigabit CT Desktop Adapter) at 00:03.0.
+The two cards are in slots, behind root ports, and not on the root bus:
+
+| BDF | Device | Notes |
+|---|---|---|
+| 00:01.0 | Graphics port (8086:1901) | bridge to bus 01 |
+| 01:00.0 | Display (100C:3208) | the VGA card |
+| 00:1C.0 | Chipset root port (8086:A338) | bridge to bus 02 |
+| 02:00.0 | Network card (8086:10D3) | 82574L, subsystem 8086:A01F (Gigabit CT Desktop Adapter) |
 
 There is no IDE controller. Every drive is on the SATA controller: the boot
 disk on port 0, the optical drive on port 1, and the firmware boots from
