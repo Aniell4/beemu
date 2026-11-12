@@ -57,6 +57,10 @@ pub mod disk;
 /// The SATA controller, which is what a machine of this decade actually has.
 pub mod ahci;
 
+/// An optical drive: the commands a CD or DVD drive answers, whatever
+/// controller it hangs off.
+pub mod optical;
+
 /// The sound card: an Intel HD Audio controller with one codec on its link.
 pub mod hda;
 

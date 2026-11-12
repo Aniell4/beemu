@@ -58,27 +58,6 @@ ORG 0x0000                      ; F000:0000
 %define KB_RING_START    0x1E
 %define KB_RING_END      0x3E
 
-; --- ATA/ATAPI, primary channel ---------------------------------------------
-%define ATA_DATA     0x1F0
-%define ATA_ERROR    0x1F1
-%define ATA_FEATURES 0x1F1
-%define ATA_SECCNT   0x1F2
-%define ATA_LBA0     0x1F3
-%define ATA_LBA1     0x1F4
-%define ATA_LBA2     0x1F5
-%define ATA_DRIVE    0x1F6
-%define ATA_STATUS   0x1F7
-%define ATA_COMMAND  0x1F7
-%define ATA_ALTSTAT  0x3F6
-
-%define ATA_ST_BSY   0x80
-%define ATA_ST_DRDY  0x40
-%define ATA_ST_DRQ   0x08
-%define ATA_ST_ERR   0x01
-
-%define CMD_PACKET       0xA0
-%define CMD_IDENTIFY_PKT 0xA1
-%define CMD_READ_SECTORS 0x20
 
 ; ===========================================================================
 ; Entry from the reset vector.
@@ -1649,7 +1628,8 @@ int13:
     jmp int13_ret
 
 .reset:
-    call atapi_reset
+    ; Nothing to do: there is no drive state down here to put back. Every
+    ; read builds its command from nothing.
     clc
     mov ah, 0
     jmp int13_ret
@@ -1870,23 +1850,6 @@ int13_ret:
     pop bp
     iret
 
-; ===========================================================================
-; ATAPI, programmed I/O.
-; ===========================================================================
-atapi_reset:
-    push ax
-    push dx
-    mov dx, ATA_ALTSTAT
-    mov al, 0x04                ; SRST
-    out dx, al
-    mov al, 0x00
-    out dx, al
-    call ata_wait_ready
-    pop dx
-    pop ax
-    ret
-
-; Wait for BSY to clear. Returns with carry set if it never does.
 ; ===========================================================================
 ; VBE — the graphics service.
 ;
@@ -2223,6 +2186,7 @@ vbe_get_mode:
 
 %define AHCI_ABAR   0xFE900000
 %define AHCI_PORT0  (AHCI_ABAR + 0x100)
+%define AHCI_PORT1  (AHCI_ABAR + 0x180)
 ; Where the controller's structures live: in the extended BIOS data area,
 ; which is the only low memory a firmware may keep for itself.
 ;
@@ -2300,36 +2264,52 @@ gdt_ptr:
 ; Asked once, at start-up, because everything below assumes the answer and a
 ; port with nothing on it must not be presented to a loader as a drive.
 ; ---------------------------------------------------------------------------
+;
+; The same question is asked of the second port, which is where the optical
+; drive is, and sets `cd_present`. The disc used to be on a parallel IDE
+; controller with a driver of its own down here; it is on the SATA controller
+; now, as it is in any machine built since, and one driver reaches both.
 ahci_probe:
     pushad
     call unreal_init
-    ; The port's status register: device present and communication
-    ; established is a three in the low four bits.
-    mov eax, AHCI_PORT0 + 0x28
-    mov eax, [fs:eax]
-    and eax, 0x0F
-    cmp eax, 3
-    jne .none
-
-    ; Point the controller at the structures below and start it.
-    mov eax, AHCI_PORT0 + 0x00
-    mov dword [fs:eax], AHCI_CLB
-    mov eax, AHCI_PORT0 + 0x04
-    mov dword [fs:eax], 0
-    mov eax, AHCI_PORT0 + 0x08
-    mov dword [fs:eax], AHCI_FIS
-    mov eax, AHCI_PORT0 + 0x0C
-    mov dword [fs:eax], 0
-    ; Receive FISes, and run the command list.
-    mov eax, AHCI_PORT0 + 0x18
-    mov dword [fs:eax], 0x11
-
+    mov byte [cs:hd_present], 0
+    mov byte [cs:cd_present], 0
+    mov ebx, AHCI_PORT0
+    call .start
+    jc .second
     mov byte [cs:hd_present], 1
+.second:
+    mov ebx, AHCI_PORT1
+    call .start
+    jc .out
+    mov byte [cs:cd_present], 1
+.out:
     popad
     ret
-.none:
-    mov byte [cs:hd_present], 0
-    popad
+
+; Start the port whose registers are at EBX, if there is something on it.
+; Carry set if there is not.
+.start:
+    ; The port's status register: device present and communication
+    ; established is a three in the low four bits.
+    mov eax, [fs:ebx + 0x28]
+    and eax, 0x0F
+    cmp eax, 3
+    jne .nothing
+    ; Point the controller at the structures below and start it. Both ports
+    ; are given the same ones: the firmware runs one command at a time and
+    ; writes the whole of it afresh each time, so there is nothing of one
+    ; port's left for the other to trip over.
+    mov dword [fs:ebx + 0x00], AHCI_CLB
+    mov dword [fs:ebx + 0x04], 0
+    mov dword [fs:ebx + 0x08], AHCI_FIS
+    mov dword [fs:ebx + 0x0C], 0
+    ; Receive FISes, and run the command list.
+    mov dword [fs:ebx + 0x18], 0x11
+    clc
+    ret
+.nothing:
+    stc
     ret
 
 ; ---------------------------------------------------------------------------
@@ -2342,6 +2322,20 @@ ahci_probe:
 ; ---------------------------------------------------------------------------
 ahci_read:
     mov byte [cs:ahci_writing], 0
+    mov byte [cs:ahci_optical], 0
+    jmp ahci_rw
+
+; Read CX blocks of 2048 bytes from block EAX of the disc into ES:BX. Carry
+; set on failure.
+;
+; The same exchange with the controller as a disk read, carrying a different
+; thing: an optical drive is not told "read these sectors" but handed a SCSI
+; command block that says so, wrapped in a PACKET command. The controller is
+; told the command is of that kind, and the block rides in the command table
+; behind the register FIS.
+ahci_cd_read:
+    mov byte [cs:ahci_writing], 0
+    mov byte [cs:ahci_optical], 1
     jmp ahci_rw
 
 ; The same, the other way about. A firmware that cannot write is not merely
@@ -2353,6 +2347,7 @@ ahci_read:
 ; the machine with a message about the BIOS menu.
 ahci_write:
     mov byte [cs:ahci_writing], 1
+    mov byte [cs:ahci_optical], 0
     ; fall through
 
 ahci_rw:
@@ -2379,8 +2374,15 @@ ahci_rw:
     push es
     push ds
 
+    cmp byte [cs:ahci_optical], 0
+    jne .want_disc
     cmp byte [cs:hd_present], 0
     je .fail
+    jmp .fitted
+.want_disc:
+    cmp byte [cs:cd_present], 0
+    je .fail
+.fitted:
 
     mov esi, eax                 ; the LBA, kept whole
     movzx edi, cx                ; how many sectors
@@ -2404,8 +2406,12 @@ ahci_rw:
     ; same thing to the drive, and both have to agree.
     mov eax, 5 | (1 << 16)
     cmp byte [cs:ahci_writing], 0
-    je .header
+    je .direction
     or eax, 1 << 6               ; host to device
+.direction:
+    cmp byte [cs:ahci_optical], 0
+    je .header
+    or eax, 1 << 5               ; a packet command: there is a command block
 .header:
     mov [0x00], eax
     mov dword [0x04], 0          ; bytes transferred, filled in by the card
@@ -2443,6 +2449,35 @@ ahci_rw:
     mov byte [bx + 0x0E], 0
     mov byte [bx + 0x0F], 0
 
+    mov cl, 9                    ; a disk's sectors are 512 bytes
+    cmp byte [cs:ahci_optical], 0
+    je .region
+
+    ; For the disc, the register FIS says only "a command block follows, and
+    ; its data comes by DMA": the address and the count are in the block.
+    mov byte [bx + 0x02], 0xA0   ; PACKET
+    mov byte [bx + 0x03], 0x01   ; features: DMA
+    mov dword [bx + 0x04], 0
+    mov dword [bx + 0x08], 0
+    mov word [bx + 0x0C], 0
+
+    ; The command block, sixteen bytes at its fixed place in the table:
+    ; READ(10), with the address and the count most significant byte first.
+    mov bx, AHCI_CT + 0x40 - AHCI_CLB
+    mov dword [bx + 0x00], 0
+    mov dword [bx + 0x04], 0
+    mov dword [bx + 0x08], 0
+    mov dword [bx + 0x0C], 0
+    mov byte [bx + 0x00], 0x28
+    mov eax, esi
+    bswap eax
+    mov [bx + 0x02], eax
+    mov eax, edi
+    xchg al, ah
+    mov [bx + 0x07], ax
+    mov cl, 11                   ; a disc's blocks are 2048
+
+.region:
     ; The one region: where the data goes, and how much of it. The length is
     ; stored one less than it is, so a region can never describe nothing.
     mov bx, AHCI_CT + 0x80 - AHCI_CLB
@@ -2450,33 +2485,42 @@ ahci_rw:
     mov dword [bx + 0x04], 0
     mov dword [bx + 0x08], 0
     mov eax, edi
-    shl eax, 9                   ; sectors to bytes
+    shl eax, cl                  ; sectors or blocks, to bytes
     dec eax
     mov [bx + 0x0C], eax
 
     pop ds
     push ds
 
+    ; Which port's registers: the disk is on the first, the disc the second.
+    mov ebx, AHCI_PORT0
+    cmp byte [cs:ahci_optical], 0
+    je .ring
+    mov ebx, AHCI_PORT1
+.ring:
     ; Ring the doorbell for slot zero, then wait for the card to clear it.
-    mov eax, AHCI_PORT0 + 0x38
-    mov dword [fs:eax], 1
+    mov dword [fs:ebx + 0x38], 1
 
     mov ecx, 0x01000000          ; a bound, so a card that never answers
 .wait:                           ; does not hang the machine for ever
-    mov eax, AHCI_PORT0 + 0x38
-    mov eax, [fs:eax]
+    mov eax, [fs:ebx + 0x38]
     test eax, 1
     jz .done
+    ; A refused command leaves its slot issued, which is how a driver finds
+    ; out which one it was — so waiting for the slot to clear would wait out
+    ; the whole bound. The task file says so at once.
+    mov eax, [fs:ebx + 0x20]
+    test eax, 0x01               ; ERR
+    jnz .refused
     dec ecx
     jnz .wait
-    jmp .fail
+    jmp .refused
 
 .done:
     ; The task file: an error here means the command was refused.
-    mov eax, AHCI_PORT0 + 0x20
-    mov eax, [fs:eax]
+    mov eax, [fs:ebx + 0x20]
     test eax, 0x01               ; ERR
-    jnz .fail
+    jnz .refused
 
     pop ds
     pop es
@@ -2487,6 +2531,13 @@ ahci_rw:
     popad
     clc
     ret
+.refused:
+    ; Stop the port, acknowledge what it reported, and start it again. A
+    ; port left stopped on a refusal answers nothing afterwards, and the next
+    ; read — a perfectly good one — would fail for the last one's reasons.
+    mov dword [fs:ebx + 0x18], 0x10
+    mov dword [fs:ebx + 0x10], 0xFFFFFFFF
+    mov dword [fs:ebx + 0x18], 0x11
 .fail:
     pop ds
     pop es
@@ -2673,237 +2724,20 @@ disk_read:
     cmp dl, 0x80
     je ahci_read
     cmp byte [cs:boot_drive], 0xE0
-    je atapi_read
-    ; fall through
-
-; ---------------------------------------------------------------------------
-; Plain ATA PIO read. CX sectors from LBA EAX into ES:BX. Carry on failure.
-;
-; Twenty-eight bit addressing, which reaches 128 GiB — past anything a
-; bootloader asks this for, since by then the operating system has its own
-; driver and stops calling here.
-; ---------------------------------------------------------------------------
-ata_read:
-    pushad
-    mov di, bx                  ; `insw` writes to ES:DI, not ES:BX
-    movzx esi, cx               ; sectors still wanted
-    mov ebx, eax                ; the LBA, kept whole across the loop
-.sector:
-    call ata_wait_ready
-    jc .fail
-
-    ; Drive and head: the top four bits of the address, LBA mode, master.
-    mov dx, ATA_DATA + 6
-    mov eax, ebx
-    shr eax, 24
-    and al, 0x0F
-    or al, 0xE0
-    out dx, al
-
-    mov dx, ATA_DATA + 2        ; one sector at a time
-    mov al, 1
-    out dx, al
-
-    mov dx, ATA_DATA + 3        ; address, low to high
-    mov eax, ebx
-    out dx, al
-    mov dx, ATA_DATA + 4
-    mov eax, ebx
-    shr eax, 8
-    out dx, al
-    mov dx, ATA_DATA + 5
-    mov eax, ebx
-    shr eax, 16
-    out dx, al
-
-    mov dx, ATA_DATA + 7
-    mov al, 0x20                ; READ SECTORS
-    out dx, al
-
-    call ata_wait_drq
-    jc .fail
-
-    mov cx, 256                 ; a sector, as words
-    mov dx, ATA_DATA
-    rep insw                    ; ES:DI advances as it goes
-
-    inc ebx
-    dec esi
-    jnz .sector
-
-    popad
-    clc
-    ret
-.fail:
-    popad
+    je ahci_cd_read
+    ; Neither the disk nor the disc: there is no third drive to read.
     stc
     ret
 
-ata_wait_ready:
-    push cx
-    push dx
-    mov dx, ATA_STATUS
-    xor cx, cx
-.spin:
-    in al, dx
-    test al, ATA_ST_BSY
-    jz .ready
-    dec cx
-    jnz .spin
-    stc
-    pop dx
-    pop cx
-    ret
-.ready:
-    clc
-    pop dx
-    pop cx
-    ret
-
-; Wait for DRQ, or an error. Carry set on error or timeout.
-ata_wait_drq:
-    push cx
-    push dx
-    mov dx, ATA_STATUS
-    xor cx, cx
-.spin:
-    in al, dx
-    test al, ATA_ST_ERR
-    jnz .err
-    test al, ATA_ST_BSY
-    jnz .again
-    test al, ATA_ST_DRQ
-    jnz .ok
-.again:
-    dec cx
-    jnz .spin
-.err:
-    stc
-    pop dx
-    pop cx
-    ret
-.ok:
-    clc
-    pop dx
-    pop cx
-    ret
-
-; Read CX sectors of 2048 bytes from LBA EAX into ES:BX.
-; Carry set on failure.
-atapi_read:
-    push eax
-    push bx
-    push cx
-    push dx
-    push si
-
-    or cx, cx
-    jz .done_ok
-
-.next:
-    push cx
-    push eax
-
-    ; Select the device and announce the byte count we will take.
-    mov dx, ATA_DRIVE
-    mov al, 0xA0                ; master
-    out dx, al
-    call ata_wait_ready
-    jc .fail_pop
-
-    mov dx, ATA_FEATURES
-    xor al, al                  ; no DMA, no overlap
-    out dx, al
-    mov dx, ATA_LBA1
-    mov al, 0x00                ; byte count low  = 2048 & 0xFF
-    out dx, al
-    mov dx, ATA_LBA2
-    mov al, 0x08                ; byte count high = 2048 >> 8
-    out dx, al
-
-    mov dx, ATA_COMMAND
-    mov al, CMD_PACKET
-    out dx, al
-
-    call ata_wait_drq
-    jc .fail_pop
-
-    ; The 12-byte READ(12) command packet, big-endian LBA and length.
-    pop eax
-    push eax
-    mov si, packet
-    mov byte [cs:si], 0xA8      ; READ(12)
-    mov byte [cs:si + 1], 0
-    mov [cs:si + 2], ah         ; placeholder, filled below
-    ; LBA, big-endian
-    push eax
-    bswap eax
-    mov [cs:si + 2], eax
-    pop eax
-    ; one sector per packet, big-endian
-    mov dword [cs:si + 6], 0x01000000
-    mov word [cs:si + 10], 0
-
-    ; The packet, as one string transfer. A word-at-a-time loop would cost a
-    ; round trip out of the guest per word under hardware virtualisation;
-    ; `rep outsw` is a single exit carrying the whole thing, which is what the
-    ; repeat count in an I/O exit is for.
-    mov dx, ATA_DATA
-    push cx
-    push si
-    push ds
-    push cs
-    pop ds                      ; the packet lives in the ROM
-    mov cx, 6                   ; twelve bytes
-    rep outsw
-    pop ds
-    pop si
-    pop cx
-
-    call ata_wait_drq
-    jc .fail_pop
-
-    ; Pull 2048 bytes into ES:BX, as one string transfer for the same reason:
-    ; a thousand separate `in` instructions is a thousand exits, and this is
-    ; one. It is also what the controller expects — a sector is a burst.
-    mov dx, ATA_DATA
-    push cx
-    push di
-    mov di, bx
-    mov cx, 1024                ; words
-    rep insw
-    mov bx, di                  ; the transfer advanced it
-    pop di
-    pop cx
-
-    pop eax
-    pop cx
-    inc eax
-    dec cx
-    jnz .next
-
-.done_ok:
-    clc
-    jmp .out
-
-.fail_pop:
-    pop eax
-    pop cx
-    stc
-.out:
-    pop si
-    pop dx
-    pop cx
-    pop bx
-    pop eax
-    ret
-
-packet: times 12 db 0
 ; A disk address packet of our own, for the reads the firmware makes of itself.
 dap: times 16 db 0
 ; Which way the transfer under way goes. The controller needs telling and so
 ; does the drive, in two different places, and they have to agree.
 ahci_writing: db 0
+; Whether it is the disc being read rather than the disk.
+ahci_optical: db 0
+; Whether the SATA controller's second port has an optical drive on it.
+cd_present:   db 0
 
 ; ===========================================================================
 ; Text output straight to the VGA text buffer.

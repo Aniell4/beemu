@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use beemu_cpu::{CpuBackend, CpuError, Interpreter, StopReason};
-use beemu_devices::{Hpet, IdeController, IntelHostBridge, IoApic, IrqController, Kbc8042, Lapic, PciHostBridge, Pic, Pit, Port61, Rtc, Uart16550};
+use beemu_devices::{Hpet, IntelHostBridge, IoApic, IrqController, Kbc8042, Lapic, PciHostBridge, Pic, Pit, Port61, Rtc, Uart16550};
 use beemu_gpu::{VgaText, VGA_CRTC_BASE, VGA_TEXT_BASE, VGA_TEXT_LEN};
 use beemu_host_ui::{run_terminal, Display, InputEvent};
 use beemu_mem::{PhysBus, Pio, PioBus, PioBusImpl};
@@ -145,16 +145,14 @@ fn sata_disk() -> Option<Box<dyn beemu_devices::disk::Disk>> {
     }
 }
 
-/// The machine's hard disk, on the secondary IDE channel.
+/// Another hard disk, named by `BEEMU_DISK`.
 ///
-/// `BEEMU_DISK` names the image; without it the machine has no hard disk at
-/// all, which is the right default for booting a live image and the wrong one
-/// for installing. `BEEMU_DISK_GIB` sizes a new image — an existing one keeps
-/// the size it already has, since the guest has a partition table describing
-/// that size.
-fn ide_hard_disk(
-    pic: &Rc<RefCell<Pic>>,
-) -> Option<Rc<RefCell<IdeController>>> {
+/// This was the disk on the secondary IDE channel when the machine had IDE
+/// channels. It is a SATA disk like the other now, and the variable is kept
+/// so that a machine defined with it still has its disk. `BEEMU_DISK_GIB`
+/// sizes a new image — an existing one keeps the size it already has, since
+/// the guest has a partition table describing that size.
+fn second_disk() -> Option<Box<dyn beemu_devices::disk::Disk>> {
     let path = env::var("BEEMU_DISK").ok()?;
     let gib: u64 = env::var("BEEMU_DISK_GIB")
         .ok()
@@ -168,9 +166,7 @@ fn ide_hard_disk(
             let have = image.sectors() * beemu_devices::disk::SECTOR / (1024 * 1024 * 1024);
             let used = image.allocated_bytes().unwrap_or(0) / (1024 * 1024);
             println!("beemu: disk {path} ({have} GiB, {used} MiB in use)");
-            Some(Rc::new(RefCell::new(
-                IdeController::with_disk(Box::new(image)).with_irq(pic.clone(), 15),
-            )))
+            Some(Box::new(image))
         }
         Err(e) => {
             eprintln!("beemu: cannot open the disk image {path}: {e}");
@@ -688,26 +684,6 @@ fn type_key_usb(usb: &Rc<RefCell<beemu_devices::xhci::Xhci>>, k: Key) {
     if mods != 0 {
         kbd.push_keyboard(0, &[]);
     }
-}
-
-/// Firmware POST for the onboard PCI functions.
-///
-/// A real BIOS configures the chipset before it hands control to a boot
-/// sector, and operating systems rely on finding that work already done.
-/// Talking to the config ports rather than the device objects keeps this
-/// honest: it is exactly the sequence firmware issues, and it stays correct
-/// for whatever guest boots afterwards.
-fn firmware_pci_post(pio: &mut PioBusImpl) {
-    // Enable both IDE channels on the PIIX function at 00:01.0. The part
-    // powers up with them disabled; drivers read the enable bits back and
-    // skip a channel that reports itself unwired, so the disk on the legacy
-    // ports would never be probed.
-    let addr = 0x8000_0000u32 | beemu_devices::pci::PIIX_IDETIM as u32 | (1 << 11);
-    pio.pio_write32(PCI_CONFIG_ADDRESS, addr);
-    pio.pio_write32(
-        PCI_CONFIG_DATA,
-        beemu_devices::pci::PIIX_IDETIM_CHANNEL_ENABLE,
-    );
 }
 
 /// Make the processor's identification describe this processor.
@@ -1252,9 +1228,6 @@ fn main() {
         Some(c) => IntelHostBridge::new().with_identity(c.host_bridge),
         None => IntelHostBridge::new(),
     }));
-    // Advertise the IDE controller so the kernel binds a storage
-    // driver to the legacy ports and enumerates the disk.
-    pci_hb.borrow_mut().register(Box::new(beemu_devices::PiixIdeController::new()));
     // The bridge the legacy devices are described as sitting behind.
     pci_hb.borrow_mut().register(Box::new(match chipset {
         Some(c) => beemu_devices::LpcBridge::new().with_identity(c.lpc),
@@ -1336,24 +1309,31 @@ fn main() {
     // device an offset within the region.
     pio.register(0xCF8, 8, pci_hb.clone());
 
-    // IDE/ATA controller (primary, ports 0x1F0-0x1F7 + 0x3F6).
-    // The control/alt-status register sits at 0x3F6, far from the command
-    // block at 0x1F0, so it needs its own region presenting the offset the
-    // controller expects (the bus addresses devices by offset).
-    // An ISO is optical media, so it is attached as one: a guest that finds a
-    // CD-ROM uses its optical-media path (a read-only disc, a table of
-    // contents, 2048-byte blocks) instead of treating the image as a hard
-    // disk it could write to.
-    // A machine booting its own hard disk has no disc in the drive: the IDE
-    // controller is still fitted, and still enumerates, but there is no
-    // medium in it.
-    let ide: Rc<RefCell<IdeController>> = if let Some(path) = disk_path.filter(|_| booting_disk) {
-        let controller = if boot_is_optical {
-            println!("beemu: attaching the image as an ATAPI CD-ROM");
+    // The image named on the command line, as the drive it belongs in.
+    //
+    // An ISO is optical media, so it goes in the optical drive: a guest that
+    // finds a disc uses its optical path (read-only, a table of contents,
+    // 2048-byte blocks) instead of treating the image as a hard disk it
+    // could write to. Anything else is a hard disk, and is the one the
+    // machine boots.
+    //
+    // Both go on the SATA controller, below. There is no IDE controller: the
+    // chipset this machine claims never had one, and the one that used to be
+    // here — a PIIX3, with the disc on its primary channel because that was
+    // the only path the firmware could boot through — was a part fifteen
+    // years older than the board around it.
+    type Drive = Box<dyn beemu_devices::disk::Disk>;
+    let mut optical_disc: Option<Drive> = None;
+    let mut boot_disk: Option<Drive> = None;
+    if let Some(path) = disk_path.filter(|_| booting_disk) {
+        use beemu_devices::disk::SparseImage;
+        let at = std::path::Path::new(path);
+        if boot_is_optical {
+            println!("beemu: attaching the image as a SATA optical drive");
             // Opened, not loaded: a disc is read a few hundred megabytes at a
             // time out of something that may be five gigabytes.
-            match beemu_devices::disk::SparseImage::open_read_only(std::path::Path::new(path)) {
-                Ok(image) => IdeController::cdrom_disk(Box::new(image)),
+            match SparseImage::open_read_only(at) {
+                Ok(image) => optical_disc = Some(Box::new(image)),
                 Err(e) => {
                     eprintln!("beemu: cannot open {path}: {e}");
                     std::process::exit(1);
@@ -1362,26 +1342,15 @@ fn main() {
         } else {
             // Opened rather than loaded, and writable: booting from an
             // installed system means writing to it as it runs.
-            match beemu_devices::disk::SparseImage::open(std::path::Path::new(path), 0) {
-                Ok(image) => IdeController::with_disk(Box::new(image)),
+            match SparseImage::open(at, 0) {
+                Ok(image) => boot_disk = Some(Box::new(image)),
                 Err(e) => {
                     eprintln!("beemu: cannot open {path}: {e}");
                     std::process::exit(1);
                 }
             }
-        };
-        Rc::new(RefCell::new(controller.with_irq(pic.clone(), 14)))
-    } else {
-        Rc::new(RefCell::new(
-            IdeController::with_size(32768).with_irq(pic.clone(), 14),
-        ))
-    };
-    pio.register(0x1F0, 8, ide.clone());
-    pio.register(
-        0x3F6,
-        1,
-        Rc::new(RefCell::new(beemu_devices::ide::IdeControlPort::new(ide.clone()))),
-    );
+        }
+    }
 
     // The sound card. Its samples go to the host's speakers if there are any;
     // if there are not, the card still works — streams run, positions advance,
@@ -1412,18 +1381,33 @@ fn main() {
     );
 
     // The SATA controller, which is what a machine of this decade has and
-    // what Windows' installer looks for. `BEEMU_SATA` names an image for it;
-    // the IDE channels below stay fitted, because the firmware boots through
-    // them and a chipset with both is an ordinary thing.
-    let sata = sata_disk();
+    // what Windows' installer looks for. Every drive is on it.
+    //
+    // The first port is the disk the firmware calls drive 0x80 and boots: an
+    // image named on the command line if it is a disk, else `BEEMU_SATA`,
+    // else `BEEMU_DISK`. The second port is the optical drive, when there is
+    // a disc. Whatever disks are left over follow, where an operating
+    // system finds them and the firmware does not look.
+    let mut disks: Vec<Drive> = boot_disk
+        .into_iter()
+        .chain(sata_disk())
+        .chain(second_disk())
+        .collect();
+    let first = if disks.is_empty() { None } else { Some(disks.remove(0)) };
     // How large it is, for the firmware to answer questions about. Taken
     // before the controller takes ownership of the disk, which is the last
     // point at which anything here can ask.
-    let sata_sectors = sata.as_ref().map(|d| d.sectors()).unwrap_or(0);
+    let sata_sectors = first.as_ref().map(|d| d.sectors()).unwrap_or(0);
+    let mut ports: Vec<Option<Drive>> = vec![first, None];
+    ports.extend(disks.into_iter().map(Some));
     let ahci = Rc::new(RefCell::new(
         // 00:17.0.
         {
-            let a = beemu_devices::ahci::Ahci::new(beemu_devices::pci::SLOT_SATA, vec![sata]);
+            let a = beemu_devices::ahci::Ahci::new(beemu_devices::pci::SLOT_SATA, ports);
+            let a = match optical_disc {
+                Some(disc) => a.with_optical(1, disc),
+                None => a,
+            };
             match chipset {
                 Some(c) => a.with_identity(c.sata),
                 None => a,
@@ -1439,36 +1423,6 @@ fn main() {
         beemu_devices::ahci::BAR_LEN,
         ahci.clone(),
     );
-
-    // The secondary channel, carrying a hard disk that outlives the run.
-    //
-    // The primary channel has the installation medium on it, and an installer
-    // needs somewhere to install *to*: two drives, on the two channels a PC
-    // has had since it had any. The image grows as it is written, so asking
-    // for a large disk costs nothing until something is put on it.
-    let hdd = ide_hard_disk(&pic);
-    if let Some(hdd) = &hdd {
-        pio.register(0x170, 8, hdd.clone());
-        pio.register(
-            0x376,
-            1,
-            Rc::new(RefCell::new(beemu_devices::ide::IdeControlPort::new(
-                hdd.clone(),
-            ))),
-        );
-    }
-    // Bus-master register block advertised by the controller's BAR 4. Both
-    // channels live here; unimplemented ports would read as all-ones and make
-    // the engine look permanently busy.
-    pio.register(
-        0xC000,
-        16,
-        Rc::new(RefCell::new(beemu_devices::ide::IdeBusMaster::new())),
-    );
-
-    // POST: bring the onboard chipset up the way firmware does before handing
-    // control to the boot sector.
-    firmware_pci_post(&mut pio);
 
     // A20 gate / System Control port A (port 0x92).
     // Uses shared Cell<bool> for A20 state and reset request.

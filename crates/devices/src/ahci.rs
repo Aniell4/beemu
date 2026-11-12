@@ -30,6 +30,7 @@
 //! says it is done.
 
 use crate::disk::{Disk, SECTOR};
+use crate::optical::Optical;
 use crate::pci::PciDevice;
 use beemu_mem::{Bus, Mmio};
 
@@ -96,6 +97,14 @@ const CMD_LIST_RUNNING: u32 = 1 << 15;
 /// `PxIS` / `PxIE`: the only cause raised here is "a register FIS arrived",
 /// which is what completing a command produces.
 const INT_D2H_REGISTER_FIS: u32 = 1 << 0;
+/// "The drive reported an error." An optical drive's driver is told about a
+/// refused command through this and no other way: it does not look at the
+/// status the command left behind unless this says there is something to
+/// see. Without it every refusal is taken for a success, the driver reads
+/// its own unfilled buffer as the drive's answer, and — because refusing is
+/// how such a drive says "I don't do that" — it concludes the drive supports
+/// everything it was asked about.
+const INT_TASK_FILE_ERROR: u32 = 1 << 30;
 
 /// `PxTFD` status bits, which are the ATA status register.
 /// Never set: a command here completes within the register write that issued
@@ -115,6 +124,17 @@ const ATA_ERR: u32 = 1 << 0;
 /// is on the port; an optical drive answers `0xEB140101` instead and is driven
 /// completely differently.
 const SIG_SATA_DISK: u32 = 0x0000_0101;
+const SIG_SATA_OPTICAL: u32 = 0xEB14_0101;
+
+/// The commands a packet device takes: say what you are, and here is a
+/// command block. The block itself is sixteen bytes in the command table,
+/// this far in.
+const ATA_IDENTIFY_PACKET: u8 = 0xA1;
+const ATA_PACKET: u8 = 0xA0;
+const ATA_DEVICE_RESET: u8 = 0x08;
+const TABLE_COMMAND_BLOCK: u64 = 0x40;
+/// The error register's "command aborted" bit.
+const ATA_ERROR_ABORT: u32 = 0x04;
 
 /// `PxSSTS`: device present and communication established, at generation one,
 /// and the interface active rather than asleep.
@@ -178,14 +198,20 @@ struct Port {
     /// than being fixed.
     ssts: u32,
     disk: Option<Box<dyn Disk>>,
+    /// An optical drive, on a port that has one instead of a disk.
+    optical: Option<Optical>,
 }
 
 impl Port {
     fn new(disk: Option<Box<dyn Disk>>) -> Self {
+        Self::with(disk, None)
+    }
+
+    fn with(disk: Option<Box<dyn Disk>>, optical: Option<Optical>) -> Self {
         // A port comes up with its link already established if something is on
         // it. There is no wire to negotiate over, and a driver that finds a
         // device present can get on with it.
-        let ssts = if disk.is_some() {
+        let ssts = if disk.is_some() || optical.is_some() {
             SSTS_PRESENT
         } else {
             SSTS_DET_NONE
@@ -205,11 +231,12 @@ impl Port {
             // issue anything.
             tfd: ATA_READY,
             disk,
+            optical,
         }
     }
 
     fn present(&self) -> bool {
-        self.disk.is_some()
+        self.disk.is_some() || self.optical.is_some()
     }
 }
 
@@ -251,6 +278,20 @@ impl Ahci {
             irq: DEFAULT_IRQ,
             pending: Vec::new(),
         }
+    }
+
+    /// Fit an optical drive holding `disc` on `port`.
+    ///
+    /// This is where a machine of this decade has its DVD drive: on the same
+    /// controller as its disks. It used to be on a parallel IDE controller
+    /// of a kind last fitted fifteen years before the rest of the chipset,
+    /// because that was the path the firmware could boot through.
+    pub fn with_optical(mut self, port: usize, disc: Box<dyn Disk>) -> Self {
+        while self.ports.len() <= port {
+            self.ports.push(Port::new(None));
+        }
+        self.ports[port] = Port::with(None, Some(Optical::new(disc)));
+        self
     }
 
     /// Answer as a particular generation's controller. See
@@ -325,12 +366,76 @@ impl Ahci {
             if self.ports[port].ci & (1 << slot) == 0 {
                 continue;
             }
-            self.run_slot(bus, port, slot);
+            if self.ports[port].optical.is_some() {
+                if !self.run_packet_slot(bus, port, slot) {
+                    // A refused command stops the port with the slot still
+                    // issued, which is how the driver finds out which
+                    // command it was. Nothing further runs until the driver
+                    // has stopped the port and started it again.
+                    self.ports[port].is |= INT_TASK_FILE_ERROR;
+                    break;
+                }
+            } else {
+                self.run_slot(bus, port, slot);
+            }
             // Clearing the bit is how the controller says the slot is free
             // again; a driver polls exactly this to know its command finished.
             self.ports[port].ci &= !(1 << slot);
         }
         self.complete(bus, port);
+    }
+
+    /// Execute one command slot on a port with an optical drive. Returns
+    /// whether the drive accepted the command.
+    fn run_packet_slot(&mut self, bus: &mut dyn Bus, port: usize, slot: u32) -> bool {
+        let header = self.ports[port].clb + u64::from(slot) * 32;
+        let dw0 = bus.read32(header);
+        let prdt_len = (dw0 >> 16) as usize;
+        let table = u64::from(bus.read32(header + 8)) | (u64::from(bus.read32(header + 12)) << 32);
+        if table == 0 {
+            return true;
+        }
+        let command = bus.read8(table + 2);
+        let prdt = table + 0x80;
+
+        let mut block = [0u8; 16];
+        if command == ATA_PACKET {
+            bus.read_bytes(table + TABLE_COMMAND_BLOCK, &mut block);
+        }
+        if std::env::var_os("BEEMU_AHCITRACE").is_some() {
+            eprintln!("beemu: ahci p{port} s{slot} cmd {command:#04x} packet {block:02x?}");
+        }
+
+        // The error register is the second byte of the task file. A refused
+        // command block reports its sense key in the top half of it; a
+        // command the drive does not take at all reports "aborted".
+        let refused = |error: u32| ATA_READY | ATA_ERR | (error << 8);
+        let Some(drive) = self.ports[port].optical.as_mut() else {
+            return true;
+        };
+        let answer = match command {
+            ATA_IDENTIFY_PACKET => Ok(drive.identify()),
+            ATA_PACKET => drive
+                .execute(&block)
+                .map_err(|r| refused(u32::from(r.key) << 4)),
+            ATA_SET_FEATURES | ATA_DEVICE_RESET => Ok(Vec::new()),
+            // Including plain IDENTIFY: a packet device refuses it, and the
+            // refusal is how a driver that guessed wrong learns what it has.
+            _ => Err(refused(ATA_ERROR_ABORT)),
+        };
+        match answer {
+            Ok(data) => {
+                let moved = self.scatter(bus, prdt, prdt_len, &data);
+                bus.write32(header + 4, moved as u32);
+                self.ports[port].tfd = ATA_READY;
+                true
+            }
+            Err(tfd) => {
+                bus.write32(header + 4, 0);
+                self.ports[port].tfd = tfd;
+                false
+            }
+        }
     }
 
     /// Execute one command slot.
@@ -581,7 +686,7 @@ impl Ahci {
             bus.write8(at, 0x34); // a device-to-host register FIS
             bus.write8(at + 1, 0x40); // interrupt
             bus.write8(at + 2, p.tfd as u8); // status
-            bus.write8(at + 3, 0); // error
+            bus.write8(at + 3, (p.tfd >> 8) as u8); // error
         }
         self.ports[port].is |= INT_D2H_REGISTER_FIS;
         self.is |= 1 << port;
@@ -601,7 +706,7 @@ impl Ahci {
             && self
                 .ports
                 .iter()
-                .any(|p| p.is & p.ie & INT_D2H_REGISTER_FIS != 0);
+                .any(|p| p.is & p.ie & (INT_D2H_REGISTER_FIS | INT_TASK_FILE_ERROR) != 0);
         if let Some(pic) = &self.pic {
             pic.borrow_mut().set_line(self.irq, asserted);
         }
@@ -623,7 +728,9 @@ impl Ahci {
             // What is on the port. A driver reads this to decide how to drive
             // it, and answering for an empty port invents a disk.
             P_SIG => {
-                if p.present() {
+                if p.optical.is_some() {
+                    SIG_SATA_OPTICAL
+                } else if p.present() {
                     SIG_SATA_DISK
                 } else {
                     0xFFFF_FFFF
@@ -672,6 +779,17 @@ impl Ahci {
                 }
                 if c & CMD_FIS_RECEIVE_ENABLE != 0 {
                     c |= CMD_FIS_RECEIVE_RUNNING;
+                }
+                // Stopping a port forgets what was issued on it. This is how
+                // a driver recovers from a refused command: the slot stays
+                // issued until the port is stopped, and a slot that survived
+                // the stop would be run again the moment it restarted.
+                if c & CMD_START == 0 {
+                    p.ci = 0;
+                    p.sact = 0;
+                    if p.tfd & ATA_ERR != 0 {
+                        p.tfd = ATA_READY;
+                    }
                 }
                 p.cmd = c;
             }
@@ -765,7 +883,8 @@ impl Mmio for Ahci {
                     // driver spins on that.
                     for p in &mut self.ports {
                         let disk = p.disk.take();
-                        *p = Port::new(disk);
+                        let optical = p.optical.take();
+                        *p = Port::with(disk, optical);
                     }
                     self.is = 0;
                     self.ghc = GHC_AHCI_ENABLE;
@@ -1138,5 +1257,100 @@ mod tests {
         let mut c = controller();
         issue(&mut bus, &mut c, ATA_READ_DMA_EXT, 0, 0, 0x40000, 512);
         assert_ne!(c.mmio_read(port0(P_TFD), 4) as u32 & ATA_ERR, 0, "refused");
+    }
+
+    fn port1(off: u64) -> u64 {
+        PORT_BASE + PORT_STRIDE + off
+    }
+
+    /// A disk on port zero and a disc in a drive on port one, whose every
+    /// block starts with its own number.
+    fn with_a_drive() -> Ahci {
+        let mut disc = MemoryDisk::new(4 * 64);
+        for block in 0..64u64 {
+            disc.write(block * 4, &[block as u8; 2048]).unwrap();
+        }
+        controller().with_optical(1, Box::new(disc))
+    }
+
+    /// Send a command block to the drive on port one.
+    fn packet(bus: &mut PhysBus, c: &mut Ahci, command: u8, block: &[u8], buf: u64, len: u32) {
+        c.mmio_write(REG_GHC, 4, u64::from(GHC_AHCI_ENABLE | GHC_INTERRUPT_ENABLE));
+        c.mmio_write(port1(P_CLB), 4, 0x50000);
+        c.mmio_write(port1(P_FB), 4, 0x60000);
+        c.mmio_write(
+            port1(P_IE),
+            4,
+            u64::from(INT_D2H_REGISTER_FIS | INT_TASK_FILE_ERROR),
+        );
+        c.mmio_write(port1(P_CMD), 4, u64::from(CMD_START | CMD_FIS_RECEIVE_ENABLE));
+        bus.write32(0x50000, 1 << 16);
+        bus.write32(0x50008, 0x70000);
+        bus.write32(0x5000C, 0);
+        bus.write8(0x70000, 0x27);
+        bus.write8(0x70001, 0x80);
+        bus.write8(0x70002, command);
+        bus.write_bytes(0x70000 + TABLE_COMMAND_BLOCK, &[0; 16]);
+        bus.write_bytes(0x70000 + TABLE_COMMAND_BLOCK, block);
+        bus.write32(0x70080, buf as u32);
+        bus.write32(0x70084, 0);
+        bus.write32(0x7008C, len - 1);
+        c.mmio_write(port1(P_CI), 4, 1);
+        c.service(bus);
+    }
+
+    /// The signature is how a driver decides which kind of driver to be.
+    #[test]
+    fn a_port_with_a_drive_on_it_says_so() {
+        let c = with_a_drive();
+        assert_eq!(c.mmio_read(port0(P_SIG), 4) as u32, SIG_SATA_DISK);
+        assert_eq!(c.mmio_read(port1(P_SIG), 4) as u32, SIG_SATA_OPTICAL);
+        assert_eq!(c.mmio_read(REG_PI, 4), 0b11, "both ports implemented");
+        assert_eq!(c.mmio_read(port1(P_SSTS), 4) as u32 & 0xF, SSTS_DET_ESTABLISHED);
+    }
+
+    /// A read of the disc, as a command block inside a packet command, lands
+    /// in the buffer the descriptors name.
+    #[test]
+    fn a_command_block_reads_the_disc() {
+        let mut bus = PhysBus::new(1 << 20);
+        let mut c = with_a_drive();
+        // READ(10), block 5, two blocks.
+        let read = [0x28, 0, 0, 0, 0, 5, 0, 0, 2, 0];
+        packet(&mut bus, &mut c, ATA_PACKET, &read, 0x80000, 4096);
+        assert_eq!(c.mmio_read(port1(P_CI), 4), 0, "finished");
+        assert_eq!(c.mmio_read(port1(P_TFD), 4) as u32 & ATA_ERR, 0);
+        assert_eq!(bus.read8(0x80000), 5);
+        assert_eq!(bus.read8(0x80000 + 2048), 6);
+        assert_eq!(bus.read32(0x50004), 4096, "and the count moved is reported");
+
+        packet(&mut bus, &mut c, ATA_IDENTIFY_PACKET, &[], 0x80000, 512);
+        assert_eq!(bus.read16(0x80000) >> 14, 0b10, "it identifies as a packet device");
+    }
+
+    /// A refusal has to be loud. The driver learns of it from the error
+    /// cause alone, finds which command it was from the slot still being
+    /// issued, and gets the port back by stopping and restarting it.
+    #[test]
+    fn a_refused_command_block_stops_the_port_until_it_is_restarted() {
+        let mut bus = PhysBus::new(1 << 20);
+        let mut c = with_a_drive();
+        packet(&mut bus, &mut c, ATA_PACKET, &[0xFF], 0x80000, 512);
+        let is = c.mmio_read(port1(P_IS), 4) as u32;
+        assert_ne!(is & INT_TASK_FILE_ERROR, 0, "the error cause is raised");
+        let tfd = c.mmio_read(port1(P_TFD), 4) as u32;
+        assert_ne!(tfd & ATA_ERR, 0);
+        assert_eq!((tfd >> 12) & 0xF, 5, "sense key: illegal request");
+        assert_eq!(c.mmio_read(port1(P_CI), 4), 1, "the slot is still issued");
+        assert_eq!(bus.read8(0x60000 + 0x43), (tfd >> 8) as u8, "and the FIS carries the error");
+
+        c.mmio_write(port1(P_CMD), 4, u64::from(CMD_FIS_RECEIVE_ENABLE));
+        assert_eq!(c.mmio_read(port1(P_CI), 4), 0, "stopping forgets it");
+        assert_eq!(c.mmio_read(port1(P_TFD), 4) as u32 & ATA_ERR, 0);
+
+        // And the plain IDENTIFY a disk answers is refused by a drive.
+        c.mmio_write(port1(P_IS), 4, u64::from(u32::MAX));
+        packet(&mut bus, &mut c, ATA_IDENTIFY, &[], 0x80000, 512);
+        assert_ne!(c.mmio_read(port1(P_TFD), 4) as u32 & ATA_ERR, 0);
     }
 }

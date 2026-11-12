@@ -78,11 +78,14 @@ machine takes their device, revision and subsystem numbers and the board's
 name from the host (`crates/vmm/src/identity.rs`). Serial numbers are never
 copied. `BEEMU_IDENTITY=profile` keeps the table above regardless.
 
-Two things on the bus are not part of this chipset. The network card is an
-82574L on an add-in card (subsystem 8086:A01F, Intel's Gigabit CT Desktop
-Adapter) at 00:03.0. And the CD-ROM still hangs off a PIIX3 IDE function at
-00:01.0, which no Q370 board has: the firmware boots through it, and moving
-the optical drive onto SATA is what retires it.
+One thing on the bus besides the display is not part of this chipset: the
+network card, an 82574L on an add-in card (subsystem 8086:A01F, Intel's
+Gigabit CT Desktop Adapter) at 00:03.0.
+
+There is no IDE controller. Every drive is on the SATA controller: the boot
+disk on port 0, the optical drive on port 1, and the firmware boots from
+either through AHCI.
+
 | 01:00.0 | dGPU (future, optional) | e.g. 10DE:xxxx | optional NVIDIA for "has dGPU" realism |
 
 > Class codes, revision IDs, subsystem IDs, and capability lists all populated to match a real `lspci -nnvv` dump.

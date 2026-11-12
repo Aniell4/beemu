@@ -51,7 +51,9 @@ pub struct DiskSpec {
 pub enum DiskBus {
     /// The SATA controller, which is what a machine of this decade has.
     Sata,
-    /// The IDE controller, which the firmware can boot from.
+    /// A second disk, named by `BEEMU_DISK`. It was the IDE controller's
+    /// when the machine had one; it is a SATA disk like the other now, and
+    /// the name is what existing machine files say.
     Ide,
 }
 
