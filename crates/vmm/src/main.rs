@@ -1249,6 +1249,23 @@ fn main() {
         Some(c) => beemu_devices::LpcBridge::new().with_identity(c.lpc),
         None => beemu_devices::LpcBridge::new(),
     }));
+    // The chipset's small functions: the SMBus controller, with nothing on
+    // its bus, and the shared SRAM. Nothing depends on either, and every
+    // board of the family lists both.
+    {
+        use beemu_devices::smbus::{SharedSram, SmBus, SmBusPci, IO_BASE, IO_PORTS};
+        let smbus = match chipset.and_then(|c| c.smbus) {
+            Some(id) => SmBus::new().with_identity(id),
+            None => SmBus::new(),
+        };
+        let smbus = Rc::new(RefCell::new(smbus));
+        pio.register(IO_BASE, IO_PORTS, smbus.clone());
+        pci_hb.borrow_mut().register(Box::new(SmBusPci(smbus)));
+        pci_hb.borrow_mut().register(Box::new(match chipset.and_then(|c| c.shared_sram) {
+            Some(id) => SharedSram::new().with_identity(id),
+            None => SharedSram::new(),
+        }));
+    }
     // The display, so an operating system can find it and read where its
     // framebuffer is. A VGA-compatible controller in config space is how both
     // Linux and Windows decide which device is the machine's screen.

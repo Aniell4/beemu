@@ -285,6 +285,10 @@ impl Xhci {
         config[0] = VENDOR | (DEVICE << 16);
         config[1] = 0x0000_0006; // memory space, bus master
         config[2] = CLASS_XHCI;
+        // Multi-function: the chipset has more at this device than the
+        // controller, and enumeration looks past function 0 only when
+        // function 0 says there is more to find.
+        config[3] = 0x0080_0000;
         config[4] = DEFAULT_BAR as u32;
         config[11] = crate::pci::BOARD_SUBSYSTEM;
         config[15] = u32::from(DEFAULT_IRQ) | (1 << 8); // line, INTA

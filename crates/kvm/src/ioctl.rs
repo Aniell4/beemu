@@ -93,6 +93,56 @@ pub const KVM_CAP_X86_USER_SPACE_MSR: u64 = 188;
 /// Which classes of access `KVM_CAP_X86_USER_SPACE_MSR` should hand over:
 /// this one is "the ones the kernel would otherwise refuse".
 pub const KVM_MSR_EXIT_REASON_UNKNOWN: u64 = 1 << 0;
+/// The access was to a register a filter took away from the kernel.
+pub const KVM_MSR_EXIT_REASON_FILTER: u64 = 1 << 2;
+
+/// Install a filter saying which model-specific registers the kernel may
+/// answer for itself.
+pub const KVM_X86_SET_MSR_FILTER: u64 = iow(0xC6, std::mem::size_of::<KvmMsrFilter>());
+/// A range's bitmap governs reads.
+pub const KVM_MSR_FILTER_READ: u32 = 1 << 0;
+
+/// Registers taken from the kernel and answered by the machine instead.
+/// `MSR_UNCORE_RATIO_LIMIT` and `MSR_UNCORE_PERF_STATUS`, which the same
+/// driver reads one after the other.
+pub const MSRS_ANSWERED_HERE: &[u32] = &[0x620, 0x621];
+
+/// One run of registers and a bitmap with a bit for each: set, the kernel
+/// handles the access; clear, it is handed out.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KvmMsrFilterRange {
+    pub flags: u32,
+    pub nmsrs: u32,
+    pub base: u32,
+    pub _pad: u32,
+    pub bitmap: *const u8,
+}
+
+/// The filter: what happens to registers no range names (zero: the kernel
+/// keeps them), and up to sixteen ranges.
+#[repr(C)]
+pub struct KvmMsrFilter {
+    pub flags: u32,
+    pub _pad: u32,
+    pub ranges: [KvmMsrFilterRange; 16],
+}
+
+impl Default for KvmMsrFilter {
+    fn default() -> Self {
+        Self {
+            flags: 0,
+            _pad: 0,
+            ranges: [KvmMsrFilterRange {
+                flags: 0,
+                nmsrs: 0,
+                base: 0,
+                _pad: 0,
+                bitmap: std::ptr::null(),
+            }; 16],
+        }
+    }
+}
 
 /// `kvm_run.exit_reason` values this backend handles.
 pub const KVM_EXIT_UNKNOWN: u32 = 0;
@@ -317,6 +367,9 @@ mod tests {
     #[test]
     fn structures_are_the_sizes_the_abi_expects() {
         assert_eq!(std::mem::size_of::<KvmUserspaceMemoryRegion>(), 32);
+        assert_eq!(std::mem::size_of::<KvmMsrFilterRange>(), 24);
+        assert_eq!(std::mem::size_of::<KvmMsrFilter>(), 392);
+        assert_eq!(KVM_X86_SET_MSR_FILTER, 0x4188_AEC6);
         assert_eq!(std::mem::size_of::<KvmRegs>(), 144);
         assert_eq!(std::mem::size_of::<KvmSegment>(), 24);
         assert_eq!(std::mem::size_of::<KvmDtable>(), 16);

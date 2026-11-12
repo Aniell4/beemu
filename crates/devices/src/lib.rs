@@ -57,6 +57,10 @@ pub mod disk;
 /// The SATA controller, which is what a machine of this decade actually has.
 pub mod ahci;
 
+/// The chipset's SMBus controller and shared SRAM function: present on
+/// every board of the family, and so present here.
+pub mod smbus;
+
 /// An optical drive: the commands a CD or DVD drive answers, whatever
 /// controller it hangs off.
 pub mod optical;

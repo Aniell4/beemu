@@ -39,6 +39,9 @@ pub struct Chipset {
     /// the slot's port, and the absence says nothing about the chipset.
     pub graphics_port: Option<Identity>,
     pub root_port: Option<Identity>,
+    /// The small functions every board has and nothing depends on.
+    pub smbus: Option<Identity>,
+    pub shared_sram: Option<Identity>,
 }
 
 /// What the firmware tables say about the board and its firmware.
@@ -156,6 +159,8 @@ pub fn host_chipset_at(root: &Path) -> Option<Chipset> {
         root_port: ["0000:00:1c.0", "0000:00:1d.0", "0000:00:1b.0"]
             .iter()
             .find_map(|at| host_function(root, at, 0x0604)),
+        smbus: host_function(root, "0000:00:1f.4", 0x0C05),
+        shared_sram: host_function(root, "0000:00:14.2", 0x0500),
     })
 }
 

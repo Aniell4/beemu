@@ -49,6 +49,14 @@ fn msr_read(index: u32) -> Option<u64> {
         // speed while this register says another — it was 24, on a guest
         // whose brand string read 3.60GHz. So it is the speed in the name.
         0xCE => Some(u64::from(rated_ratio()) << 8),
+        // MSR_UNCORE_RATIO_LIMIT: the fastest and slowest the uncore clock
+        // may run, as ratios, in the low and second bytes. The kernel
+        // refuses this one itself, so it reaches here only because it was
+        // taken from it (`MSRS_ANSWERED_HERE`).
+        0x620 => Some((8 << 8) | u64::from(rated_ratio())),
+        // MSR_UNCORE_PERF_STATUS: the ratio the uncore is running at now,
+        // which is the one above.
+        0x621 => Some(u64::from(rated_ratio())),
         // MSR_RAPL_POWER_UNIT: the energy/power/time units the power meters
         // are denominated in. The customary value on client parts.
         0x606 => Some(0x000A_0E03),
