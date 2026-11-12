@@ -1902,8 +1902,11 @@ atapi_reset:
 ; it.
 ; ===========================================================================
 
-%define DISPI_INDEX 0x01CE
-%define DISPI_DATA  0x01CF
+; The card's register block: the I/O window its second address register
+; declares, index register at the base and data register two ports on. Known
+; here and nowhere else, as a card's own video BIOS knows its card.
+%define DISPI_INDEX 0xC400
+%define DISPI_DATA  0xC402
 %define LFB_BASE    0xFD000000
 
 ; Each entry: mode number, width, height, bits. Terminated by 0xFFFF.

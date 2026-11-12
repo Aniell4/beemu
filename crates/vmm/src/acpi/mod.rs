@@ -475,7 +475,10 @@ fn isa_bridge() -> aml::Aml {
     use aml::*;
 
     let mut body = Aml::new();
-    body.append(name("_ADR", int(0x0001_0000))); // slot 1, function 0
+    // Device 1F, function 0: the LPC bridge. This named slot 1 once, which
+    // is the IDE controller, so the guest was told the keyboard controller
+    // and the timers were children of the disk controller.
+    body.append(name("_ADR", int(0x001F_0000)));
 
     let mut dev = |nm: &str, hid: &str, crs: Vec<u8>| {
         let mut d = Aml::new();

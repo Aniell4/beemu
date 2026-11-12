@@ -43,11 +43,13 @@ use std::time::Instant;
 
 /// PCI identity. Class 0x0403 is "audio device: HD Audio", which is the whole
 /// of what either operating system needs to bind its driver. The device is
-/// the ICH6's, whose driver path is the oldest and least demanding one in
-/// both systems.
+/// the audio function of the chipset the rest of the machine claims (see
+/// `docs/MACHINE_PROFILE.md`). It was the ICH6's, chosen for having the
+/// oldest and least demanding driver path — and fifteen years older than
+/// the host bridge beside it.
 const CLASS_HDA: u32 = 0x0403_0000;
 const VENDOR: u32 = 0x8086;
-const DEVICE: u32 = 0x2668;
+const DEVICE: u32 = 0xA348;
 /// The codec on the link: vendor in the high half, device in the low.
 const CODEC_ID: u32 = 0x13F6_9880;
 
@@ -490,6 +492,7 @@ impl Hda {
         config[1] = 0x0000_0006; // memory space, bus master
         config[2] = CLASS_HDA;
         config[4] = DEFAULT_BAR as u32;
+        config[11] = crate::pci::BOARD_SUBSYSTEM;
         config[15] = u32::from(DEFAULT_IRQ) | (1 << 8);
 
         Self {

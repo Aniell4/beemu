@@ -797,6 +797,20 @@ fn identify_cpu(leaves: &mut Vec<beemu_kvm::ioctl::KvmCpuidEntry2>, id: u8) {
             }
             // The topology leaves carry the full-width identifier in EDX.
             0x0B | 0x1F => leaf.edx = u32::from(id),
+            // The brand string: the processor's name, forty-eight characters
+            // across three leaves. The kernel lists these leaves as
+            // supported and leaves them empty, expecting whoever runs the
+            // guest to write a name in — so the guest had a processor with
+            // no name. Linux printed its model as "06/a5" and Windows showed
+            // a blank, on a machine whose every table names the chip. The
+            // name is the host's, because the processor is.
+            0x8000_0002..=0x8000_0004 => {
+                let host = core::arch::x86_64::__cpuid(leaf.function);
+                leaf.eax = host.eax;
+                leaf.ebx = host.ebx;
+                leaf.ecx = host.ecx;
+                leaf.edx = host.edx;
+            }
             _ => {}
         }
     }
@@ -867,27 +881,42 @@ fn walk_page_tables(bus: &beemu_mem::PhysBus, cr3: u64, virt: u64) -> Option<u64
 fn machine_description(pio: &mut PioBusImpl) -> beemu::acpi::Machine {
     let mut pci_irqs = Vec::new();
     for slot in 0..32u8 {
-        let at = |off: u8| 0x8000_0000u32 | (u32::from(slot) << 11) | u32::from(off & 0xFC);
+        // Every function of the slot, not only the first. The audio
+        // controller is function 3 of a device whose function 0 is a bridge
+        // with no interrupt at all; looking only at function 0 found the
+        // bridge, concluded the slot needed no route, and would have left the
+        // sound card with an interrupt pin wired to nothing.
+        for function in 0..8u8 {
+            let at = |off: u8| {
+                0x8000_0000u32
+                    | (u32::from(slot) << 11)
+                    | (u32::from(function) << 8)
+                    | u32::from(off & 0xFC)
+            };
 
-        pio.pio_write32(PCI_CONFIG_ADDRESS, at(0x00));
-        if pio.pio_read32(PCI_CONFIG_DATA) == 0xFFFF_FFFF {
-            continue; // nothing in this slot
-        }
+            pio.pio_write32(PCI_CONFIG_ADDRESS, at(0x00));
+            if pio.pio_read32(PCI_CONFIG_DATA) == 0xFFFF_FFFF {
+                continue; // nothing at this function
+            }
 
-        pio.pio_write32(PCI_CONFIG_ADDRESS, at(0x3C));
-        let intr = pio.pio_read32(PCI_CONFIG_DATA);
-        let line = intr as u8;
-        let pin = (intr >> 8) as u8;
-        // A device with no pin raises no interrupt and needs no route. One
-        // with a pin and no usable line is a device this machine has wired
-        // nowhere, and saying so is better than inventing a line for it.
-        if pin == 0 || line == 0 || line >= 16 {
-            continue;
+            pio.pio_write32(PCI_CONFIG_ADDRESS, at(0x3C));
+            let intr = pio.pio_read32(PCI_CONFIG_DATA);
+            let line = intr as u8;
+            let pin = (intr >> 8) as u8;
+            // A device with no pin raises no interrupt and needs no route.
+            // One with a pin and no usable line is a device this machine has
+            // wired nowhere, and saying so is better than inventing a line
+            // for it.
+            if pin == 0 || line == 0 || line >= 16 {
+                continue;
+            }
+            // Every function here drives INTA and nothing else, and no slot
+            // holds two that interrupt, so all four pins of the slot name the
+            // line that function uses. Listing only the pin in use is what
+            // produced the failure above, in a different guest.
+            pci_irqs.push((slot, [line; 4]));
+            break;
         }
-        // Every function here drives INTA and nothing else, so all four pins
-        // of the slot name the line that function uses. Listing only the pin
-        // in use is what produced the failure above, in a different guest.
-        pci_irqs.push((slot, [line; 4]));
     }
 
     beemu::acpi::Machine {
@@ -1053,11 +1082,19 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let display_id = display_identity();
+    // The Bochs identity is a promise of the Bochs interface: Linux's driver
+    // for it binds on the one and then goes looking for the other.
+    let bochs_display = display_id == (0x1234, 0x1111);
     let gpu: Rc<RefCell<beemu_gpu::vbe::Display>> = Rc::new(RefCell::new(
         // Bus 0, device 2, function 0.
         {
-            let (vendor, device) = display_identity();
-            beemu_gpu::vbe::Display::new(2 << 11, vendor, device)
+            let d = beemu_gpu::vbe::Display::new(2 << 11, display_id.0, display_id.1);
+            if bochs_display {
+                d.with_bochs_interface()
+            } else {
+                d
+            }
         },
     ));
 
@@ -1172,15 +1209,24 @@ fn main() {
     // beemu's own path to its own adapter, not something a guest is expected
     // to know: what a guest sees is the VESA service the firmware builds on
     // top of it.
-    // Registered as registers rather than a span of bytes: both ports are
-    // sixteen bits wide and they sit one byte apart, so a word access to the
-    // data port is one register read and not two bytes, the second of which
-    // belongs to nobody.
-    pio.register_wide(
-        beemu_gpu::vbe::DISPI_INDEX_PORT,
-        2,
+    // It sits where the card's I/O address register says it does.
+    pio.register(
+        beemu_gpu::vbe::REGISTER_BASE,
+        beemu_gpu::vbe::REGISTER_PORTS,
         gpu.clone() as Rc<RefCell<dyn Pio>>,
     );
+    // A guest that was promised a Bochs display gets that interface too, at
+    // the ports its driver looks for. Registered as registers rather than a
+    // span of bytes: both ports are sixteen bits wide and they sit one byte
+    // apart, so a word access to the data port is one register read and not
+    // two bytes, the second of which belongs to nobody.
+    if bochs_display {
+        pio.register_wide(
+            beemu_gpu::vbe::BOCHS_INDEX_PORT,
+            2,
+            Rc::new(RefCell::new(beemu_gpu::vbe::BochsPorts(gpu.clone()))),
+        );
+    }
 
     // PCI host bridge.
     let pci_hb: Rc<RefCell<PciHostBridge>> = Rc::new(RefCell::new(PciHostBridge::new()));
@@ -1188,6 +1234,8 @@ fn main() {
     // Advertise the IDE controller so the kernel binds a storage
     // driver to the legacy ports and enumerates the disk.
     pci_hb.borrow_mut().register(Box::new(beemu_devices::PiixIdeController::new()));
+    // The bridge the legacy devices are described as sitting behind.
+    pci_hb.borrow_mut().register(Box::new(beemu_devices::LpcBridge::new()));
     // The display, so an operating system can find it and read where its
     // framebuffer is. A VGA-compatible controller in config space is how both
     // Linux and Windows decide which device is the machine's screen.
@@ -1199,8 +1247,8 @@ fn main() {
     // input is meant to arrive: the 8042 above is what answers before a driver
     // has loaded, which is the same job it does on real hardware.
     let usb = Rc::new(RefCell::new(
-        // Bus 0, device 4, function 0.
-        beemu_devices::xhci::Xhci::new(4 << 11).with_irq(pic.clone(), beemu_devices::xhci::DEFAULT_IRQ),
+        // 00:14.0, where the chipset has it.
+        beemu_devices::xhci::Xhci::new(beemu_devices::pci::SLOT_XHCI).with_irq(pic.clone(), beemu_devices::xhci::DEFAULT_IRQ),
     ));
     pci_hb
         .borrow_mut()
@@ -1309,8 +1357,8 @@ fn main() {
     // interrupts fire — which is a machine with nothing plugged into the jack
     // rather than a machine with no sound card.
     let hda = Rc::new(RefCell::new(
-        // Bus 0, device 6, function 0.
-        beemu_devices::hda::Hda::new(6 << 11)
+        // 00:1F.3, a function of the same device as the LPC bridge.
+        beemu_devices::hda::Hda::new(beemu_devices::pci::SLOT_AUDIO)
             .with_irq(pic.clone(), beemu_devices::hda::DEFAULT_IRQ),
     ));
     if env::var("BEEMU_HEADLESS").is_err() {
@@ -1336,8 +1384,8 @@ fn main() {
     // point at which anything here can ask.
     let sata_sectors = sata.as_ref().map(|d| d.sectors()).unwrap_or(0);
     let ahci = Rc::new(RefCell::new(
-        // Bus 0, device 5, function 0.
-        beemu_devices::ahci::Ahci::new(5 << 11, vec![sata])
+        // 00:17.0.
+        beemu_devices::ahci::Ahci::new(beemu_devices::pci::SLOT_SATA, vec![sata])
             .with_irq(pic.clone(), beemu_devices::ahci::DEFAULT_IRQ),
     ));
     pci_hb
@@ -1561,6 +1609,33 @@ fn main() {
             0
         };
         beemu::firmware::set_optical_size(&mut bus, cd_blocks);
+
+        // The machine's description of itself. Its serial numbers are drawn
+        // from the disk it boots, so a machine keeps them for as long as it
+        // keeps its disk and no two machines share them.
+        {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            env::var("BEEMU_SATA").ok().hash(&mut h);
+            if env::var_os("BEEMU_SATA").is_none() {
+                disk_path.hash(&mut h);
+            }
+            beemu::smbios::install(
+                &mut bus,
+                &beemu::smbios::Machine {
+                    ram_bytes: ram_size as u64,
+                    // Under hardware virtualisation the guest's processor is
+                    // this one, and the table has to agree with what the
+                    // guest finds when it asks the processor directly.
+                    cpu: if kvm_requested {
+                        beemu::smbios::Processor::host()
+                    } else {
+                        beemu::smbios::Processor::profile()
+                    },
+                    seed: h.finish(),
+                },
+            );
+        }
         println!(
             "beemu: firmware drives — disk {sata_sectors} sectors, disc {cd_blocks} blocks"
         );

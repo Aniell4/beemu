@@ -37,7 +37,10 @@ use beemu_mem::{Bus, Mmio};
 /// class code is what both Linux and Windows dispatch on.
 const CLASS_AHCI: u32 = 0x0106_0100;
 const VENDOR: u32 = 0x8086;
-const DEVICE: u32 = 0x2922;
+/// The SATA controller of the chipset the rest of the machine claims (see
+/// `docs/MACHINE_PROFILE.md`). It was an ICH9's, a part ten years older than
+/// the host bridge it sat beside.
+const DEVICE: u32 = 0xA352;
 
 pub const DEFAULT_BAR: u64 = 0xFE90_0000;
 pub const BAR_LEN: u64 = 0x2000;
@@ -234,6 +237,7 @@ impl Ahci {
         // BAR5 is where AHCI puts its window, and a driver looks there and
         // nowhere else.
         config[9] = DEFAULT_BAR as u32;
+        config[11] = crate::pci::BOARD_SUBSYSTEM;
         config[15] = u32::from(DEFAULT_IRQ) | (1 << 8);
 
         Self {

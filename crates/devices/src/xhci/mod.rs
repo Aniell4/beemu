@@ -275,6 +275,7 @@ impl Xhci {
         config[1] = 0x0000_0006; // memory space, bus master
         config[2] = CLASS_XHCI;
         config[4] = DEFAULT_BAR as u32;
+        config[11] = crate::pci::BOARD_SUBSYSTEM;
         config[15] = u32::from(DEFAULT_IRQ) | (1 << 8); // line, INTA
 
         Self {

@@ -290,8 +290,88 @@ impl Device for PciHostBridge {
     }
 }
 
+/// The subsystem identity every device soldered to the board carries: the
+/// board maker's vendor number in the low half and its number for this
+/// family of boards in the high. A chipset function reporting zero here is a
+/// function on no board at all, which is not something a real one can be.
+pub const BOARD_SUBSYSTEM: u32 = 0x8694_1043;
+
+/// Where the chipset's functions sit, which is fixed by the chipset and the
+/// same on every board built round it. Operating systems do not care, but
+/// anything comparing the machine against a real one of its kind finds the
+/// USB controller at 00:14.0 and the audio at 00:1F.3 or knows it is not one.
+pub const SLOT_XHCI: u32 = 0x14 << 11;
+pub const SLOT_SATA: u32 = 0x17 << 11;
+pub const SLOT_LPC: u32 = 0x1F << 11;
+pub const SLOT_AUDIO: u32 = (0x1F << 11) | (3 << 8);
+
+/// The LPC bridge (00:1F.0): the chipset function the legacy devices hang
+/// off — the interrupt controllers, the timers, the keyboard controller, the
+/// clock.
+///
+/// It has no registers this machine needs. What it does is exist: those
+/// devices are described to the guest as children of an ISA bridge, and they
+/// used to be described as children of the IDE controller, because that was
+/// the function that happened to be at the address the tables named. A PC
+/// with no ISA bridge on its bus and a keyboard controller under its disk
+/// controller is not a layout any real machine has.
+///
+/// It is also what makes device 1F multi-function, which is how the audio
+/// controller at function 3 comes to be found at all: enumeration looks past
+/// function 0 only when function 0 says there is more.
+pub struct LpcBridge {
+    config_space: [u8; 256],
+}
+
+impl LpcBridge {
+    pub fn new() -> Self {
+        let mut cs = [0u8; 256];
+        cs[0..2].copy_from_slice(&0x8086u16.to_le_bytes());
+        cs[2..4].copy_from_slice(&0xA306u16.to_le_bytes()); // Q370
+        cs[0x04] = 0x07; // I/O, memory, bus master
+        cs[0x08] = 0x10; // revision
+        cs[0x0A] = 0x01; // sub-class: ISA bridge
+        cs[0x0B] = 0x06; // base class: bridge
+        cs[0x0E] = 0x80; // header type 0, multi-function
+        cs[0x2C..0x30].copy_from_slice(&BOARD_SUBSYSTEM.to_le_bytes());
+        Self { config_space: cs }
+    }
+}
+
+impl Default for LpcBridge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PciDevice for LpcBridge {
+    fn config_read(&self, offset: u8) -> u32 {
+        let o = offset as usize;
+        match self.config_space.get(o..o + 4) {
+            Some(b) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            None => 0xFFFF_FFFF,
+        }
+    }
+
+    fn config_write(&mut self, offset: u8, val: u32) {
+        // Only the command register is software's. Everything else a driver
+        // writes here is chipset configuration with nothing behind it.
+        if offset == 0x04 {
+            self.config_space[0x04] = (val & 0x07) as u8;
+        }
+    }
+
+    fn bdf(&self) -> u32 {
+        SLOT_LPC
+    }
+
+    fn name(&self) -> &str {
+        "LPC bridge"
+    }
+}
+
 /// Intel host bridge (00:00.0): Coffee Lake DRAM controller.
-/// Vendor 8086, Device 3EC6, Revision 0x00, Class 06/00/00 (bridge/host).
+/// Vendor 8086, Device 3EC2, Revision 0x00, Class 06/00/00 (bridge/host).
 pub struct IntelHostBridge {
     bdf: u32,
     /// Config space (256 bytes, only the first 64 are standard header).
@@ -306,7 +386,11 @@ impl IntelHostBridge {
         let mut cs = [0u8; 256];
         // Offset 0x00: Vendor ID (8086) + Device ID (3EC6)
         cs[0..2].copy_from_slice(&0x8086u16.to_le_bytes());
-        cs[2..4].copy_from_slice(&0x3EC6u16.to_le_bytes());
+        // 3EC2 is the six-core desktop part's host bridge, which is what an
+        // i7-8700 presents. (3EC6, which this used to be, is the workstation
+        // Xeon's.)
+        cs[2..4].copy_from_slice(&0x3EC2u16.to_le_bytes());
+        cs[0x2C..0x30].copy_from_slice(&BOARD_SUBSYSTEM.to_le_bytes());
         // Offset 0x04: Command (0) + Status (0)
         // Offset 0x06: Status = 0
         // Offset 0x08: Revision ID (0) + Class code (24-bit: base:sub:interface)
@@ -467,10 +551,14 @@ impl PciDevice for IntelHostBridge {
 
     fn config_write(&mut self, offset: u8, val: u32) {
         let o = offset as usize;
+        // Who the device is cannot be written. It could be, once, and a
+        // guest that wrote to the identity registers — which is a thing
+        // software does to see whether they are real — read its own value
+        // back out of a bridge that had become whatever it was told to be.
+        if matches!(o, 0x00 | 0x08 | 0x0C | 0x2C) {
+            return;
+        }
         if o + 4 <= self.config_space.len() {
-            // Some config space fields are read-only (vendor ID, device ID,
-            // class code, header type). A real implementation would mask
-            // writable bits. Phase 2 accepts all writes to the backing store.
             let bytes = val.to_le_bytes();
             self.config_space[o..o + 4].copy_from_slice(&bytes);
         }
@@ -529,7 +617,7 @@ mod tests {
         let vendor = val as u16;
         let device = (val >> 16) as u16;
         assert_eq!(vendor, 0x8086, "vendor should be Intel");
-        assert_eq!(device, 0x3EC6, "device should be Coffee Lake DRAM ctrl");
+        assert_eq!(device, 0x3EC2, "device should be Coffee Lake DRAM ctrl");
     }
 
     #[test]

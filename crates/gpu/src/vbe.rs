@@ -49,10 +49,29 @@ use std::sync::Arc;
 use beemu_devices::pci::PciDevice;
 use beemu_mem::Pio;
 
-/// The index and data ports. Software writes a register number to the first
-/// and reads or writes its value through the second.
-pub const DISPI_INDEX_PORT: u16 = 0x01CE;
-pub const DISPI_DATA_PORT: u16 = 0x01CF;
+/// The adapter's own registers: a block of I/O ports the card claims through
+/// its second address register, as a PCI card's vendor registers are. An
+/// index register at the base and a data register two ports on; software
+/// writes a register number to the first and reads or writes its value
+/// through the second.
+///
+/// The only software that knows this layout is the video BIOS in the
+/// firmware, which is how it is on a real card: the operating system asks in
+/// VESA's terms and never learns what is behind them.
+///
+/// These used to be ports 0x1CE and 0x1CF, the Bochs display interface, with
+/// its identity word in register zero. That is a fixed, published address:
+/// two port accesses told any guest that looked exactly what kind of display
+/// this is, whatever the card's PCI identity said.
+pub const REGISTER_BASE: u16 = 0xC400;
+pub const REGISTER_PORTS: u16 = 16;
+/// Offsets of the two registers within the block.
+const PORT_INDEX: u16 = 0;
+const PORT_DATA: u16 = 2;
+
+/// Where the Bochs interface lives, for a guest that has been promised one.
+/// See [`Display::with_bochs_interface`].
+pub const BOCHS_INDEX_PORT: u16 = 0x01CE;
 
 /// The registers reachable through those ports.
 const DISPI_ID: u16 = 0;
@@ -67,8 +86,10 @@ const DISPI_X_OFFSET: u16 = 8;
 const DISPI_Y_OFFSET: u16 = 9;
 const DISPI_VIDEO_MEMORY_64K: u16 = 10;
 
-/// The interface revision. Software reads this first and refuses to go on if
-/// it is not one it knows, so it doubles as "is there an adapter here".
+/// The Bochs interface revision. A Bochs display driver reads this first and
+/// refuses to go on if it is not one it knows, so it doubles as "is there an
+/// adapter here" — which is why it is answered only when the adapter has been
+/// told to be one.
 const DISPI_ID5: u16 = 0xB0C5;
 
 /// Bits of the enable register.
@@ -260,6 +281,10 @@ pub struct Display {
     /// True while software is sizing a BAR: it writes all ones and reads back
     /// the address mask rather than an address.
     sizing: bool,
+    /// The same, for the register block's address register.
+    sizing_io: bool,
+    /// Whether the adapter also answers as a Bochs display.
+    bochs: bool,
     mode: Arc<ModeShare>,
 }
 
@@ -276,6 +301,10 @@ impl Display {
         // what lets a guest map it write-combining and get a usable frame rate
         // instead of one uncached write per pixel.
         config[4] = (LFB_BASE as u32) | 0x08;
+        // BAR1 is the register block, in I/O space. Declaring it is what
+        // keeps an operating system from handing the same ports to another
+        // card.
+        config[5] = u32::from(REGISTER_BASE) | 0x01;
         Self {
             bdf,
             config,
@@ -290,8 +319,19 @@ impl Display {
             x_offset: 0,
             y_offset: 0,
             sizing: false,
+            sizing_io: false,
+            bochs: false,
             mode: Arc::new(ModeShare::default()),
         }
+    }
+
+    /// Answer as a Bochs display as well: the identity word in register
+    /// zero, for a driver that checks it. The machine pairs this with the
+    /// legacy ports ([`BochsPorts`]) when it has been asked to present the
+    /// Bochs PCI identity, so that Linux's `bochs-drm` finds what it expects.
+    pub fn with_bochs_interface(mut self) -> Self {
+        self.bochs = true;
+        self
     }
 
     /// The handle the window thread scans out through.
@@ -348,7 +388,7 @@ impl Display {
         // way before it commits to anything.
         let caps = self.enable & DISPI_GETCAPS != 0;
         match self.index {
-            DISPI_ID => DISPI_ID5,
+            DISPI_ID if self.bochs => DISPI_ID5,
             DISPI_XRES => {
                 if caps {
                     MAX_XRES
@@ -439,16 +479,43 @@ impl Display {
 impl Pio for Display {
     fn pio_read(&mut self, port: u16, _len: u8) -> u64 {
         match port {
-            0 => u64::from(self.index),
-            1 => u64::from(self.read_register()),
-            _ => 0,
+            PORT_INDEX => u64::from(self.index),
+            PORT_DATA => u64::from(self.read_register()),
+            // The rest of the block is the card's and holds nothing.
+            _ => 0xFFFF,
         }
     }
 
     fn pio_write(&mut self, port: u16, _len: u8, val: u64) {
         match port {
-            0 => self.index = val as u16,
-            1 => self.write_register(val as u16),
+            PORT_INDEX => self.index = val as u16,
+            PORT_DATA => self.write_register(val as u16),
+            _ => {}
+        }
+    }
+}
+
+/// The same registers at the Bochs ports, 0x1CE and 0x1CF.
+///
+/// Fitted only when the machine has been asked for the Bochs identity. The
+/// two ports are sixteen bits wide and one byte apart, which is that
+/// interface's own oddity and the reason this is registered as registers
+/// rather than as a span of bytes.
+pub struct BochsPorts(pub std::rc::Rc<std::cell::RefCell<Display>>);
+
+impl Pio for BochsPorts {
+    fn pio_read(&mut self, port: u16, len: u8) -> u64 {
+        match port {
+            0 => self.0.borrow_mut().pio_read(PORT_INDEX, len),
+            1 => self.0.borrow_mut().pio_read(PORT_DATA, len),
+            _ => 0xFFFF,
+        }
+    }
+
+    fn pio_write(&mut self, port: u16, len: u8, val: u64) {
+        match port {
+            0 => self.0.borrow_mut().pio_write(PORT_INDEX, len, val),
+            1 => self.0.borrow_mut().pio_write(PORT_DATA, len, val),
             _ => {}
         }
     }
@@ -461,6 +528,9 @@ impl PciDevice for Display {
             // Sizing reads back the address mask: the low bits that software
             // may not choose, which say how large the window is.
             return !(VRAM_BYTES as u32 - 1) | 0x08;
+        }
+        if i == 5 && self.sizing_io {
+            return !(u32::from(REGISTER_PORTS) - 1) | 0x01;
         }
         self.config.get(i).copied().unwrap_or(0)
     }
@@ -479,6 +549,10 @@ impl PciDevice for Display {
                 // — which is what a device with a fixed window does.
                 self.sizing = val == 0xFFFF_FFFF;
             }
+            // The register block does not move either, and for a reason of
+            // its own: the video BIOS was built knowing where it is, as a
+            // real card's is once it has run.
+            5 => self.sizing_io = val == 0xFFFF_FFFF,
             _ => {}
         }
     }
@@ -526,21 +600,39 @@ mod tests {
     }
 
     fn set(d: &mut Display, index: u16, value: u16) {
-        d.pio_write(0, 2, u64::from(index));
-        d.pio_write(1, 2, u64::from(value));
+        d.pio_write(PORT_INDEX, 2, u64::from(index));
+        d.pio_write(PORT_DATA, 2, u64::from(value));
     }
 
     fn get(d: &mut Display, index: u16) -> u16 {
-        d.pio_write(0, 2, u64::from(index));
-        d.pio_read(1, 2) as u16
+        d.pio_write(PORT_INDEX, 2, u64::from(index));
+        d.pio_read(PORT_DATA, 2) as u16
     }
 
-    /// Software identifies the adapter before it will use it, and a wrong
-    /// answer here means it concludes there is nothing there.
+    /// The Bochs identity word is the one thing in the register block that
+    /// names what the adapter is. It is given to a guest that was promised a
+    /// Bochs display and to nobody else.
     #[test]
-    fn it_identifies_itself() {
+    fn it_admits_to_being_a_bochs_display_only_when_told_to_be_one() {
         let mut d = adapter();
-        assert_eq!(get(&mut d, DISPI_ID), DISPI_ID5);
+        assert_eq!(get(&mut d, DISPI_ID), 0);
+
+        let d = std::rc::Rc::new(std::cell::RefCell::new(adapter().with_bochs_interface()));
+        let mut ports = BochsPorts(d.clone());
+        ports.pio_write(0, 2, u64::from(DISPI_ID));
+        assert_eq!(ports.pio_read(1, 2) as u16, DISPI_ID5, "at the ports its driver uses");
+    }
+
+    /// The register block is declared, so that nothing else is given its
+    /// ports, and sizes as the sixteen ports it is.
+    #[test]
+    fn the_register_block_is_an_io_bar() {
+        let mut d = adapter();
+        assert_eq!(d.config_read(20), u32::from(REGISTER_BASE) | 1, "I/O space");
+        d.config_write(20, 0xFFFF_FFFF);
+        assert_eq!(d.config_read(20), 0xFFFF_FFF1);
+        d.config_write(20, u32::from(REGISTER_BASE));
+        assert_eq!(d.config_read(20) & !3, u32::from(REGISTER_BASE));
     }
 
     /// An operating system decides what a device *is* from its class code.

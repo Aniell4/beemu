@@ -332,7 +332,10 @@ impl E1000 {
         // writing all ones and reading back, which `config_write` answers.
         config[4] = 0;
         // Subsystem: Intel again, so the pair is coherent.
-        config[11] = VENDOR_INTEL;
+        // Subsystem: Intel's own Gigabit CT Desktop Adapter, the retail card
+        // this controller was sold on. The card is not part of the board, so
+        // it carries its maker's numbers and not the board's.
+        config[11] = VENDOR_INTEL | (0xA01F << 16);
         // Interrupt pin A, and the line it is wired to.
         //
         // The line matters as much as the pin. A machine with ACPI routes the

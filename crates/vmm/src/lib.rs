@@ -20,6 +20,10 @@ pub mod firmware;
 /// about: interrupt routing, the power controls, where the APICs are.
 pub mod acpi;
 
+/// The tables that say what the machine is: who made the board, what the
+/// firmware is, what processor and memory are fitted.
+pub mod smbios;
+
 /// The window, on a thread of its own, so that drawing and executing do not
 /// wait on each other.
 pub mod screen;

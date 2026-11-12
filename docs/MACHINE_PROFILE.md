@@ -60,13 +60,22 @@ Implement the **whitelist** a real i7-8700 exposes, with values matching a bare-
 
 | BDF | Device | Vendor:Device ID | Notes |
 |---|---|---|---|
-| 00:00.0 | Host bridge | 8086:3EC6 | Coffee Lake DRAM ctrl |
-| 00:02.0 | iGPU (future) | 8086:3E98 | UHD 630 (CFL); framebuffer-only first |
-| 00:14.0 | USB xHCI | 8086:A36D | Sunrise Point/Coffee Lake xHCI |
-| 00:16.0 | MEI | 8086:A360 | Intel ME |
-| 00:1F.0 | ISA bridge / LPC | 8086:A30D | Q370 LPC |
-| 00:1F.2 | SATA AHCI | 8086:A352 | Q370 SATA |
-| 00:1F.6 | SMBus | 8086:A2A3 | — |
+| 00:00.0 | Host bridge | 8086:3EC2 | Coffee Lake 6-core desktop DRAM ctrl (3EC6 is the workstation Xeon's). **Implemented.** |
+| 00:02.0 | iGPU (future) | 8086:3E98 | UHD 630 (CFL); framebuffer-only first. Today this slot holds a Tseng ET6000 (100C:3208), a card no driver claims. |
+| 00:14.0 | USB xHCI | 8086:A36D | Cannon Lake PCH xHCI. **Implemented.** |
+| 00:16.0 | MEI | 8086:A360 | Intel ME (not fitted) |
+| 00:17.0 | SATA AHCI | 8086:A352 | Q370 SATA; the 300 series has it at device 17, not 1F.2. **Implemented.** |
+| 00:1F.0 | ISA bridge / LPC | 8086:A306 | Q370 LPC (A30D is HM370). **Implemented.** |
+| 00:1F.3 | HD Audio | 8086:A348 | Cannon Lake PCH cAVS. **Implemented.** |
+| 00:1F.4 | SMBus | 8086:A323 | not fitted |
+
+Chipset functions carry the board's subsystem identity, 1043:8694.
+
+Two things on the bus are not part of this chipset. The network card is an
+82574L on an add-in card (subsystem 8086:A01F, Intel's Gigabit CT Desktop
+Adapter) at 00:03.0. And the CD-ROM still hangs off a PIIX3 IDE function at
+00:01.0, which no Q370 board has: the firmware boots through it, and moving
+the optical drive onto SATA is what retires it.
 | 01:00.0 | dGPU (future, optional) | e.g. 10DE:xxxx | optional NVIDIA for "has dGPU" realism |
 
 > Class codes, revision IDs, subsystem IDs, and capability lists all populated to match a real `lspci -nnvv` dump.
@@ -79,7 +88,7 @@ Implement the **whitelist** a real i7-8700 exposes, with values matching a bare-
 
 ## Disk (consumed by `devices`)
 
-- AHCI controller (00:1F.2) presenting one SATA SSD.
+- AHCI controller (00:17.0) presenting one SATA SSD.
 - Identify Device data: model string ("Samsung SSD 860" or similar), serial, firmware rev — all plausible and coherent.
 - No "QEMU HARDDISK" / "VBOX HARDDISK" / virtio strings anywhere.
 
