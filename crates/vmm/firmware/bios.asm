@@ -1928,10 +1928,13 @@ vbe_mode_list:
     dw 0x0142, 0x0145, 0x0148, 0x014B
     dw 0xFFFF
 
-vbe_oem:     db "beemu", 0
-vbe_vendor:  db "beemu", 0
-vbe_product: db "beemu display", 0
-vbe_rev:     db "1.0", 0
+; Who the video BIOS says it is: the card the adapter answers as on the bus.
+; These said "beemu", and they are what a guest's display settings and any
+; hardware inventory print as the adapter's name.
+vbe_oem:     db "Tseng Labs ET6000", 0
+vbe_vendor:  db "Tseng Labs, Inc.", 0
+vbe_product: db "ET6000", 0
+vbe_rev:     db "8.00", 0
 
 ; The mode currently set, answered by 4F03.
 vbe_current: dw 0
@@ -3078,7 +3081,9 @@ print_string:
 int_ignore:
     iret
 
-msg_banner: db "beemu firmware", 13, 10, 0
+; No name in the banner. The ROM is mapped where the guest can read it, and
+; an operating system scans it for text to report as the firmware's version.
+msg_banner: db "System firmware", 13, 10, 0
 msg_hd_ok: db "hard disk readable", 13, 10, 0
 msg_hd_bad: db "hard disk UNREADABLE", 13, 10, 0
 msg_pvd_ok: db "disc volume descriptor ok", 13, 10, 0

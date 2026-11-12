@@ -48,6 +48,8 @@ use std::time::Instant;
 const CLASS_HDA: u32 = 0x0403_0000;
 const VENDOR: u32 = 0x8086;
 const DEVICE: u32 = 0x2668;
+/// The codec on the link: vendor in the high half, device in the low.
+const CODEC_ID: u32 = 0x13F6_9880;
 
 pub const DEFAULT_BAR: u64 = 0xFE80_0000;
 pub const BAR_LEN: u64 = 0x4000;
@@ -374,7 +376,7 @@ impl Codec {
                 }
             }
             // Subsystem ID.
-            0xF20 => 0x2727_0711,
+            0xF20 => CODEC_ID,
             // Accepted, remembered by nobody: caching of these is the
             // driver's business.
             0x708 | 0x709 | 0x70A | 0x70C | 0x70D | 0x70E | 0x717 | 0x720..=0x723 => 0,
@@ -385,11 +387,16 @@ impl Codec {
     /// GET_PARAMETER, the heart of enumeration.
     fn parameter(&self, nid: usize, param: u32) -> u32 {
         match (nid, param) {
-            // Who made this codec. A made-up identity on purpose: claiming a
-            // real Realtek part would invite that vendor's driver path, with
-            // its quirk tables written against real hardware's bugs. The
-            // generic parsers bind on the graph, not the name.
-            (0, 0x00) => 0x2727_0711,
+            // Who made this codec: a C-Media CMI9880. It used to be a number
+            // nobody makes, to keep vendor drivers away — claiming a Realtek
+            // part invites that vendor's driver path, with quirk tables
+            // written against real hardware's bugs, and on Windows a vendor
+            // package fetched for it that expects the real widget graph. But
+            // an unassigned vendor is its own announcement. This part is the
+            // one real identity that costs nothing: Linux's driver for it
+            // does no more than run the generic parser over the graph, and
+            // Windows has only its class driver for it.
+            (0, 0x00) => CODEC_ID,
             (0, 0x02) => 0x0010_0100, // revision
             // The root has one function group, node 1. The function group has
             // two widgets, nodes 2 and 3. Count and start node must agree
@@ -1169,7 +1176,7 @@ mod tests {
 
         assert_eq!(c.mmio_read(REG_CORBRP, 2), 1, "the command was consumed");
         assert_eq!(c.mmio_read(REG_RIRBWP, 2), 1, "the response was produced");
-        assert_eq!(bus.read32(0x2008), 0x2727_0711, "and it is the vendor id");
+        assert_eq!(bus.read32(0x2008), CODEC_ID, "and it is the vendor id");
         assert_eq!(bus.read32(0x200C), 0, "from codec zero, solicited");
         assert_ne!(
             c.mmio_read(REG_RIRBSTS, 1) as u8 & RIRBSTS_RESPONSE,

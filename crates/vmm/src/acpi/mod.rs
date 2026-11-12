@@ -36,11 +36,16 @@ pub const TABLES_BASE: u64 = 0x000E_0000;
 pub const TABLES_LEN: u64 = 0x0001_0000;
 
 /// Who the tables say they came from. Six characters, then eight.
-const OEM_ID: &[u8; 6] = b"BEEMU ";
-const OEM_TABLE_ID: &[u8; 8] = b"BEEMUVM ";
-const OEM_REVISION: u32 = 1;
-/// The tool that built the tables — this, in every case.
-const CREATOR_ID: &[u8; 4] = b"BEMU";
+///
+/// These are what the firmware vendor the machine profile names puts in its
+/// tables. They said BEEMU and BEEMUVM, and they are copied into the
+/// registry and the kernel log of every guest that boots — the one place a
+/// machine's maker is written down where nothing has to go looking for it.
+const OEM_ID: &[u8; 6] = b"ALASKA";
+const OEM_TABLE_ID: &[u8; 8] = b"A M I   ";
+const OEM_REVISION: u32 = 0x0107_2009;
+/// The tool that built the tables, as that vendor's builds sign them.
+const CREATOR_ID: &[u8; 4] = b"AMI ";
 const CREATOR_REVISION: u32 = 1;
 
 /// The system control interrupt. Shared with nothing, level-triggered and

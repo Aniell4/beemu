@@ -518,9 +518,13 @@ impl Ahci {
         w[6] = 63; // sectors per track
         // Serial, firmware and model, space-padded and byte-swapped within
         // each word, which is how ATA has always carried text.
-        put_ata_string(&mut w[10..20], "BEEMU0000000000000001");
-        put_ata_string(&mut w[23..27], "1.0");
-        put_ata_string(&mut w[27..47], "beemu SATA disk");
+        //
+        // The text is a real drive's, as the machine profile asks. It used
+        // to read "beemu SATA disk", serial BEEMU000…, and the disk's model
+        // is the first thing any inventory of a machine prints.
+        put_ata_string(&mut w[10..20], "S4XBNF0M817264P");
+        put_ata_string(&mut w[23..27], "RVT04B6Q");
+        put_ata_string(&mut w[27..47], "Samsung SSD 860 EVO 500GB");
         w[47] = 0x8010; // maximum sectors per multiple command
         w[49] = 0x0300; // LBA and DMA supported
         w[50] = 0x4000;
@@ -1034,7 +1038,7 @@ mod tests {
             model.push((w >> 8) as u8 as char);
             model.push((w & 0xFF) as u8 as char);
         }
-        assert!(model.starts_with("beemu SATA disk"), "got {model:?}");
+        assert!(model.starts_with("Samsung SSD 860 EVO"), "got {model:?}");
     }
 
     /// A write followed by a read gives back what was written, through the

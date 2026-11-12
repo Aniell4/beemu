@@ -292,8 +292,12 @@ impl HidDevice {
 
     fn device_descriptor(&self) -> Vec<u8> {
         let product: u16 = match self.kind {
-            Kind::Keyboard => 0x0001,
-            Kind::Mouse => 0x0002,
+            // A plain wired keyboard and a plain wired mouse, of the kind
+            // found on any desk. Neither has a driver of its own on either
+            // system: both are bound by the HID class, which is all these
+            // models are.
+            Kind::Keyboard => 0xC31C,
+            Kind::Mouse => 0xC077,
         };
         vec![
             18, // bLength
@@ -320,8 +324,12 @@ impl HidDevice {
             // past that — it enumerated, disagreed, tore the slot down and
             // began again, for ever, and the machine had no mouse.
             8,
-            0x27, // idVendor: locally administered, no real vendor claimed
-            0x27,
+            // idVendor: Logitech. This was 0x2727, a number no vendor holds,
+            // chosen so as to claim nobody's product — and for that reason
+            // it was a device no shop ever sold, listed in Device Manager
+            // under a name that was the emulator's own.
+            0x6D,
+            0x04,
             product as u8, // idProduct
             (product >> 8) as u8,
             0x00, // bcdDevice 1.00
@@ -477,9 +485,9 @@ fn string_descriptor(index: u8) -> Vec<u8> {
         return vec![4, 3, 0x09, 0x04]; // English (US)
     }
     let text = match index {
-        1 => "beemu",
-        2 => "beemu USB Keyboard",
-        3 => "beemu USB Mouse",
+        1 => "Logitech",
+        2 => "USB Keyboard",
+        3 => "USB Optical Mouse",
         _ => return vec![2, 3],
     };
     let mut d = vec![0, 3];

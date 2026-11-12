@@ -759,9 +759,12 @@ impl IdeController {
                 d[2] = 0x00;
                 d[3] = 0x21; // response data format 1, HiSup
                 d[4] = 31; // additional length
-                d[8..16].copy_from_slice(b"beemu   ");
-                d[16..32].copy_from_slice(b"Virtual CD-ROM  ");
-                d[32..36].copy_from_slice(b"0.01");
+                // The same drive the IDENTIFY data names. It said "beemu
+                // Virtual CD-ROM", which is the first thing any inventory
+                // of the machine prints.
+                d[8..16].copy_from_slice(b"HL-DT-ST");
+                d[16..32].copy_from_slice(b"DVDRAM GH24NSD1 ");
+                d[32..36].copy_from_slice(b"LG00");
                 let alloc = cdb[4] as usize;
                 self.packet_data(d, alloc);
             }
@@ -978,15 +981,15 @@ impl IdeController {
         // Word 0: ATAPI device, CD-ROM class, removable, 12-byte packets,
         // DRQ asserted within 3 ms of the command.
         w[0] = 0x85C0;
-        let serial = b"BEEMU0000001        ";
+        let serial = b"K9QF4L12947         ";
         for i in 0..10 {
             w[10 + i] = u16::from_be_bytes([serial[i * 2], serial[i * 2 + 1]]);
         }
-        let fw = b"0.01    ";
+        let fw = b"LG00    ";
         for i in 0..4 {
             w[23 + i] = u16::from_be_bytes([fw[i * 2], fw[i * 2 + 1]]);
         }
-        let model = b"beemu Virtual CD-ROM";
+        let model = b"HL-DT-ST DVDRAM GH24NSD1";
         let mut model40 = [b' '; 40];
         model40[..model.len()].copy_from_slice(model);
         for i in 0..20 {
@@ -1015,17 +1018,17 @@ impl IdeController {
         // Word 0: general configuration (0x0040 = non-removable, not ATAPI)
         data_buf[0] = 0x0040;
         // Word 10-19: serial number (20 ASCII chars, padded with spaces)
-        let serial = b"BEEMU0000001        ";
+        let serial = b"WD-WCC2EF381726     ";
         for i in 0..10 {
             data_buf[10 + i] = u16::from_be_bytes([serial[i * 2], serial[i * 2 + 1]]);
         }
         // Words 23-26: firmware revision (8 ASCII chars)
-        let fw = b"0.01    ";
+        let fw = b"15.01H15";
         for i in 0..4 {
             data_buf[23 + i] = u16::from_be_bytes([fw[i * 2], fw[i * 2 + 1]]);
         }
         // Words 27-46: model number (40 ASCII chars)
-        let model = b"beemu Virtual HDD";
+        let model = b"WDC WD5000AAKX-00ERMA0";
         let mut model40 = [b' '; 40];
         model40[..model.len()].copy_from_slice(model);
         for i in 0..20 {
@@ -1743,7 +1746,11 @@ mod tests {
         let d = atapi_packet(&mut ide, &[SCSI_INQUIRY, 0, 0, 0, 36], 36);
         assert_eq!(d[0] & 0x1F, 0x05, "CD/DVD peripheral type");
         assert_eq!(d[1] & 0x80, 0x80, "removable");
-        assert_eq!(&d[8..16], b"beemu   ");
+        assert_eq!(&d[8..16], b"HL-DT-ST");
+        assert!(
+            !d.windows(5).any(|w| w.eq_ignore_ascii_case(b"beemu")),
+            "and nothing in it names what the drive really is"
+        );
     }
 
     /// libata sends SET FEATURES to pick a transfer mode and FLUSH CACHE on
