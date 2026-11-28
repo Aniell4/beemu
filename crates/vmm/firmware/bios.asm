@@ -1592,13 +1592,24 @@ int13:
     jmp int13_ret
 
 ; AH=4Bh — the El Torito specification packet, and the reason a CD loader can
-; tell which drive it booted from. Sub-function 0 fills thirteen bytes at
-; ES:DI describing the emulation in force, the catalogue and the image.
+; tell which drive it booted from. Sub-functions 0 (terminate emulation) and
+; 1 (report it) both fill the packet at DS:SI describing the emulation in
+; force, the catalogue and the image; with no emulation there is nothing for
+; 0 to terminate, so the two are the same here.
+;
+; This used to answer only sub-function 0, and into ES:DI. ISOLINUX asks with
+; sub-function 1 and DS:SI, as the specification has it, got a success with
+; nothing written, read a drive number that was not its own, and went
+; looking for its disc on every other drive there could be.
 .el_torito:
-    or al, al
-    jnz .et_ok                  ; 1 and 2 are catalogue/terminate: nothing to do
+    cmp al, 1
+    ja .et_ok                   ; 2 and 3 are the catalogue: nothing to do
+    push es
     push di
     push eax
+    push ds
+    pop es
+    mov di, si
     ; The layout is fixed by the specification and every field matters. The
     ; one that matters most is the drive number at offset two: a CD loader
     ; reads it and then calls INT 13h with it, so anything else there sends
@@ -1622,6 +1633,7 @@ int13:
     mov byte [es:di + 0x12], 0          ; heads
     pop eax
     pop di
+    pop es
 .et_ok:
     clc
     mov ah, 0
@@ -1806,6 +1818,13 @@ int13_ret:
     ; failed read looks exactly like one that stopped for its own reasons, and
     ; this is the only thing that separates them.
     jnc .no_fault
+    ; The flags are the result, and the counting below is arithmetic that
+    ; changes them: an XOR, a shift and an add between here and the line that
+    ; hands the carry back, each of which clears it. Every refused call came
+    ; back as a success. ISOLINUX, asking each drive number from FFh down for
+    ; its boot disc, was told all of them existed and printed "Found
+    ; something at drive" thirty-two times before it found its own.
+    pushf
     push ds
     push es
     push bx
@@ -1829,6 +1848,7 @@ int13_ret:
     pop bx
     pop es
     pop ds
+    popf
 .no_fault:
     ; Return with the caller's flags replaced by ours: the carry we set here
     ; is the result, and an IRET would restore the flags the caller pushed.
