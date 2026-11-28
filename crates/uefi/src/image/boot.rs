@@ -135,6 +135,7 @@ unsafe extern "efiapi" fn exit_boot_services(_image: Handle, key: usize) -> Stat
         return INVALID_PARAMETER;
     }
     log!("ExitBootServices");
+    crate::tpm::measure_exit_boot_services();
     events::signal_group(&guid::EVENT_GROUP_BEFORE_EXIT_BOOT_SERVICES);
     events::signal_group(&guid::EVENT_GROUP_EXIT_BOOT_SERVICES);
     crate::runtime::enter_runtime();

@@ -131,6 +131,24 @@ pub unsafe extern "efiapi" fn _start(handoff: *const Handoff, image_base: u64, r
     }
     runtime::load_persisted();
     runtime::defaults();
+    {
+        // The firmware's own code as it sits in flash: the packed image and
+        // the reset stub.
+        let packed = header.relocs_at() + header.relocs as usize * 4;
+        let code = core::slice::from_raw_parts((FLASH_BASE + IMAGE_OFFSET) as *const u8, packed);
+        tpm::init(handoff.tables, &tpm::crtm_version(handoff.smbios), code);
+        let stub = core::slice::from_raw_parts((FLASH_BASE + RESET_OFFSET) as *const u8, RESET_LEN as usize);
+        let mut blob = alloc::vec::Vec::new();
+        blob.extend_from_slice(&(FLASH_BASE + RESET_OFFSET).to_le_bytes());
+        blob.extend_from_slice(&RESET_LEN.to_le_bytes());
+        tpm::measure_digest(
+            0,
+            beemu_uefi::tcg::EV_EFI_PLATFORM_FIRMWARE_BLOB,
+            &beemu_uefi::sha256::sha256(stub),
+            &blob,
+        );
+        tpm::measure_secure_boot_policy();
+    }
     connect_consoles(&functions);
     if let Some(sata) = functions.iter().find(|f| f.class == 0x01_06_01) {
         block::init(sata);

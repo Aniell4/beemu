@@ -1025,7 +1025,12 @@ fn nvram_path(boot_image: Option<&str>) -> std::path::PathBuf {
     if let Ok(f) = env::var("BEEMU_NVRAM") {
         return f.into();
     }
-    machine_state("nvram", boot_image).with_extension("bin")
+    // Appended, not set as the extension: the name already has a dot in it
+    // ("win10.img-c7e6c0e2"), and setting the extension replaced everything
+    // after it — the hash that keeps two disks of the same name apart.
+    let mut name = machine_state("nvram", boot_image).into_os_string();
+    name.push(".bin");
+    name.into()
 }
 
 /// The variable store's contents and the open file behind them. A store that
@@ -1069,7 +1074,8 @@ fn open_nvram(path: &std::path::Path) -> (Vec<u8>, Option<std::fs::File>) {
 fn start_tpm(
     state: &std::path::Path,
     firmware_version: &str,
-) -> Option<(beemu_devices::tpm::Engine, beemu_devices::tpm::log::EventLog)> {
+    uefi: bool,
+) -> Option<(beemu_devices::tpm::Engine, Option<beemu_devices::tpm::log::EventLog>)> {
     use beemu_devices::tpm::{log, swtpm::Swtpm, Engine};
     let mut engine = match Swtpm::start(state) {
         Ok(e) => e,
@@ -1078,8 +1084,14 @@ fn start_tpm(
             return None;
         }
     };
+    // UEFI firmware measures itself, as a board's does, and keeps its own
+    // log. Measuring here as well would put every one of its measurements on
+    // top of a second, different account of the same boot.
+    if uefi {
+        return Some((Engine::spawn(Box::new(engine)), None));
+    }
     match log::measure_boot(&mut engine, beemu::firmware::image(), firmware_version) {
-        Ok(measured) => Some((Engine::spawn(Box::new(engine)), measured)),
+        Ok(measured) => Some((Engine::spawn(Box::new(engine)), Some(measured))),
         Err(e) => {
             eprintln!("beemu: tpm: the boot could not be measured: {e}");
             None
@@ -1437,14 +1449,23 @@ fn main() {
     // cryptography. Measured here, before anything has run, as the first code
     // on a board measures it; the log goes into memory with the ACPI tables.
     // `BEEMU_TPM=off` leaves it out, for a machine whose board has none.
+    // Which firmware the board has: `BEEMU_FIRMWARE=uefi` for UEFI, in flash
+    // at the top of the address space; the BIOS in the low megabyte
+    // otherwise. UEFI runs under hardware virtualisation only for now — the
+    // interpreter has no flash part to fetch from.
+    let uefi = env::var("BEEMU_FIRMWARE").is_ok_and(|v| v.eq_ignore_ascii_case("uefi"));
+    if uefi && !kvm_requested {
+        eprintln!("beemu: the UEFI firmware needs BEEMU_KVM");
+        std::process::exit(1);
+    }
     let tpm_fitted = env::var("BEEMU_TPM").map_or(true, |v| v != "off" && v != "0");
     let mut tpm_log = None;
     if tpm_fitted {
         use beemu_devices::tpm::{Identity, Tpm, CRB_BASE, CRB_LEN};
         let boot_disk = disk_path.filter(|_| booting_disk && !boot_is_optical);
         let state = tpm_state_dir(boot_disk);
-        let engine = start_tpm(&state, &board.bios_version).map(|(engine, measured)| {
-            tpm_log = Some(measured);
+        let engine = start_tpm(&state, &board.bios_version, uefi).map(|(engine, measured)| {
+            tpm_log = measured;
             engine
         });
         if engine.is_some() {
@@ -1772,15 +1793,6 @@ fn main() {
     let hpet: Rc<RefCell<Hpet>> = Rc::new(RefCell::new(Hpet::new(pic.clone())));
     bus.register_mmio(Hpet::BASE, 0x1000, hpet.clone());
 
-    // Which firmware the board has: `BEEMU_FIRMWARE=uefi` for UEFI, in flash
-    // at the top of the address space; the BIOS in the low megabyte
-    // otherwise. UEFI runs under hardware virtualisation only for now — the
-    // interpreter has no flash part to fetch from.
-    let uefi = env::var("BEEMU_FIRMWARE").is_ok_and(|v| v.eq_ignore_ascii_case("uefi"));
-    if uefi && !kvm_requested {
-        eprintln!("beemu: the UEFI firmware needs BEEMU_KVM");
-        std::process::exit(1);
-    }
     let mut flash: Option<beemu_kvm::GuestMemory> = None;
     // Where a UEFI machine's tables go: below its firmware, at the top of
     // the memory under 4 GiB.

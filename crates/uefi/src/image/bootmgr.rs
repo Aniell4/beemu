@@ -91,6 +91,7 @@ fn try_boot(path: *mut DevicePath, number: Option<u16>) -> bool {
 
 pub fn run() -> ! {
     events::signal_group(&guid::EVENT_GROUP_READY_TO_BOOT);
+    crate::tpm::measure_ready_to_boot();
     loop {
         // What the operating system asked for.
         let order = runtime::get("BootOrder", &guid::GLOBAL_VARIABLE).unwrap_or_default();

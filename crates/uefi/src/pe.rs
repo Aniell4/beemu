@@ -132,6 +132,38 @@ pub fn parse(file: &[u8]) -> Result<Image, PeError> {
 }
 
 impl Image {
+    /// The Authenticode digest of the file: what a signature over the image
+    /// signs, and what measured boot extends into the TPM for it.
+    ///
+    /// The headers without the checksum and the certificate table's entry,
+    /// then each section's raw data in file order, then anything after the
+    /// sections that is not the certificate table itself.
+    pub fn authenticode(&self, file: &[u8]) -> Option<[u8; 32]> {
+        let mut h = crate::sha256::Sha256::new();
+        let headers = self.headers_size as usize;
+        if headers > file.len() || self.security_dir_at + 8 > headers {
+            return None;
+        }
+        h.update(&file[..self.checksum_at]);
+        h.update(&file[self.checksum_at + 4..self.security_dir_at]);
+        h.update(&file[self.security_dir_at + 8..headers]);
+        let mut sections: Vec<&Section> = self.sections.iter().filter(|s| s.raw_size > 0).collect();
+        sections.sort_by_key(|s| s.raw_ptr);
+        let mut hashed = headers;
+        for s in sections {
+            let from = s.raw_ptr as usize;
+            let to = from + s.raw_size as usize;
+            h.update(file.get(from..to)?);
+            hashed += s.raw_size as usize;
+        }
+        let cert = self.security.1 as usize;
+        let end = file.len().saturating_sub(cert);
+        if end > hashed {
+            h.update(&file[hashed..end]);
+        }
+        Some(h.finish())
+    }
+
     /// Lay the image out in `dest`, which is `image_size` bytes at address
     /// `at`, and fix it up for that address.
     pub fn load(&self, file: &[u8], dest: &mut [u8], at: u64) -> Result<(), PeError> {
@@ -295,6 +327,27 @@ pub(crate) mod tests {
         assert_eq!(i.load(&f, &mut mem, 0x7000_0000), Err(PeError::NotRelocatable));
         // Unless it is where it was linked.
         assert!(i.load(&f, &mut mem, 0x4000_0000).is_ok());
+    }
+
+    #[test]
+    fn the_authenticode_digest_skips_what_a_signature_cannot_cover() {
+        let mut f = tiny_pe();
+        let i = parse(&f).unwrap();
+        let d = i.authenticode(&f).unwrap();
+        // By hand: the headers less the checksum and the security entry,
+        // then the two sections in file order.
+        let mut want = alloc::vec::Vec::new();
+        want.extend_from_slice(&f[..i.checksum_at]);
+        want.extend_from_slice(&f[i.checksum_at + 4..i.security_dir_at]);
+        want.extend_from_slice(&f[i.security_dir_at + 8..0x200]);
+        want.extend_from_slice(&f[0x200..0x600]);
+        assert_eq!(d, crate::sha256::sha256(&want));
+        // The checksum is not covered: changing it changes nothing.
+        f[i.checksum_at] ^= 0xFF;
+        assert_eq!(parse(&f).unwrap().authenticode(&f).unwrap(), d);
+        // A section is.
+        f[0x210] ^= 1;
+        assert_ne!(parse(&f).unwrap().authenticode(&f).unwrap(), d);
     }
 
     #[test]

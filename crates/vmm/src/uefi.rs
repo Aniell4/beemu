@@ -36,6 +36,7 @@ pub fn handoff(m: &Machine) -> Handoff {
     h.ram_above_4g = m.ram_bytes - low;
     h.rsdp = m.rsdp;
     h.smbios = m.smbios;
+    h.tables = m.tables;
     h.cpus = m.cpus;
     h.debug = if m.debug { DEBUG_SERIAL } else { 0 };
     let mut map: Vec<MapEntry> = crate::firmware::memory_map(m.ram_bytes)
@@ -54,7 +55,8 @@ pub fn handoff(m: &Machine) -> Handoff {
         (t, ACPI_KEPT_LEN, MAP_ACPI_NVS),
         (t + ACPI_KEPT_LEN, ACPI_LEN - ACPI_KEPT_LEN, MAP_ACPI_RECLAIM),
         (t + TPM_LOG_OFFSET, TPM_LOG_LEN, MAP_ACPI_NVS),
-        (t + SMBIOS_OFFSET, TABLES_LEN - SMBIOS_OFFSET, MAP_RESERVED),
+        (t + SMBIOS_OFFSET, SMBIOS_LEN, MAP_RESERVED),
+        (t + FINAL_EVENTS_OFFSET, FINAL_EVENTS_LEN, MAP_ACPI_NVS),
     ] {
         map.push(MapEntry {
             base,

@@ -75,8 +75,15 @@ pub const ACPI_LEN: u64 = 0x8000;
 pub const TPM_LOG_OFFSET: u64 = 0x8000;
 pub const TPM_LOG_LEN: u64 = 0x8000;
 pub const SMBIOS_OFFSET: u64 = 0x1_0000;
+pub const SMBIOS_LEN: u64 = 0x2_0000;
+/// The TCG2 final events table: the measurements made after an operating
+/// system's loader took the log, which it reads once it owns the machine.
+pub const FINAL_EVENTS_OFFSET: u64 = 0x3_0000;
+pub const FINAL_EVENTS_LEN: u64 = 0x1_0000;
 const _: () = assert!(TPM_LOG_OFFSET >= ACPI_LEN);
 const _: () = assert!(SMBIOS_OFFSET >= TPM_LOG_OFFSET + TPM_LOG_LEN);
+const _: () = assert!(FINAL_EVENTS_OFFSET >= SMBIOS_OFFSET + SMBIOS_LEN);
+const _: () = assert!(FINAL_EVENTS_OFFSET + FINAL_EVENTS_LEN <= TABLES_LEN);
 
 /// The page the VMM writes describing the machine.
 ///
@@ -98,6 +105,9 @@ pub struct Handoff {
     pub rsdp: u64,
     /// The SMBIOS entry point, already written into memory.
     pub smbios: u64,
+    /// The platform tables' block (see [`tables_base`]), where the TPM's
+    /// event log goes.
+    pub tables: u64,
     /// Bit 0: write what the firmware does to the first serial port.
     pub debug: u32,
     /// How many processors the tables describe.
@@ -140,6 +150,7 @@ impl Handoff {
             ram_above_4g: 0,
             rsdp: 0,
             smbios: 0,
+            tables: 0,
             debug: 0,
             cpus: 1,
             map_count: 0,
@@ -157,7 +168,7 @@ impl Handoff {
     pub fn to_bytes(&self) -> alloc::vec::Vec<u8> {
         let mut out = alloc::vec::Vec::with_capacity(core::mem::size_of::<Self>());
         out.extend_from_slice(&self.magic);
-        for v in [self.ram_below_4g, self.ram_above_4g, self.rsdp, self.smbios] {
+        for v in [self.ram_below_4g, self.ram_above_4g, self.rsdp, self.smbios, self.tables] {
             out.extend_from_slice(&v.to_le_bytes());
         }
         for v in [self.debug, self.cpus, self.map_count, 0] {

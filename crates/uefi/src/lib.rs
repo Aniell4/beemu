@@ -24,3 +24,5 @@ pub mod memmap;
 pub mod pack;
 pub mod part;
 pub mod pe;
+pub mod sha256;
+pub mod tcg;
