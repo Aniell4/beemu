@@ -42,6 +42,8 @@ pub struct Chipset {
     /// The small functions every board has and nothing depends on.
     pub smbus: Option<Identity>,
     pub shared_sram: Option<Identity>,
+    /// The SPI controller the firmware writes its flash through.
+    pub spi: Option<Identity>,
 }
 
 /// What the firmware tables say about the board and its firmware.
@@ -161,6 +163,7 @@ pub fn host_chipset_at(root: &Path) -> Option<Chipset> {
             .find_map(|at| host_function(root, at, 0x0604)),
         smbus: host_function(root, "0000:00:1f.4", 0x0C05),
         shared_sram: host_function(root, "0000:00:14.2", 0x0500),
+        spi: host_function(root, "0000:00:1f.5", 0x0C80),
     })
 }
 

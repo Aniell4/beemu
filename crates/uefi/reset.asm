@@ -11,7 +11,7 @@
 ; one page: the build checks.
 
 FLASH_BASE      equ 0xFF000000
-HANDOFF         equ FLASH_BASE + 0x40000
+HANDOFF         equ FLASH_BASE + 0x50000
 IMAGE           equ FLASH_BASE + 0x100000
 REGION_LEN      equ 0x800000
 REGION_STACK    equ 0x200000
@@ -156,6 +156,7 @@ start64:
         pop rax
 
         mov rcx, HANDOFF                ; the machine
+        ; (HANDOFF is checked against crate::layout by the VMM's tests.)
         mov rdx, rbx                    ; where the image is
         mov r8, rbp                     ; where the region is
         mov rsi, IMAGE

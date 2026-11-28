@@ -69,6 +69,30 @@ pub fn handoff(m: &Machine) -> Handoff {
     h
 }
 
+/// The flash descriptor: a sixteen-megabyte part, a descriptor region in its
+/// first page and a BIOS region that is all the rest. No management engine
+/// region; nothing on this machine would run one.
+pub fn descriptor() -> Vec<u8> {
+    let mut d = vec![0xFFu8; DESCRIPTOR_LEN as usize];
+    let mut put = |at: usize, v: u32| d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    put(0x10, 0x0FF0_A55A); // the signature
+    // FLMAP0: the component section at 0x30, one component; the region
+    // section at 0x40, five regions.
+    put(0x14, 5 << 24 | 0x04 << 16 | 0x03);
+    put(0x18, 0x0010_0008); // masters at 0x80, straps at 0x100
+    put(0x1C, 0);
+    put(0x30, 0x5); // FLCOMP: sixteen megabytes
+    put(0x40, 0x0000_0000); // descriptor: the first page
+    put(0x44, 0x0FFF_0001); // BIOS: the rest
+    for r in 2..8 {
+        put(0x40 + r * 4, 0x0000_7FFF); // unused
+    }
+    // The host processor may read the descriptor and read and write the
+    // BIOS region.
+    put(0x80, 0x0020_0300);
+    d
+}
+
 /// The whole part, sixteen megabytes of it. What is not written is erased
 /// flash, which reads as all ones.
 pub fn flash(h: &Handoff, font: Option<&[u8]>, nvram: Option<&[u8]>) -> Vec<u8> {
@@ -76,6 +100,7 @@ pub fn flash(h: &Handoff, font: Option<&[u8]>, nvram: Option<&[u8]>) -> Vec<u8> 
     let put = |part: &mut Vec<u8>, at: u64, bytes: &[u8]| {
         part[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
     };
+    put(&mut part, 0, &descriptor());
     if let Some(v) = nvram {
         put(&mut part, NVRAM_OFFSET, &v[..v.len().min(NVRAM_LEN as usize)]);
     }
@@ -115,6 +140,8 @@ mod tests {
         // The image where the stub copies it from.
         let at = IMAGE_OFFSET as usize;
         assert!(beemu_uefi::pack::Header::parse(&part[at..at + 64]).is_some());
+        // And the descriptor's signature where a driver reads it.
+        assert_eq!(&part[0x10..0x14], &0x0FF0_A55Au32.to_le_bytes());
     }
 
     #[test]

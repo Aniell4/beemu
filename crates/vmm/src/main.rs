@@ -991,12 +991,19 @@ fn machine_description(pio: &mut PioBusImpl, tpm: bool, cpus: u32) -> beemu::acp
 /// drive gave a TPM that could not create its own lock file. Windows saw
 /// a TPM in failure mode and said so in its event log.
 fn tpm_state_dir(boot_image: Option<&str>) -> std::path::PathBuf {
-    use std::hash::{Hash, Hasher};
     if let Ok(dir) = env::var("BEEMU_TPM_STATE") {
         return dir.into();
     }
+    machine_state("tpm", boot_image)
+}
+
+/// Where a machine's part of something is kept, under
+/// `~/.local/share/beemu/<what>/`: named for the disk it boots, which is
+/// what a machine is, or `default` for a machine with none.
+fn machine_state(what: &str, boot_image: Option<&str>) -> std::path::PathBuf {
+    use std::hash::{Hash, Hasher};
     let home = env::var("HOME").unwrap_or_else(|_| ".".into());
-    let root = std::path::Path::new(&home).join(".local/share/beemu/tpm");
+    let root = std::path::Path::new(&home).join(".local/share/beemu").join(what);
     let Some(image) = env::var("BEEMU_SATA").ok().or(boot_image.map(String::from)) else {
         return root.join("default");
     };
@@ -1010,6 +1017,49 @@ fn tpm_state_dir(boot_image: Option<&str>) -> std::path::PathBuf {
         .map(|n| n.to_string_lossy().replace(',', "_"))
         .unwrap_or_else(|| "disk".into());
     root.join(format!("{name}-{:08x}", h.finish() as u32))
+}
+
+/// Where the UEFI variable store is kept: `BEEMU_NVRAM`, or beside the
+/// machine's other state.
+fn nvram_path(boot_image: Option<&str>) -> std::path::PathBuf {
+    if let Ok(f) = env::var("BEEMU_NVRAM") {
+        return f.into();
+    }
+    machine_state("nvram", boot_image).with_extension("bin")
+}
+
+/// The variable store's contents and the open file behind them. A store that
+/// does not exist yet is erased flash, all ones; one that cannot be opened is
+/// still a store, for this run only, which is said.
+fn open_nvram(path: &std::path::Path) -> (Vec<u8>, Option<std::fs::File>) {
+    let len = beemu_uefi::layout::NVRAM_LEN as usize;
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path);
+    let mut store = vec![0xFFu8; len];
+    match file {
+        Ok(f) => {
+            use std::os::unix::fs::FileExt;
+            let have = f.metadata().map(|m| m.len()).unwrap_or(0) as usize;
+            if have >= len {
+                let _ = f.read_exact_at(&mut store, 0);
+            } else {
+                // New: erased, as a new part is.
+                let _ = f.write_all_at(&store, 0);
+            }
+            (store, Some(f))
+        }
+        Err(e) => {
+            eprintln!("beemu: the variable store {} cannot be kept: {e}", path.display());
+            (store, None)
+        }
+    }
 }
 
 /// Start the TPM's engine and measure the platform into it, as the first code
@@ -1431,6 +1481,19 @@ fn main() {
             None => SharedSram::new(),
         }));
     }
+    // The SPI controller, which the firmware writes its flash through. A
+    // UEFI machine connects it to the flash part once that exists, below.
+    let spi = {
+        use beemu_devices::spi::{Spi, SpiPci, BAR_LEN, SPIBAR};
+        let spi = match chipset.and_then(|c| c.spi) {
+            Some(id) => Spi::new().with_identity(id),
+            None => Spi::new(),
+        };
+        let spi = Rc::new(RefCell::new(spi));
+        pci_hb.borrow_mut().register(Box::new(SpiPci(spi.clone())));
+        bus.register_mmio(SPIBAR, BAR_LEN, spi.clone());
+        spi
+    };
     // The display, so an operating system can find it and read where its
     // framebuffer is. A VGA-compatible controller in config space is how both
     // Linux and Windows decide which device is the machine's screen.
@@ -1718,7 +1781,7 @@ fn main() {
         eprintln!("beemu: the UEFI firmware needs BEEMU_KVM");
         std::process::exit(1);
     }
-    let mut flash: Option<Vec<u8>> = None;
+    let mut flash: Option<beemu_kvm::GuestMemory> = None;
     // Where a UEFI machine's tables go: below its firmware, at the top of
     // the memory under 4 GiB.
     let uefi_tables = uefi.then(|| {
@@ -1923,8 +1986,33 @@ fn main() {
                 debug: env::var_os("BEEMU_UEFIDBG").is_some(),
             });
             let font = beemu::firmware::host_font().map(|(_, glyphs)| glyphs);
-            flash = Some(beemu::uefi::flash(&handoff, font.as_deref(), None));
-            println!("beemu: UEFI firmware, {} KiB", beemu::uefi::image().len() / 1024);
+            // The variable store, as this machine last left it.
+            let store_path = nvram_path(disk_path.filter(|_| booting_disk && !boot_is_optical));
+            let (store, store_file) = open_nvram(&store_path);
+            let part = beemu::uefi::flash(&handoff, font.as_deref(), Some(&store));
+            let mem = beemu_kvm::GuestMemory::new(part.len()).expect("memory for the flash part");
+            // SAFETY: the mapping is `part.len()` bytes, freshly made and
+            // not yet shared with anything.
+            unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), mem.as_ptr(), part.len()) };
+            // SAFETY: `mem` is handed to the machine below and lives as long
+            // as the controller does; the guest only reads it.
+            spi.borrow_mut().attach(unsafe {
+                beemu_devices::spi::Part::new(
+                    mem.as_ptr(),
+                    mem.len(),
+                    {
+                        use beemu_uefi::layout::{NVRAM_LEN, NVRAM_OFFSET};
+                        NVRAM_OFFSET as usize..(NVRAM_OFFSET + NVRAM_LEN) as usize
+                    },
+                    store_file,
+                )
+            });
+            flash = Some(mem);
+            println!(
+                "beemu: UEFI firmware, {} KiB; variables in {}",
+                beemu::uefi::image().len() / 1024,
+                store_path.display()
+            );
         }
         // The boot's measurements, where the TPM2 table says they are. The
         // rest of the area is left zero, which is where a log reader stops.
@@ -2984,7 +3072,7 @@ fn run_on_hardware(
     hpet: Rc<RefCell<Hpet>>,
     pci_hb: Rc<RefCell<PciHostBridge>>,
     cpus: u32,
-    flash: Option<Vec<u8>>,
+    flash: Option<beemu_kvm::GuestMemory>,
 ) {
     use beemu_kvm::machine::{reset_vcpu, reset_vcpu_at_top, Stop};
 
@@ -3058,23 +3146,15 @@ fn run_on_hardware(
     }
 
     // The UEFI firmware's flash part, at the top of the 32-bit space where a
-    // board's is, read-only. Kept in a mapping of its own for as long as the
-    // VM exists.
-    let flash_mem = flash.map(|part| {
-        let m = beemu_kvm::GuestMemory::new(part.len()).expect("memory for the flash part");
-        // SAFETY: the mapping is `part.len()` bytes, freshly made and unshared.
-        unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), m.as_ptr(), part.len()) };
-        // SAFETY: `m` is returned and kept alive beside `mem` for as long as
-        // the VM runs.
+    // board's is, read-only: a store to it leaves the guest, as a store to a
+    // flash chip does nothing. Writing it is the SPI controller's business,
+    // which writes this same memory.
+    let flash_mem = flash.inspect(|m| {
+        // SAFETY: `m` is kept alive beside `mem` for as long as the VM runs.
         unsafe {
-            vm.set_readonly_memory_region(
-                beemu_uefi::layout::FLASH_BASE,
-                part.len() as u64,
-                m.as_ptr(),
-            )
-            .expect("map the flash part");
+            vm.set_readonly_memory_region(beemu_uefi::layout::FLASH_BASE, m.len() as u64, m.as_ptr())
+                .expect("map the flash part");
         }
-        m
     });
 
     // Devices still raise interrupts through beemu's PIC; forward them to the

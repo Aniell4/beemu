@@ -67,6 +67,7 @@ pub mod sha256;
 /// The chipset's SMBus controller and shared SRAM function: present on
 /// every board of the family, and so present here.
 pub mod smbus;
+pub mod spi;
 
 /// An optical drive: the commands a CD or DVD drive answers, whatever
 /// controller it hangs off.

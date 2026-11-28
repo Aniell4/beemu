@@ -50,6 +50,11 @@ struct Runtime {
     va_notify: [(usize, usize); 16],
     va_len: usize,
     monotonic_high: u32,
+    /// The SPI controller's registers: physical until the move, then
+    /// wherever the operating system mapped them. Zero for none.
+    spibar: u64,
+    /// How many 4 KiB blocks of flash the saved store last took.
+    nv_blocks: usize,
 }
 
 static RT: Global<Runtime> = Global::new(Runtime {
@@ -63,6 +68,8 @@ static RT: Global<Runtime> = Global::new(Runtime {
     va_notify: [(0, 0); 16],
     va_len: 0,
     monotonic_high: 0,
+    spibar: 0,
+    nv_blocks: 0,
 });
 
 pub static RUNTIME_SERVICES: Global<RuntimeServices> = Global::new(RuntimeServices {
@@ -195,6 +202,9 @@ unsafe extern "efiapi" fn set_virtual_address_map(
     st.runtime_services = convert(st.runtime_services as u64) as *mut RuntimeServices;
     st.firmware_vendor = convert(st.firmware_vendor as u64) as *const u16;
     st.configuration_table = convert(st.configuration_table as u64) as *mut ConfigurationTable;
+    if r.spibar != 0 {
+        r.spibar = convert(r.spibar);
+    }
     // And the ones the build left: every address in the image. After this
     // loop no address held in memory is valid until the operating system
     // switches to its mapping, so nothing below follows one.
@@ -350,6 +360,9 @@ pub fn set(name: &str, g: &Guid, attr: u32, data: &[u8]) {
         remove(r);
     }
     let _ = append(&n, g, attr, data);
+    if attr & VARIABLE_NON_VOLATILE != 0 {
+        save();
+    }
 }
 
 pub fn get(name: &str, g: &Guid) -> Option<alloc::vec::Vec<u8>> {
@@ -431,6 +444,27 @@ unsafe extern "efiapi" fn get_next_variable_name(size: *mut usize, name: *mut Ch
 }
 
 unsafe extern "efiapi" fn set_variable(
+    name: *const Char16,
+    g: *const Guid,
+    attr: u32,
+    size: usize,
+    data: *const c_void,
+) -> Status {
+    // Whether the flash has to hear about it: a non-volatile variable made,
+    // changed or deleted.
+    let was_kept = !name.is_null()
+        && !g.is_null()
+        && name_bytes(name)
+            .and_then(|n| find(n, &*g))
+            .is_some_and(|r| r.attr & VARIABLE_NON_VOLATILE != 0);
+    let s = change_variable(name, g, attr, size, data);
+    if s == SUCCESS && (was_kept || attr & VARIABLE_NON_VOLATILE != 0) {
+        save();
+    }
+    s
+}
+
+unsafe fn change_variable(
     name: *const Char16,
     g: *const Guid,
     attr: u32,
@@ -526,6 +560,134 @@ unsafe extern "efiapi" fn query_variable_info(attr: u32, max: *mut u64, left: *m
     *left = (STORE - VARS.get().len) as u64;
     *max_one = MAX_VARIABLE as u64;
     SUCCESS
+}
+
+// --- keeping them ----------------------------------------------------------------------------
+//
+// The non-volatile variables live in the flash part's variable store, as a
+// header — "BEEMUNV1", the length of what follows, its CRC — and then the
+// records exactly as they are kept in memory. The store is read from flash
+// as memory when the firmware starts, and written back through the SPI
+// controller whenever a non-volatile variable changes, at boot or at
+// runtime.
+
+const NV_MAGIC: &[u8; 8] = b"BEEMUNV1";
+const NV_HEADER: usize = 16;
+const BLOCK: usize = 4096;
+
+static NVBUF: Global<[u8; STORE + NV_HEADER]> = Global::new([0; STORE + NV_HEADER]);
+
+const HSFSTS_CTL: u64 = 0x04;
+const FADDR: u64 = 0x08;
+const FDATA: u64 = 0x10;
+const FDONE: u32 = 1 << 0;
+const FCERR: u32 = 1 << 1;
+const H_AEL: u32 = 1 << 2;
+const FGO: u32 = 1 << 16;
+const CYCLE_WRITE: u32 = 2;
+const CYCLE_ERASE_4K: u32 = 3;
+
+fn spi(off: u64) -> *mut u32 {
+    (RT.get().spibar + off) as *mut u32
+}
+
+/// One hardware-sequenced cycle.
+fn spi_cycle(cycle: u32, at: u32, n: usize) -> bool {
+    // SAFETY: the controller's registers, mapped wherever they are now.
+    unsafe {
+        spi(FADDR).write_volatile(at);
+        spi(HSFSTS_CTL).write_volatile(FDONE | FCERR | H_AEL);
+        spi(HSFSTS_CTL).write_volatile(FGO | cycle << 17 | ((n as u32 - 1) & 0x3F) << 24);
+        for _ in 0..1_000_000 {
+            let st = spi(HSFSTS_CTL).read_volatile();
+            if st & FDONE != 0 {
+                return st & FCERR == 0;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    false
+}
+
+/// Give the variable store a flash part to live in.
+pub fn attach_flash(spibar: u64) {
+    RT.get().spibar = spibar;
+}
+
+/// Take in what the store held when the machine was last running.
+pub fn load_persisted() {
+    let flash = (beemu_uefi::layout::FLASH_BASE + beemu_uefi::layout::NVRAM_OFFSET) as *const u8;
+    // SAFETY: the flash part is mapped during boot services.
+    let head = unsafe { core::slice::from_raw_parts(flash, NV_HEADER) };
+    if &head[..8] != NV_MAGIC {
+        log!("variables: the store is empty");
+        return;
+    }
+    let len = rd32(head, 8) as usize;
+    if len > STORE {
+        return;
+    }
+    // SAFETY: as above.
+    let body = unsafe { core::slice::from_raw_parts(flash.add(NV_HEADER), len) };
+    if beemu_uefi::crc32::crc32(body) != rd32(head, 12) {
+        log!("variables: the store is damaged and is not used");
+        return;
+    }
+    let s = VARS.get();
+    s.bytes[..len].copy_from_slice(body);
+    s.len = len;
+    // Only whole, sane records are kept.
+    let good: usize = records().map(|r| r.total).sum();
+    s.len = good;
+    RT.get().nv_blocks = (NV_HEADER + len).div_ceil(BLOCK);
+    log!("variables: {} bytes from flash", good);
+}
+
+/// Write the non-volatile variables back to flash.
+fn save() {
+    let r = RT.get();
+    if r.spibar == 0 {
+        return;
+    }
+    let buf = NVBUF.get();
+    let mut len = NV_HEADER;
+    for rec in records().filter(|r| r.attr & VARIABLE_NON_VOLATILE != 0) {
+        let s = VARS.get();
+        buf[len..len + rec.total].copy_from_slice(&s.bytes[rec.at..rec.at + rec.total]);
+        len += rec.total;
+    }
+    let body = (len - NV_HEADER) as u32;
+    buf[..8].copy_from_slice(NV_MAGIC);
+    buf[8..12].copy_from_slice(&body.to_le_bytes());
+    let crc = beemu_uefi::crc32::crc32(&buf[NV_HEADER..len]);
+    buf[12..16].copy_from_slice(&crc.to_le_bytes());
+    let blocks = len.div_ceil(BLOCK);
+    let base = beemu_uefi::layout::NVRAM_OFFSET as usize;
+    for b in 0..blocks.max(r.nv_blocks) {
+        if !spi_cycle(CYCLE_ERASE_4K, (base + b * BLOCK) as u32, 1) {
+            return;
+        }
+    }
+    for (i, chunk) in buf[..len].chunks(64).enumerate() {
+        // An erased part is all ones; a chunk that is too needs no cycle.
+        if chunk.iter().all(|&b| b == 0xFF) {
+            continue;
+        }
+        let mut words = [0xFFFF_FFFFu32; 16];
+        for (w, c) in words.iter_mut().zip(chunk.chunks(4)) {
+            let mut b = [0xFF; 4];
+            b[..c.len()].copy_from_slice(c);
+            *w = u32::from_le_bytes(b);
+        }
+        for (k, w) in words.iter().enumerate() {
+            // SAFETY: the controller's data registers.
+            unsafe { spi(FDATA + k as u64 * 4).write_volatile(*w) };
+        }
+        if !spi_cycle(CYCLE_WRITE, (base + i * 64) as u32, chunk.len()) {
+            return;
+        }
+    }
+    r.nv_blocks = blocks;
 }
 
 // --- the rest ------------------------------------------------------------------------------

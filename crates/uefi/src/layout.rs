@@ -13,15 +13,25 @@
 pub const FLASH_BASE: u64 = 0xFF00_0000;
 pub const FLASH_LEN: u64 = 0x0100_0000;
 
-/// The variable store, at the bottom of the part, where firmware keeps it.
-pub const NVRAM_OFFSET: u64 = 0;
+/// The flash descriptor: the first page of every part an Intel chipset
+/// boots from, saying how big the part is and where its regions are. The
+/// chipset's SPI controller, and every driver for it, reads it first, and a
+/// part without one is one Linux's driver declines.
+pub const DESCRIPTOR_LEN: u64 = 0x1000;
+
+/// The variable store, at the bottom of the BIOS region, where firmware
+/// keeps it.
+pub const NVRAM_OFFSET: u64 = 0x1_0000;
 pub const NVRAM_LEN: u64 = 0x4_0000;
 
 /// The page describing the machine: see [`Handoff`].
-pub const HANDOFF_OFFSET: u64 = 0x4_0000;
+pub const HANDOFF_OFFSET: u64 = 0x5_0000;
 /// 256 glyphs, eight pixels wide and sixteen tall, a byte per row.
-pub const FONT_OFFSET: u64 = 0x4_1000;
+pub const FONT_OFFSET: u64 = 0x5_1000;
 pub const FONT_LEN: u64 = 0x1000;
+
+const _: () = assert!(NVRAM_OFFSET >= DESCRIPTOR_LEN);
+const _: () = assert!(HANDOFF_OFFSET >= NVRAM_OFFSET + NVRAM_LEN);
 
 /// The firmware's code and data, packed by [`crate::pack`].
 pub const IMAGE_OFFSET: u64 = 0x10_0000;

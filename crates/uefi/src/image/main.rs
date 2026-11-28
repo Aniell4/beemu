@@ -108,7 +108,6 @@ pub unsafe extern "efiapi" fn _start(handoff: *const Handoff, image_base: u64, r
     let relocs = (FLASH_BASE + IMAGE_OFFSET) as usize + header.relocs_at();
     runtime::init(image_base, relocs as *const u32, header.relocs);
     image::register_firmware(FIRMWARE_HANDLE.get(), image_base, header.mem_len as u64);
-    runtime::defaults();
 
     let functions = pci::enumerate();
     for f in &functions {
@@ -117,6 +116,21 @@ pub unsafe extern "efiapi" fn _start(handoff: *const Handoff, image_base: u64, r
             f.bus, f.dev, f.fun, f.vendor, f.device, f.class
         );
     }
+    // The flash's controller, which the variable store is written through
+    // for as long as the machine runs: its window is mapped for runtime.
+    if let Some(spi) = functions
+        .iter()
+        .find(|f| f.bus == 0 && f.dev == 0x1F && f.fun == 5 && f.class >> 8 == 0x0C80)
+    {
+        spi.enable();
+        let bar = spi.bar(0);
+        if bar != 0 {
+            let _ = mem::map().set(bar, 1, kind::MMIO, attr::UC | attr::RUNTIME);
+            runtime::attach_flash(bar);
+        }
+    }
+    runtime::load_persisted();
+    runtime::defaults();
     connect_consoles(&functions);
     if let Some(sata) = functions.iter().find(|f| f.class == 0x01_06_01) {
         block::init(sata);
