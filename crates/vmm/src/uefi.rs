@@ -23,6 +23,8 @@ pub struct Machine {
     pub ram_bytes: u64,
     pub rsdp: u64,
     pub smbios: u64,
+    /// The block the tables are in: see `layout::tables_base`.
+    pub tables: u64,
     pub cpus: u32,
     pub debug: bool,
 }
@@ -36,16 +38,33 @@ pub fn handoff(m: &Machine) -> Handoff {
     h.smbios = m.smbios;
     h.cpus = m.cpus;
     h.debug = if m.debug { DEBUG_SERIAL } else { 0 };
-    let map = crate::firmware::memory_map(m.ram_bytes);
-    assert!(map.len() <= MAP_MAX, "the memory map is larger than the handoff's");
-    for (i, e) in map.iter().enumerate() {
-        h.map[i] = MapEntry {
+    let mut map: Vec<MapEntry> = crate::firmware::memory_map(m.ram_bytes)
+        .iter()
+        .map(|e| MapEntry {
             base: e.base,
             length: e.length,
             kind: e.kind,
             _pad: 0,
-        };
+        })
+        .collect();
+    // The tables' block, carved out of the memory it sits in: these come
+    // after the ranges they overlap, and the firmware applies them in order.
+    let t = m.tables;
+    for (base, length, kind) in [
+        (t, ACPI_KEPT_LEN, MAP_ACPI_NVS),
+        (t + ACPI_KEPT_LEN, ACPI_LEN - ACPI_KEPT_LEN, MAP_ACPI_RECLAIM),
+        (t + TPM_LOG_OFFSET, TPM_LOG_LEN, MAP_ACPI_NVS),
+        (t + SMBIOS_OFFSET, TABLES_LEN - SMBIOS_OFFSET, MAP_RESERVED),
+    ] {
+        map.push(MapEntry {
+            base,
+            length,
+            kind,
+            _pad: 0,
+        });
     }
+    assert!(map.len() <= MAP_MAX, "the memory map is larger than the handoff's");
+    h.map[..map.len()].copy_from_slice(&map);
     h.map_count = map.len() as u32;
     h
 }
@@ -77,8 +96,9 @@ mod tests {
     fn the_part_ends_with_a_reset_vector() {
         let h = handoff(&Machine {
             ram_bytes: 4 << 30,
-            rsdp: 0xE0000,
-            smbios: 0xFF600,
+            rsdp: tables_base(crate::firmware::PCI_HOLE),
+            smbios: tables_base(crate::firmware::PCI_HOLE) + SMBIOS_OFFSET,
+            tables: tables_base(crate::firmware::PCI_HOLE),
             cpus: 4,
             debug: false,
         });

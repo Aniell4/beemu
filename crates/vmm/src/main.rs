@@ -1719,6 +1719,11 @@ fn main() {
         std::process::exit(1);
     }
     let mut flash: Option<Vec<u8>> = None;
+    // Where a UEFI machine's tables go: below its firmware, at the top of
+    // the memory under 4 GiB.
+    let uefi_tables = uefi.then(|| {
+        beemu_uefi::layout::tables_base((ram_size as u64).min(beemu::firmware::PCI_HOLE))
+    });
 
     // Set up the CPU and load the boot sector.
     let mut cpu = Interpreter::new();
@@ -1872,16 +1877,21 @@ fn main() {
             if env::var_os("BEEMU_SATA").is_none() {
                 disk_path.hash(&mut h);
             }
-            beemu::smbios::install(
-                &mut bus,
-                &beemu::smbios::Machine {
-                    ram_bytes: ram_size as u64,
-                    cpu: processor.clone(),
-                    board: board.clone(),
-                    cores: cpus as u8,
-                    seed: h.finish(),
-                },
-            );
+            let smbios = beemu::smbios::Machine {
+                ram_bytes: ram_size as u64,
+                cpu: processor.clone(),
+                board: board.clone(),
+                cores: cpus as u8,
+                seed: h.finish(),
+            };
+            match uefi_tables {
+                Some(base) => beemu::smbios::install_at(
+                    &mut bus,
+                    &smbios,
+                    base + beemu_uefi::layout::SMBIOS_OFFSET,
+                ),
+                None => beemu::smbios::install(&mut bus, &smbios),
+            }
         }
         println!(
             "beemu: firmware drives — disk {sata_sectors} sectors, disc {cd_blocks} blocks"
@@ -1899,12 +1909,16 @@ fn main() {
             .map(|(slot, lines)| format!("{slot:02}:{}", lines[0]))
             .collect();
         println!("beemu: acpi tables, pci interrupts [{}]", routed.join(" "));
-        let rsdp = beemu::acpi::install(&mut bus, &machine);
-        if uefi {
+        let rsdp = match uefi_tables {
+            Some(base) => beemu::acpi::install_at(&mut bus, &machine, base),
+            None => beemu::acpi::install(&mut bus, &machine),
+        };
+        if let Some(base) = uefi_tables {
             let handoff = beemu::uefi::handoff(&beemu::uefi::Machine {
                 ram_bytes: ram_size as u64,
                 rsdp,
-                smbios: beemu::smbios::ENTRY_AT,
+                smbios: base + beemu_uefi::layout::SMBIOS_OFFSET,
+                tables: base,
                 cpus,
                 debug: env::var_os("BEEMU_UEFIDBG").is_some(),
             });
@@ -1919,7 +1933,8 @@ fn main() {
             let mut area = measured.bytes().to_vec();
             area.resize(len.max(area.len()), 0);
             area.truncate(len);
-            beemu_mem::Bus::write_bytes(&mut bus, beemu::acpi::TPM_LOG_BASE, &area);
+            let at = uefi_tables.map_or(beemu::acpi::TPM_LOG_BASE, beemu::acpi::tpm_log_at);
+            beemu_mem::Bus::write_bytes(&mut bus, at, &area);
         }
 
         // Power-on state: the reset vector, exactly where the silicon starts.

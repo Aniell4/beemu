@@ -12,18 +12,39 @@ const PM_TIMER_HZ: u64 = 3_579_545;
 static TSC_HZ: AtomicU64 = AtomicU64::new(1_000_000_000);
 static TSC_START: AtomicU64 = AtomicU64::new(0);
 
-/// Measure the time-stamp counter against the ACPI timer over a fiftieth of
-/// a second: long enough that the timer's granularity is a part in seventy
-/// thousand, short enough that nobody waits for it.
+/// One reading of the ACPI timer, with the counter's value at the moment it
+/// was read: the middle of a read that took no time to speak of. A read the
+/// processor was taken away from in the middle of is thrown away and taken
+/// again.
+fn sample() -> (u32, u64) {
+    let mut best = (0, 0, u64::MAX);
+    for _ in 0..8 {
+        let a = rdtsc();
+        let p = inl(PM_TIMER);
+        let b = rdtsc();
+        if b - a < best.2 {
+            best = (p, a + (b - a) / 2, b - a);
+        }
+    }
+    (best.0, best.1)
+}
+
+/// Measure the time-stamp counter against the ACPI timer over a twentieth of
+/// a second.
+///
+/// The rate is the counter's change over the timer's change between two
+/// bracketed readings, not over a span the loop waited for. Waiting for the
+/// timer to reach a count and then reading the counter put every delay in
+/// between into the answer: on a loaded host one boot measured 4031 MHz on a
+/// 3600 MHz processor, and every timeout the firmware set ran a tenth fast.
 pub fn calibrate() {
-    let ticks = PM_TIMER_HZ / 50;
-    let p0 = inl(PM_TIMER);
-    let t0 = rdtsc();
-    while inl(PM_TIMER).wrapping_sub(p0) < ticks as u32 {
+    let (p0, t0) = sample();
+    while inl(PM_TIMER).wrapping_sub(p0) < (PM_TIMER_HZ / 20) as u32 {
         core::hint::spin_loop();
     }
-    let t1 = rdtsc();
-    let hz = (t1 - t0) * 50;
+    let (p1, t1) = sample();
+    let ticks = p1.wrapping_sub(p0) as u64;
+    let hz = ((t1 - t0) as u128 * PM_TIMER_HZ as u128 / ticks.max(1) as u128) as u64;
     TSC_HZ.store(hz.max(1_000_000), Ordering::Relaxed);
     TSC_START.store(t0, Ordering::Relaxed);
 }

@@ -48,6 +48,26 @@ pub const fn region_base(low_ram: u64) -> u64 {
     (low_ram - REGION_LEN) & !0x1F_FFFF
 }
 
+/// The platform's tables — ACPI, the TPM's event log, SMBIOS — in the block
+/// just below the firmware's region, where a UEFI board's firmware puts them.
+/// The legacy area below 1 MiB is where a BIOS puts them, and finding them
+/// there on a machine that booted through UEFI is a machine whose tables
+/// were written by something other than its firmware.
+pub const TABLES_LEN: u64 = 0x4_0000;
+pub const fn tables_base(low_ram: u64) -> u64 {
+    region_base(low_ram) - TABLES_LEN
+}
+/// Within it: the first page holds the root pointer and the FACS, which the
+/// operating system writes to, so it is kept; the rest of the ACPI tables
+/// may be reclaimed once read; then the TPM's log; then SMBIOS.
+pub const ACPI_KEPT_LEN: u64 = 0x1000;
+pub const ACPI_LEN: u64 = 0x8000;
+pub const TPM_LOG_OFFSET: u64 = 0x8000;
+pub const TPM_LOG_LEN: u64 = 0x8000;
+pub const SMBIOS_OFFSET: u64 = 0x1_0000;
+const _: () = assert!(TPM_LOG_OFFSET >= ACPI_LEN);
+const _: () = assert!(SMBIOS_OFFSET >= TPM_LOG_OFFSET + TPM_LOG_LEN);
+
 /// The page the VMM writes describing the machine.
 ///
 /// It stands for what a board's firmware learns by training its memory and
@@ -96,6 +116,11 @@ pub struct MapEntry {
 
 pub const MAP_USABLE: u32 = 1;
 pub const MAP_RESERVED: u32 = 2;
+/// ACPI tables, which the operating system may take back once it has read
+/// them.
+pub const MAP_ACPI_RECLAIM: u32 = 3;
+/// Memory the firmware and the operating system share for good.
+pub const MAP_ACPI_NVS: u32 = 4;
 
 impl Handoff {
     pub const fn empty() -> Self {

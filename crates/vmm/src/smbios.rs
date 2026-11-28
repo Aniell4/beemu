@@ -449,6 +449,10 @@ fn structures(m: &Machine) -> Vec<Vec<u8>> {
 
 /// The entry point and the table it points at.
 pub fn build(m: &Machine) -> (Vec<u8>, Vec<u8>) {
+    build_at(m, TABLE_AT)
+}
+
+fn build_at(m: &Machine, table_at: u64) -> (Vec<u8>, Vec<u8>) {
     let structures = structures(m);
     let largest = structures.iter().map(Vec::len).max().unwrap_or(0);
     let table: Vec<u8> = structures.concat();
@@ -461,7 +465,7 @@ pub fn build(m: &Machine) -> (Vec<u8>, Vec<u8>) {
     entry[8..10].copy_from_slice(&(largest as u16).to_le_bytes());
     entry[16..21].copy_from_slice(b"_DMI_");
     entry[22..24].copy_from_slice(&(table.len() as u16).to_le_bytes());
-    entry[24..28].copy_from_slice(&(TABLE_AT as u32).to_le_bytes());
+    entry[24..28].copy_from_slice(&(table_at as u32).to_le_bytes());
     entry[28..30].copy_from_slice(&(structures.len() as u16).to_le_bytes());
     entry[30] = 0x28;
     // Two checksums: the second half on its own, then the whole. Software
@@ -481,6 +485,16 @@ pub fn install(bus: &mut dyn Bus, m: &Machine) {
     );
     bus.write_bytes(ENTRY_AT, &entry);
     bus.write_bytes(TABLE_AT, &table);
+}
+
+/// The same, with the entry point at `entry_at` and the table after it:
+/// where a UEFI board's firmware keeps them, which an operating system finds
+/// through the firmware rather than by scanning the legacy area.
+pub fn install_at(bus: &mut dyn Bus, m: &Machine, entry_at: u64) {
+    let table_at = entry_at + 0x20;
+    let (entry, table) = build_at(m, table_at);
+    bus.write_bytes(entry_at, &entry);
+    bus.write_bytes(table_at, &table);
 }
 
 #[cfg(test)]

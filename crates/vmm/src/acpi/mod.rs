@@ -446,7 +446,7 @@ fn mcfg() -> Vec<u8> {
 /// publishes and the only one that carries the log. Without them an
 /// operating system has a TPM whose PCRs it can read and no record of how
 /// they came to hold what they hold.
-fn tpm2() -> Vec<u8> {
+fn tpm2(log_at: u64) -> Vec<u8> {
     use beemu_devices::tpm::CONTROL_AREA;
     let mut t = Table::new(b"TPM2", 4);
     t.u16(0); // a client platform
@@ -455,8 +455,14 @@ fn tpm2() -> Vec<u8> {
     t.u32(7); // started through the command response buffer itself
     t.bytes(&[0; 12]); // no parameters for that method
     t.u32(TPM_LOG_LEN as u32);
-    t.u64(TPM_LOG_BASE);
+    t.u64(log_at);
     t.build()
+}
+
+/// Where the TPM's log goes for tables installed at `base`: right after
+/// them.
+pub fn tpm_log_at(base: u64) -> u64 {
+    base + TABLES_LEN
 }
 
 /// The TPM, as the device an operating system binds its driver to.
@@ -732,10 +738,16 @@ fn isa_bridge() -> aml::Aml {
 /// Returns the address of the root pointer, which is what the firmware
 /// publishes and the guest goes looking for.
 pub fn install(bus: &mut dyn Bus, m: &Machine) -> u64 {
+    install_at(bus, m, TABLES_BASE)
+}
+
+/// The same, at `base`: where a UEFI board's firmware keeps them, which is
+/// not the legacy area a BIOS's are found in.
+pub fn install_at(bus: &mut dyn Bus, m: &Machine, base: u64) -> u64 {
     // The root pointer goes first, at the start of the region: an operating
     // system scans the 128 KiB below the ROM for it in sixteen-byte steps, so
     // it has to be aligned and it has to be in that window.
-    let mut at = TABLES_BASE + 64;
+    let mut at = base + 64;
     let mut place = |bus: &mut dyn Bus, table: Vec<u8>| -> u64 {
         let here = at;
         bus.write_bytes(here, &table);
@@ -754,7 +766,7 @@ pub fn install(bus: &mut dyn Bus, m: &Machine) -> u64 {
     let mcfg_at = place(bus, mcfg());
     let mut others = vec![fadt_at, madt_at, hpet_at, mcfg_at];
     if m.tpm {
-        others.push(place(bus, tpm2()));
+        others.push(place(bus, tpm2(tpm_log_at(base))));
     }
 
     // Both roots, because guests differ about which they read and a machine
@@ -772,7 +784,7 @@ pub fn install(bus: &mut dyn Bus, m: &Machine) -> u64 {
     let xsdt_at = place(bus, xsdt.build());
 
     assert!(
-        at < TABLES_BASE + TABLES_LEN,
+        at < base + TABLES_LEN,
         "the ACPI tables outgrew the region reserved for them"
     );
 
@@ -792,9 +804,9 @@ pub fn install(bus: &mut dyn Bus, m: &Machine) -> u64 {
     rsdp.extend_from_slice(&[0, 0, 0]); // reserved
     rsdp[8] = checksum(&rsdp[..20]);
     rsdp[32] = checksum(&rsdp);
-    bus.write_bytes(TABLES_BASE, &rsdp);
+    bus.write_bytes(base, &rsdp);
 
-    TABLES_BASE
+    base
 }
 
 #[cfg(test)]
@@ -822,7 +834,7 @@ mod tests {
             ("APIC", madt(&m)),
             ("HPET", hpet()),
             ("DSDT", dsdt(&m)),
-            ("TPM2", tpm2()),
+            ("TPM2", tpm2(TPM_LOG_BASE)),
             ("MCFG", mcfg()),
         ] {
             assert_eq!(
@@ -841,7 +853,7 @@ mod tests {
     /// TPM itself in the namespace, where drivers look for it.
     #[test]
     fn the_tpm_is_described_where_drivers_look() {
-        let t = tpm2();
+        let t = tpm2(tpm_log_at(TABLES_BASE));
         assert_eq!(t.len(), 76, "revision four, with the log fields");
         assert_eq!(t[8], 4);
         let u64_at = |o: usize| u64::from_le_bytes(t[o..o + 8].try_into().unwrap());

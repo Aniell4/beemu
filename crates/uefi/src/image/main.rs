@@ -236,10 +236,15 @@ fn build_memory_map() {
                     let _ = m.set(base, (end - base) / PAGE, kind::CONVENTIONAL, attr::MEMORY);
                 }
             }
-            _ => {
+            other => {
                 let base = e.base & !(PAGE - 1);
                 let end = (e.base + e.length).next_multiple_of(PAGE);
-                let _ = m.set(base, (end - base) / PAGE, kind::RESERVED, 0);
+                let (k, a) = match other {
+                    MAP_ACPI_RECLAIM => (kind::ACPI_RECLAIM, attr::MEMORY),
+                    MAP_ACPI_NVS => (kind::ACPI_NVS, attr::MEMORY),
+                    _ => (kind::RESERVED, 0),
+                };
+                let _ = m.set(base, (end - base) / PAGE, k, a);
             }
         }
     }
