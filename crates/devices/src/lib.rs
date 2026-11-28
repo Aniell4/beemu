@@ -57,6 +57,13 @@ pub mod disk;
 /// The SATA controller, which is what a machine of this decade actually has.
 pub mod ahci;
 
+/// The TPM: the chipset's firmware TPM behind its CRB interface, with a
+/// software engine answering, and the measurements a board makes at boot.
+pub mod tpm;
+
+/// SHA-256, for those measurements.
+pub mod sha256;
+
 /// The chipset's SMBus controller and shared SRAM function: present on
 /// every board of the family, and so present here.
 pub mod smbus;

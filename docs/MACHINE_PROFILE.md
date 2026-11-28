@@ -107,6 +107,28 @@ either through AHCI.
 - Identify Device data: model string ("Samsung SSD 860" or similar), serial, firmware rev — all plausible and coherent.
 - No "QEMU HARDDISK" / "VBOX HARDDISK" / virtio strings anywhere.
 
+## TPM (consumed by `devices::tpm`)
+
+**Implemented.** The chipset's firmware TPM (Intel PTT), as a 500-series
+board has it:
+
+- CRB interface at 0xFED40000 (locality 0), `INTF_ID` 0x00084311, vendor
+  8086 device A13A; ACPI `\_SB.TPM` with `_HID` "MSFT0101" and a `_DSM`
+  offering Physical Presence 1.3 (no operations) and memory clear.
+- TPM2 ACPI table revision 4 with a 32 KiB event log at 0xE8000.
+- Only the SHA-256 PCR bank allocated.
+- Fixed properties: manufacturer "INTC", vendor string "TGL", spec 1.38
+  (2019), firmware 600.7 — the host's own TPM's when it can be read.
+- Before the guest runs, PCR 0 gets the firmware's version and image, and
+  PCRs 0–7 a separator each, all logged.
+
+The cryptography is `swtpm` (libtpms). What still tells: the algorithm and
+bank lists are libtpms's (SHA-512, Camellia, and no SM3), there is no EK
+certificate (Intel's are issued by Intel and cannot be made here), and under
+legacy BIOS Windows reads no event log — it takes the log from the firmware's
+TCG BIOS service, which this firmware does not provide, and Microsoft supports
+TPM 2.0 measured boot under UEFI only.
+
 ## GPU / VBIOS (consumed by `gpu`)
 
 - PCI IDs 8086:3E98 (UHD 630, Coffee Lake).

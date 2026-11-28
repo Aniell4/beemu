@@ -28,6 +28,9 @@ mod op {
     pub const EXT_OP_REGION: u8 = 0x80;
     pub const EXT_FIELD: u8 = 0x81;
     pub const EXT_DEVICE: u8 = 0x82;
+    pub const ARG0: u8 = 0x68;
+    pub const LEQUAL: u8 = 0x93;
+    pub const IF: u8 = 0xA0;
     pub const RETURN: u8 = 0xA4;
 }
 
@@ -237,6 +240,53 @@ pub fn ret(value: Aml) -> Aml {
     let mut out = vec![op::RETURN];
     out.extend_from_slice(value.bytes());
     Aml(out)
+}
+
+/// `ArgN`: one of the method's arguments.
+pub fn arg(n: u8) -> Aml {
+    assert!(n < 7, "a method has at most seven arguments");
+    Aml(vec![op::ARG0 + n])
+}
+
+/// `LEqual(a, b)`: true when the two are equal, buffers included.
+pub fn lequal(a: Aml, b: Aml) -> Aml {
+    let mut out = vec![op::LEQUAL];
+    out.extend_from_slice(a.bytes());
+    out.extend_from_slice(b.bytes());
+    Aml(out)
+}
+
+/// `If(predicate) { ... }`.
+pub fn if_(predicate: Aml, body: Aml) -> Aml {
+    let mut inner = predicate.into_bytes();
+    inner.extend_from_slice(body.bytes());
+    pkg(&[op::IF], &inner)
+}
+
+/// `ToUUID("...")`: a UUID as the sixteen-byte buffer `_DSM` compares its
+/// first argument with.
+///
+/// The first three fields are stored little-endian and the last two as
+/// written, which is the mixed order every UUID in ACPI uses — and a `_DSM`
+/// whose UUID came out in plain order answers nobody, without complaint.
+pub fn uuid(text: &str) -> Aml {
+    let hex: Vec<u8> = text
+        .split('-')
+        .flat_map(|field| {
+            let bytes: Vec<u8> = (0..field.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&field[i..i + 2], 16).expect("a hexadecimal UUID"))
+                .collect();
+            bytes
+        })
+        .collect();
+    assert_eq!(hex.len(), 16, "a UUID is sixteen bytes");
+    let mut out = Vec::with_capacity(16);
+    out.extend(hex[0..4].iter().rev());
+    out.extend(hex[4..6].iter().rev());
+    out.extend(hex[6..8].iter().rev());
+    out.extend_from_slice(&hex[8..16]);
+    buffer(&out)
 }
 
 /// `Package() { ... }`.
@@ -514,6 +564,27 @@ mod tests {
 
     /// Integers take the narrowest form that holds them, and zero and one have
     /// opcodes rather than values.
+    /// The mixed byte order ACPI stores UUIDs in, checked against the bytes
+    /// a board's firmware has for the Physical Presence Interface.
+    #[test]
+    fn a_uuid_is_stored_in_acpis_mixed_order() {
+        let b = uuid("3dddfaa6-361b-4eb4-a424-8d10089d1653");
+        assert_eq!(
+            &b.bytes()[4..],
+            &[
+                0xA6, 0xFA, 0xDD, 0x3D, 0x1B, 0x36, 0xB4, 0x4E, 0xA4, 0x24, 0x8D, 0x10, 0x08,
+                0x9D, 0x16, 0x53
+            ]
+        );
+        assert_eq!(&b.bytes()[..4], &[0x11, 0x13, 0x0A, 0x10], "a sixteen-byte buffer");
+    }
+
+    #[test]
+    fn a_condition_wraps_its_test_and_its_body() {
+        let x = if_(lequal(arg(2), int(1)), ret(int(0)));
+        assert_eq!(x.bytes(), &[0xA0, 0x06, 0x93, 0x6A, 0x01, 0xA4, 0x00]);
+    }
+
     #[test]
     fn integers_are_encoded_narrowly() {
         assert_eq!(int(0).bytes(), &[0x00]);

@@ -75,6 +75,13 @@ variables at the top of `crates/vmm/src/main.rs` (`BEEMU_TRACE`,
 `BEEMU_PROGRESS`, `BEEMU_DUMP`, `BEEMU_WATCH`, `BEEMU_SYSLOG`, `BEEMU_IDEDBG`,
 `BEEMU_KEYS`) for the tooling used to find the bugs along the way.
 
+The machine has a TPM 2.0 (the chipset's firmware TPM, behind its CRB
+interface) whose cryptography is done by `swtpm`, which needs to be installed
+(`apt install swtpm swtpm-tools`). Each boot disk gets its own TPM, kept under
+`~/.local/share/beemu/tpm/`. `BEEMU_TPM=off` leaves it out,
+`BEEMU_TPM_STATE=<dir>` chooses where it is kept, and `BEEMU_TPMDBG` traces
+every command and its result.
+
 ## Prerequisites
 
 - Rust (rustc/cargo, edition 2021).

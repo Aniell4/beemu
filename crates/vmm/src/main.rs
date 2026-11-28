@@ -743,6 +743,9 @@ fn restart_machine(why: &str) -> ! {
     // The hardware path's wakeup timer would otherwise outlive this process
     // and kill the next one before it has a handler for it.
     beemu_kvm::stop_periodic_interrupt();
+    // A restart resets the TPM as it resets everything else, and the next
+    // machine's TPM needs the state this one's still has locked.
+    beemu_devices::tpm::swtpm::power_off();
     // A key script is a sequence of steps through one boot, and the restarted
     // machine is not at the screen those steps were written for. Carried over,
     // the script that drove an installer to its restart is typed again into
@@ -854,7 +857,7 @@ fn walk_page_tables(bus: &beemu_mem::PhysBus, cr3: u64, virt: u64) -> Option<u64
 ///
 /// Asking through the configuration ports is also exactly what firmware does,
 /// and means anything fitted later is described without this being touched.
-fn machine_description(pio: &mut PioBusImpl) -> beemu::acpi::Machine {
+fn machine_description(pio: &mut PioBusImpl, tpm: bool) -> beemu::acpi::Machine {
     let mut pci_irqs = Vec::new();
     for slot in 0..32u8 {
         // Every function of the slot, not only the first. The audio
@@ -915,6 +918,69 @@ fn machine_description(pio: &mut PioBusImpl) -> beemu::acpi::Machine {
         cpus: 1,
         pci_hole: beemu::firmware::PCI_HOLE as u32,
         pci_irqs,
+        tpm,
+    }
+}
+
+/// Where a machine's TPM keeps what it keeps across power cycles.
+///
+/// A TPM belongs to the board, not the disk, but the disk is the nearest
+/// thing this program has to the board's identity: it is what the SMBIOS
+/// serial numbers are drawn from as well. So each boot disk has a TPM of its
+/// own, and keys sealed by the system on that disk stay unsealable by it.
+/// Without a disk it is one TPM per user. `BEEMU_TPM_STATE` names it
+/// outright.
+///
+/// The state lives in the user's home and not beside the image. That was
+/// the first place it went, and on a distribution that confines `swtpm` —
+/// Ubuntu's AppArmor profile lets it write under the home directory, `/tmp`
+/// and libvirt's directories, and nowhere else — an image on any other
+/// drive gave a TPM that could not create its own lock file. Windows saw
+/// a TPM in failure mode and said so in its event log.
+fn tpm_state_dir(boot_image: Option<&str>) -> std::path::PathBuf {
+    use std::hash::{Hash, Hasher};
+    if let Ok(dir) = env::var("BEEMU_TPM_STATE") {
+        return dir.into();
+    }
+    let home = env::var("HOME").unwrap_or_else(|_| ".".into());
+    let root = std::path::Path::new(&home).join(".local/share/beemu/tpm");
+    let Some(image) = env::var("BEEMU_SATA").ok().or(boot_image.map(String::from)) else {
+        return root.join("default");
+    };
+    // Named for the image so a person can tell which is which, and for the
+    // image's full path so two images with the same name are two machines.
+    let path = std::fs::canonicalize(&image).unwrap_or_else(|_| image.clone().into());
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut h);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().replace(',', "_"))
+        .unwrap_or_else(|| "disk".into());
+    root.join(format!("{name}-{:08x}", h.finish() as u32))
+}
+
+/// Start the TPM's engine and measure the platform into it, as the first code
+/// on a board does before anything else runs. `None` — with the reason said
+/// — when the engine cannot be had; the machine then has a TPM that fails
+/// every command, which is what a board with a broken one has.
+fn start_tpm(
+    state: &std::path::Path,
+    firmware_version: &str,
+) -> Option<(beemu_devices::tpm::Engine, beemu_devices::tpm::log::EventLog)> {
+    use beemu_devices::tpm::{log, swtpm::Swtpm, Engine};
+    let mut engine = match Swtpm::start(state) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("beemu: tpm: {e}");
+            return None;
+        }
+    };
+    match log::measure_boot(&mut engine, beemu::firmware::image(), firmware_version) {
+        Ok(measured) => Some((Engine::spawn(Box::new(engine)), measured)),
+        Err(e) => {
+            eprintln!("beemu: tpm: the boot could not be measured: {e}");
+            None
+        }
     }
 }
 
@@ -1249,6 +1315,37 @@ fn main() {
         Some(c) => beemu_devices::LpcBridge::new().with_identity(c.lpc),
         None => beemu_devices::LpcBridge::new(),
     }));
+    // The TPM: the chipset's firmware TPM, with `swtpm` behind it doing the
+    // cryptography. Measured here, before anything has run, as the first code
+    // on a board measures it; the log goes into memory with the ACPI tables.
+    // `BEEMU_TPM=off` leaves it out, for a machine whose board has none.
+    let tpm_fitted = env::var("BEEMU_TPM").map_or(true, |v| v != "off" && v != "0");
+    let mut tpm_log = None;
+    if tpm_fitted {
+        use beemu_devices::tpm::{Identity, Tpm, CRB_BASE, CRB_LEN};
+        let boot_disk = disk_path.filter(|_| booting_disk && !boot_is_optical);
+        let state = tpm_state_dir(boot_disk);
+        let engine = start_tpm(&state, &board.bios_version).map(|(engine, measured)| {
+            tpm_log = Some(measured);
+            engine
+        });
+        if engine.is_some() {
+            println!("beemu: tpm, state in {}", state.display());
+        }
+        // The board's TPM, as the host's own reports itself when it can be
+        // asked; Intel's firmware TPM otherwise.
+        let identity = if chipset.is_some() {
+            Identity::host_or_default()
+        } else {
+            Identity::intel_ptt()
+        };
+        bus.register_mmio(
+            CRB_BASE,
+            CRB_LEN,
+            Rc::new(RefCell::new(Tpm::new(engine, identity))),
+        );
+    }
+
     // The chipset's small functions: the SMBus controller, with nothing on
     // its bus, and the shared SRAM. Nothing depends on either, and every
     // board of the family lists both.
@@ -1704,7 +1801,7 @@ fn main() {
         // assembled above rather than from a constant, because their whole
         // purpose is to carry the facts that differ between machines — which
         // line a card's interrupt pin reaches, where the memory window starts.
-        let machine = machine_description(&mut pio);
+        let machine = machine_description(&mut pio, tpm_fitted);
         let routed: Vec<String> = machine
             .pci_irqs
             .iter()
@@ -1712,6 +1809,15 @@ fn main() {
             .collect();
         println!("beemu: acpi tables, pci interrupts [{}]", routed.join(" "));
         beemu::acpi::install(&mut bus, &machine);
+        // The boot's measurements, where the TPM2 table says they are. The
+        // rest of the area is left zero, which is where a log reader stops.
+        if let Some(measured) = &tpm_log {
+            let len = beemu::acpi::TPM_LOG_LEN as usize;
+            let mut area = measured.bytes().to_vec();
+            area.resize(len.max(area.len()), 0);
+            area.truncate(len);
+            beemu_mem::Bus::write_bytes(&mut bus, beemu::acpi::TPM_LOG_BASE, &area);
+        }
 
         // Power-on state: the reset vector, exactly where the silicon starts.
         // Selector 0xF000 gives a real-mode base of 0xF0000, so the reset

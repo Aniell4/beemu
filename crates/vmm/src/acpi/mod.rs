@@ -33,7 +33,15 @@ use aml::resource::Template;
 /// honour the marking before it has parsed the tables that explain it.
 pub const TABLES_BASE: u64 = 0x000E_0000;
 /// How much of that region the tables may use.
-pub const TABLES_LEN: u64 = 0x0001_0000;
+pub const TABLES_LEN: u64 = 0x0000_8000;
+
+/// The TPM's event log: the rest of the same region, withheld from the guest
+/// for the same reason. The TPM2 table says where it is.
+pub const TPM_LOG_BASE: u64 = TABLES_BASE + TABLES_LEN;
+pub const TPM_LOG_LEN: u64 = 0x0000_8000;
+// Clear of the tables, and below the firmware's ROM.
+const _: () = assert!(TPM_LOG_BASE >= TABLES_BASE + TABLES_LEN);
+const _: () = assert!(TPM_LOG_BASE + TPM_LOG_LEN <= 0xF_0000);
 
 /// Who the tables say they came from. Six characters, then eight.
 ///
@@ -41,12 +49,19 @@ pub const TABLES_LEN: u64 = 0x0001_0000;
 /// tables. They said BEEMU and BEEMUVM, and they are copied into the
 /// registry and the kernel log of every guest that boots — the one place a
 /// machine's maker is written down where nothing has to go looking for it.
+///
+/// Copied from a board of the kind, down to the padding: the table ID is
+/// "A M I " and two NULs, not spaces, and the DSDT — which that vendor
+/// compiles with Intel's compiler rather than writing out — names Intel's
+/// compiler as its creator. The tables those boards build at run time name
+/// the vendor.
 const OEM_ID: &[u8; 6] = b"ALASKA";
-const OEM_TABLE_ID: &[u8; 8] = b"A M I   ";
+const OEM_TABLE_ID: &[u8; 8] = b"A M I \0\0";
 const OEM_REVISION: u32 = 0x0107_2009;
-/// The tool that built the tables, as that vendor's builds sign them.
 const CREATOR_ID: &[u8; 4] = b"AMI ";
-const CREATOR_REVISION: u32 = 1;
+const CREATOR_REVISION: u32 = 0x0001_0013;
+const COMPILER_ID: &[u8; 4] = b"INTL";
+const COMPILER_REVISION: u32 = 0x2018_0209;
 
 /// The system control interrupt. Shared with nothing, level-triggered and
 /// active low, which is what the override in the MADT below says as well.
@@ -108,6 +123,10 @@ pub struct Machine {
     /// This is exactly the fact that cannot be probed, and getting it wrong
     /// leaves a device that works perfectly and never interrupts.
     pub pci_irqs: Vec<(u8, [u8; 4])>,
+    /// Whether a TPM is fitted. It is described here or nowhere: nothing
+    /// about it can be probed, and a TPM the tables do not mention is one no
+    /// operating system looks for.
+    pub tpm: bool,
 }
 
 /// A table under construction: a header whose length and checksum are filled
@@ -115,6 +134,7 @@ pub struct Machine {
 struct Table {
     signature: [u8; 4],
     revision: u8,
+    creator: (&'static [u8; 4], u32),
     body: Vec<u8>,
 }
 
@@ -123,7 +143,17 @@ impl Table {
         Self {
             signature: *signature,
             revision,
+            creator: (CREATOR_ID, CREATOR_REVISION),
             body: Vec::new(),
+        }
+    }
+
+    /// The same, for a table that came out of a compiler rather than being
+    /// built by the firmware as it runs.
+    fn compiled(signature: &[u8; 4], revision: u8) -> Self {
+        Self {
+            creator: (COMPILER_ID, COMPILER_REVISION),
+            ..Self::new(signature, revision)
         }
     }
 
@@ -181,8 +211,8 @@ impl Table {
         out.extend_from_slice(OEM_ID);
         out.extend_from_slice(OEM_TABLE_ID);
         out.extend_from_slice(&OEM_REVISION.to_le_bytes());
-        out.extend_from_slice(CREATOR_ID);
-        out.extend_from_slice(&CREATOR_REVISION.to_le_bytes());
+        out.extend_from_slice(self.creator.0);
+        out.extend_from_slice(&self.creator.1.to_le_bytes());
         out.extend_from_slice(&self.body);
         out[9] = checksum(&out);
         out
@@ -376,6 +406,97 @@ fn hpet() -> Vec<u8> {
     t.build()
 }
 
+/// The TPM2 table: where the TPM's control area is, how commands are
+/// started, and where the boot's event log is.
+///
+/// Revision four, with the log fields, is the form a board of this kind
+/// publishes and the only one that carries the log. Without them an
+/// operating system has a TPM whose PCRs it can read and no record of how
+/// they came to hold what they hold.
+fn tpm2() -> Vec<u8> {
+    use beemu_devices::tpm::CONTROL_AREA;
+    let mut t = Table::new(b"TPM2", 4);
+    t.u16(0); // a client platform
+    t.u16(0);
+    t.u64(CONTROL_AREA);
+    t.u32(7); // started through the command response buffer itself
+    t.bytes(&[0; 12]); // no parameters for that method
+    t.u32(TPM_LOG_LEN as u32);
+    t.u64(TPM_LOG_BASE);
+    t.build()
+}
+
+/// The TPM, as the device an operating system binds its driver to.
+///
+/// `MSFT0101` is the TPM 2.0 identifier both Linux and Windows look for. It
+/// is a string rather than the compressed form the other devices here use,
+/// because it does not fit that form.
+fn tpm_device() -> aml::Aml {
+    use aml::*;
+    use beemu_devices::tpm::{CRB_BASE, CRB_LEN};
+    let mut body = Aml::new();
+    body.append(name("_HID", string("MSFT0101")));
+    body.append(name("_STA", int(0x0F)));
+    body.append(name(
+        "_CRS",
+        buffer(
+            &Template::new()
+                .memory32_fixed(CRB_BASE as u32, CRB_LEN as u32)
+                .build(),
+        ),
+    ));
+    body.append(tpm_dsm());
+    device("TPM", body)
+}
+
+/// The TPM's `_DSM`: the two services a board's firmware offers alongside
+/// its TPM, which Windows asks for every time its TPM driver starts.
+///
+/// Without the method at all, each of those questions failed with "object
+/// not found" and Windows logged it as the TPM driver hitting "a
+/// non-recoverable error in the TPM hardware" — event 15, several times a
+/// boot, on a TPM that was working perfectly.
+///
+/// The Physical Presence Interface is how the operating system asks the
+/// firmware to do something to the TPM at the next boot that needs a person
+/// at the keyboard to confirm, such as clearing it. This firmware has no
+/// such screen, so it offers the interface and no operations: the version
+/// is 1.3, nothing is pending, and every operation reads "not implemented".
+/// That is a real answer firmware gives, and the operating system clears a
+/// TPM it owns itself.
+///
+/// The memory-clear interface is how the operating system asks for memory to
+/// be wiped at the next reset, so that keys it held cannot be read by
+/// whatever boots next. Accepted, and true without doing anything: a reset
+/// here starts a new process with memory that has never held anything.
+fn tpm_dsm() -> aml::Aml {
+    use aml::*;
+    const PPI: &str = "3dddfaa6-361b-4eb4-a424-8d10089d1653";
+    const MEMORY_CLEAR: &str = "376054ed-cc13-4675-901c-4756d7f2d45d";
+    let function = |n: u64, answer: Aml| if_(lequal(arg(2), int(n)), ret(answer));
+
+    let mut ppi = Aml::new();
+    ppi.append(function(0, buffer(&[0xFF, 0x01]))); // functions 0 to 8
+    ppi.append(function(1, string("1.3")));
+    ppi.append(function(2, int(1))); // submit a request: not implemented
+    ppi.append(function(3, package(vec![int(0), int(0)]))); // nothing pending
+    ppi.append(function(4, int(2))); // what an operation would need: a reboot
+    ppi.append(function(5, package(vec![int(0), int(0), int(0)]))); // none done
+    ppi.append(function(6, int(3))); // preferred language: not implemented
+    ppi.append(function(7, int(1))); // submit a request: not implemented
+    ppi.append(function(8, int(0))); // any operation: not implemented
+
+    let mut clear = Aml::new();
+    clear.append(function(0, buffer(&[0x03]))); // functions 0 and 1
+    clear.append(function(1, int(0))); // set the request: done
+
+    let mut body = Aml::new();
+    body.append(if_(lequal(arg(0), uuid(PPI)), ppi));
+    body.append(if_(lequal(arg(0), uuid(MEMORY_CLEAR)), clear));
+    body.append(ret(buffer(&[0])));
+    method("_DSM", 4, body)
+}
+
 /// The program that describes everything the tables above do not.
 fn dsdt(m: &Machine) -> Vec<u8> {
     use aml::*;
@@ -403,9 +524,12 @@ fn dsdt(m: &Machine) -> Vec<u8> {
 
     let mut sb = Aml::new();
     sb.append(pci_root(m));
+    if m.tpm {
+        sb.append(tpm_device());
+    }
     body.append(scope("\\_SB", sb));
 
-    let mut t = Table::new(b"DSDT", 2);
+    let mut t = Table::compiled(b"DSDT", 2);
     t.bytes(&body.into_bytes());
     t.build()
 }
@@ -585,7 +709,10 @@ pub fn install(bus: &mut dyn Bus, m: &Machine) -> u64 {
     let madt_at = place(bus, madt(m));
     let hpet_at = place(bus, hpet());
 
-    let others = [fadt_at, madt_at, hpet_at];
+    let mut others = vec![fadt_at, madt_at, hpet_at];
+    if m.tpm {
+        others.push(place(bus, tpm2()));
+    }
 
     // Both roots, because guests differ about which they read and a machine
     // that offers only one is a machine some guest cannot describe.
@@ -637,6 +764,7 @@ mod tests {
             cpus: 1,
             pci_hole: 0xC000_0000,
             pci_irqs: vec![(2, [10, 11, 10, 11]), (3, [11, 10, 11, 10])],
+            tpm: true,
         }
     }
 
@@ -651,6 +779,7 @@ mod tests {
             ("APIC", madt(&m)),
             ("HPET", hpet()),
             ("DSDT", dsdt(&m)),
+            ("TPM2", tpm2()),
         ] {
             assert_eq!(
                 table.iter().fold(0u8, |a, &b| a.wrapping_add(b)),
@@ -661,6 +790,50 @@ mod tests {
             let len = u32::from_le_bytes([table[4], table[5], table[6], table[7]]);
             assert_eq!(len as usize, table.len(), "{what} has the wrong length");
         }
+    }
+
+    /// The TPM2 table in the form that carries the log, pointing at the TPM's
+    /// control area and a log that lies where nothing else is put; and the
+    /// TPM itself in the namespace, where drivers look for it.
+    #[test]
+    fn the_tpm_is_described_where_drivers_look() {
+        let t = tpm2();
+        assert_eq!(t.len(), 76, "revision four, with the log fields");
+        assert_eq!(t[8], 4);
+        let u64_at = |o: usize| u64::from_le_bytes(t[o..o + 8].try_into().unwrap());
+        assert_eq!(u64_at(40), beemu_devices::tpm::CONTROL_AREA);
+        assert_eq!(u32::from_le_bytes(t[48..52].try_into().unwrap()), 7, "CRB");
+        assert_eq!(u32::from_le_bytes(t[64..68].try_into().unwrap()) as u64, TPM_LOG_LEN);
+        assert_eq!(u64_at(68), TPM_LOG_BASE);
+
+        let d = dsdt(&machine());
+        assert!(d.windows(9).any(|w| w == b"MSFT0101\0"), "the TPM 2.0 identifier");
+        let mut none = machine();
+        none.tpm = false;
+        assert!(!dsdt(&none).windows(8).any(|w| w == b"MSFT0101"), "only when one is fitted");
+    }
+
+    /// Write the DSDT to the file `BEEMU_ACPI_DUMP` names, for a disassembler
+    /// to read. A table this encoder got subtly wrong still loads — it just
+    /// describes something else — and only reading it back in another
+    /// tool's words shows what. Run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn dump_the_dsdt() {
+        let Ok(path) = std::env::var("BEEMU_ACPI_DUMP") else {
+            return;
+        };
+        std::fs::write(path, dsdt(&machine())).unwrap();
+    }
+
+    /// A board's tables carry its firmware vendor's header, NULs included.
+    #[test]
+    fn the_headers_are_the_boards() {
+        let t = hpet();
+        assert_eq!(&t[10..16], b"ALASKA");
+        assert_eq!(&t[16..24], b"A M I \0\0");
+        assert_eq!(&t[28..32], b"AMI ");
+        assert_eq!(&dsdt(&machine())[28..32], b"INTL", "the DSDT was compiled");
     }
 
     /// The root pointer has two checksums, one over the part that existed
@@ -707,7 +880,8 @@ mod tests {
             assert_eq!(a, b, "entry {i} differs between the roots");
             let sig = ram.ram_view(a, 4).to_vec();
             assert!(
-                [b"FACP", b"APIC", b"HPET"].contains(&<&[u8; 4]>::try_from(&sig[..]).unwrap()),
+                [b"FACP", b"APIC", b"HPET", b"TPM2"]
+                    .contains(&<&[u8; 4]>::try_from(&sig[..]).unwrap()),
                 "entry {i} points at {:?}",
                 String::from_utf8_lossy(&sig)
             );
