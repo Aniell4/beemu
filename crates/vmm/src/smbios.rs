@@ -135,6 +135,8 @@ pub struct Machine {
     /// The board and its firmware. See [`crate::identity`] for where this
     /// comes from and why it follows the processor.
     pub board: crate::identity::Board,
+    /// How many cores are active: the machine's processors, one thread each.
+    pub cores: u8,
     /// Something particular to this machine — its disk, say — from which its
     /// serial numbers are drawn. Every machine carrying the same serials
     /// would be as recognisable as carrying none.
@@ -342,11 +344,11 @@ fn structures(m: &Machine) -> Vec<Vec<u8>> {
             .string("To Be Filled By O.E.M.")
             .string("To Be Filled By O.E.M.")
             .string("To Be Filled By O.E.M.")
-            // One core, enabled, one thread: what the guest is given, which
-            // is what it will count for itself.
-            .u8(1)
-            .u8(1)
-            .u8(1)
+            // The cores, all enabled, one thread each: what the guest is
+            // given, which is what it will count for itself.
+            .u8(m.cores)
+            .u8(m.cores)
+            .u8(m.cores)
             .u16(0x04) // 64-bit capable
             .u16(u16::from(m.cpu.family()))
             .finish(),
@@ -490,6 +492,7 @@ mod tests {
             ram_bytes: 4 << 30,
             cpu: Processor::profile(),
             board: crate::identity::Board::profile(),
+            cores: 4,
             seed: 7,
         }
     }

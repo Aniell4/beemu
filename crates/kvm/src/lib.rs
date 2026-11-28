@@ -402,6 +402,12 @@ pub struct Vcpu {
     run_size: usize,
 }
 
+// SAFETY: the shared page belongs to this vCPU and to nothing else, and the
+// vCPU is used from one thread at a time — moving it moves the only handle
+// to the page with it. The second processor onwards are made on the machine's
+// thread and then handed to threads of their own to run on.
+unsafe impl Send for Vcpu {}
+
 impl Vcpu {
     /// Make [`VcpuWaker::wake`] able to interrupt this vCPU without losing
     /// wakeups. Call from the thread that will run it.
@@ -499,6 +505,13 @@ impl Vcpu {
                 self.drain_wake_signal();
                 return Ok(Exit::Interrupted);
             }
+            // A processor that has not been started yet. The kernel holds it
+            // until something happens to it — the INIT and SIPI another
+            // processor sends to start it — and then hands back "try again"
+            // rather than running it, so that the next entry starts it in the
+            // state the startup message gave it. Taken for a failure, every
+            // processor but the first stopped the moment the machine began.
+            Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => return Ok(Exit::Interrupted),
             Err(e) => return Err(e),
         }
         Ok(self.exit())

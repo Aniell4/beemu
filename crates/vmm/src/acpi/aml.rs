@@ -28,6 +28,7 @@ mod op {
     pub const EXT_OP_REGION: u8 = 0x80;
     pub const EXT_FIELD: u8 = 0x81;
     pub const EXT_DEVICE: u8 = 0x82;
+    pub const EXT_PROCESSOR: u8 = 0x83;
     pub const ARG0: u8 = 0x68;
     pub const LEQUAL: u8 = 0x93;
     pub const IF: u8 = 0xA0;
@@ -221,6 +222,20 @@ pub fn device(path: &str, body: Aml) -> Aml {
     let mut inner = name_string(path);
     inner.extend_from_slice(body.bytes());
     pkg(&[op::EXT_PREFIX, op::EXT_DEVICE], &inner)
+}
+
+/// `Processor(path, id, 0, 0) {}`: a processor, with no processor control
+/// block.
+///
+/// The older of the two ways to declare one, and the one the firmware of
+/// this kind of board uses. It carries the identifier the MADT gives the same
+/// processor, which is how the two are matched up.
+pub fn processor(path: &str, id: u8) -> Aml {
+    let mut inner = name_string(path);
+    inner.push(id);
+    inner.extend_from_slice(&0u32.to_le_bytes()); // no control block
+    inner.push(0);
+    pkg(&[op::EXT_PREFIX, op::EXT_PROCESSOR], &inner)
 }
 
 /// `Method(path, args) { ... }`, always serialised.

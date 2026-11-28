@@ -762,20 +762,46 @@ fn restart_machine(why: &str) -> ! {
     std::process::exit(1);
 }
 
-fn identify_cpu(leaves: &mut Vec<beemu_kvm::ioctl::KvmCpuidEntry2>, id: u8) {
+/// Make the processor's identification describe processor `id` of `count`.
+///
+/// The topology is cores, one thread each: a board's firmware lets its owner
+/// set how many cores are active and switch Hyper-Threading off, and this is
+/// that machine. The leaves come from the host and describe the *host's*
+/// topology — twenty threads on ten cores — which a guest with four
+/// processors in its tables and four in its counts would be told by every
+/// one of those processors.
+fn identify_cpu(leaves: &mut Vec<beemu_kvm::ioctl::KvmCpuidEntry2>, id: u8, count: u32) {
+    // Identifiers are handed out in a power-of-two space, as they are on the
+    // silicon, so the widths below are what a mask of an identifier needs.
+    let space = count.max(1).next_power_of_two();
+    let core_bits = space.trailing_zeros();
     for leaf in leaves.iter_mut() {
         match leaf.function {
-            // Leaf 1: the initial APIC identifier is the top byte of EBX, and
-            // ECX bit 31 says "you are under a hypervisor". Real hardware
-            // never sets that bit, and this machine does not either — the
-            // whole point of these devices being real ones is that nothing a
-            // guest can ask says otherwise.
+            // Leaf 1: the initial APIC identifier is the top byte of EBX, how
+            // many identifiers the package has the byte below it, and ECX bit
+            // 31 says "you are under a hypervisor". Real hardware never sets
+            // that bit, and this machine does not either — the whole point of
+            // these devices being real ones is that nothing a guest can ask
+            // says otherwise.
             1 => {
-                leaf.ebx = (leaf.ebx & 0x00FF_FFFF) | (u32::from(id) << 24);
+                leaf.ebx = (leaf.ebx & 0x0000_FFFF) | (u32::from(id) << 24) | (space << 16);
                 leaf.ecx &= !(1 << 31);
+                // "More than one logical processor in the package."
+                if count > 1 {
+                    leaf.edx |= 1 << 28;
+                } else {
+                    leaf.edx &= !(1 << 28);
+                }
             }
-            // The topology leaves carry the full-width identifier in EDX.
-            0x0B | 0x1F => leaf.edx = u32::from(id),
+            // Leaf 4, the caches: how many cores the package has, and how
+            // many processors share each cache. The first two levels are a
+            // core's own, and with one thread to a core that is one; the
+            // last level is the package's.
+            4 => {
+                let level = (leaf.eax >> 5) & 0x7;
+                let sharing = if level >= 3 { space - 1 } else { 0 };
+                leaf.eax = (leaf.eax & 0x0000_3FFF) | ((space - 1) << 26) | (sharing << 14);
+            }
             // The brand string: the processor's name, forty-eight characters
             // across three leaves. The kernel lists these leaves as
             // supported and leaves them empty, expecting whoever runs the
@@ -800,6 +826,33 @@ fn identify_cpu(leaves: &mut Vec<beemu_kvm::ioctl::KvmCpuidEntry2>, id: u8) {
     // correct trade — a guest that can tell it is being run is a guest that
     // behaves differently from the machine being modelled.
     leaves.retain(|l| !(0x4000_0000..0x5000_0000).contains(&l.function));
+
+    // The topology leaf, written whole: a thread level with one thread, a
+    // core level with every processor, then the level that ends the list.
+    // Each carries the full-width identifier in EDX.
+    //
+    // Whole, because the kernel offers only the first level of it — the
+    // threads — and expects the rest to be supplied. Left at that, the list
+    // ended after the thread level, and Linux took each processor for a
+    // package of its own: four sockets of one core each, on a board with one
+    // socket.
+    leaves.retain(|l| l.function != 0x0B && l.function != 0x1F);
+    for (index, eax, ebx, kind) in [
+        (0, 0, 1, 1),             // threads in a core
+        (1, core_bits, count, 2), // cores in the package
+        (2, 0, 0, 0),             // no further level
+    ] {
+        leaves.push(beemu_kvm::ioctl::KvmCpuidEntry2 {
+            function: 0x0B,
+            index,
+            flags: 1, // the subleaf is significant
+            eax,
+            ebx,
+            ecx: (kind << 8) | index,
+            edx: u32::from(id),
+            padding: [0; 3],
+        });
+    }
 }
 
 /// Follow the page tables the guest has installed, from a virtual address to
@@ -857,7 +910,7 @@ fn walk_page_tables(bus: &beemu_mem::PhysBus, cr3: u64, virt: u64) -> Option<u64
 ///
 /// Asking through the configuration ports is also exactly what firmware does,
 /// and means anything fitted later is described without this being touched.
-fn machine_description(pio: &mut PioBusImpl, tpm: bool) -> beemu::acpi::Machine {
+fn machine_description(pio: &mut PioBusImpl, tpm: bool, cpus: u32) -> beemu::acpi::Machine {
     let mut pci_irqs = Vec::new();
     for slot in 0..32u8 {
         // Every function of the slot, not only the first. The audio
@@ -915,7 +968,7 @@ fn machine_description(pio: &mut PioBusImpl, tpm: bool) -> beemu::acpi::Machine 
     }
 
     beemu::acpi::Machine {
-        cpus: 1,
+        cpus: cpus as u8,
         pci_hole: beemu::firmware::PCI_HOLE as u32,
         pci_irqs,
         tpm,
@@ -1090,6 +1143,21 @@ fn main() {
     // see that same memory. Everything downstream of here is identical either
     // way: the same devices, the same firmware, the same boot path.
     let kvm_requested = env::var("BEEMU_KVM").is_ok();
+    // How many processors: `BEEMU_CPUS`, four if it is not given, never more
+    // than the host can run at once. One is a machine nobody has bought in
+    // fifteen years, and the count every check for a virtual machine looks at
+    // first. Only the hardware path has more than one; the interpreter runs
+    // one processor.
+    let cpus: u32 = if kvm_requested {
+        let host = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+        env::var("BEEMU_CPUS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4)
+            .clamp(1, host.min(64))
+    } else {
+        1
+    };
     let guest_mem = if kvm_requested {
         match beemu_kvm::GuestMemory::new(ram_size) {
             Ok(m) => Some(m),
@@ -1795,6 +1863,7 @@ fn main() {
                     ram_bytes: ram_size as u64,
                     cpu: processor.clone(),
                     board: board.clone(),
+                    cores: cpus as u8,
                     seed: h.finish(),
                 },
             );
@@ -1808,7 +1877,7 @@ fn main() {
         // assembled above rather than from a constant, because their whole
         // purpose is to carry the facts that differ between machines — which
         // line a card's interrupt pin reaches, where the memory window starts.
-        let machine = machine_description(&mut pio, tpm_fitted);
+        let machine = machine_description(&mut pio, tpm_fitted, cpus);
         let routed: Vec<String> = machine
             .pci_irqs
             .iter()
@@ -2068,6 +2137,7 @@ fn main() {
             rtc.clone(),
             hpet.clone(),
             pci_hb.clone(),
+            cpus,
         );
         return;
     }
@@ -2870,6 +2940,7 @@ fn run_on_hardware(
     rtc: Rc<RefCell<Rtc>>,
     hpet: Rc<RefCell<Hpet>>,
     pci_hb: Rc<RefCell<PciHostBridge>>,
+    cpus: u32,
 ) {
     use beemu_kvm::machine::{reset_vcpu, Stop};
 
@@ -3013,13 +3084,38 @@ fn run_on_hardware(
     // A vCPU starts with no CPUID at all, and a kernel that asks what it is
     // running on is told so little that it concludes i486 and refuses to
     // boot. Give it the leaves this kernel supports.
-    match kvm.supported_cpuid() {
-        Ok(mut leaves) => {
-            identify_cpu(&mut leaves, 0);
+    let host_leaves = kvm.supported_cpuid();
+    let identify = |vcpu: &beemu_kvm::Vcpu, id: u32| match &host_leaves {
+        Ok(leaves) => {
+            let mut leaves = leaves.clone();
+            identify_cpu(&mut leaves, id as u8, cpus);
+            // `BEEMU_CPUIDDBG`: the topology each processor is told, which
+            // is the first thing to read when a guest counts its processors
+            // differently from how many it was given.
+            if id == 0 && env::var_os("BEEMU_CPUIDDBG").is_some() {
+                for l in leaves.iter().filter(|l| matches!(l.function, 0 | 1 | 4 | 0xB | 0x1F)) {
+                    eprintln!(
+                        "beemu: cpuid {:#x}.{} flags {} = {:08x} {:08x} {:08x} {:08x}",
+                        l.function, l.index, l.flags, l.eax, l.ebx, l.ecx, l.edx
+                    );
+                }
+            }
             vcpu.set_cpuid2(&leaves).expect("set cpuid");
         }
         Err(e) => eprintln!("beemu: could not read supported CPUID: {e}"),
-    }
+    };
+    identify(&vcpu, 0);
+    // The other processors, made now with the first so that the kernel
+    // starts all their clocks together. They wait, as a real machine's do,
+    // for the first to wake them with INIT and SIPI — which the kernel's
+    // interrupt controller handles, so nothing here has to.
+    let others: Vec<beemu_kvm::Vcpu> = (1..cpus)
+        .map(|id| {
+            let v = vm.create_vcpu(id).expect("create vcpu");
+            identify(&v, id);
+            v
+        })
+        .collect();
 
     // A frame arriving on the wire wakes the machine, rather than being found
     // on the next turn of the run loop. Without this the card is looked at
@@ -3042,7 +3138,25 @@ fn run_on_hardware(
     reset_vcpu(&vcpu).expect("reset state");
     let mut machine = beemu_kvm::machine::Machine::new(vcpu);
 
-    println!("beemu: running on hardware (KVM), {} MiB", ram_size >> 20);
+    // The other processors on threads of their own. What they ask of the
+    // devices arrives here and is answered in the loop below.
+    let (to_machine, from_processors) = std::sync::mpsc::channel();
+    let this_thread = beemu_kvm::VcpuWaker::for_current_thread();
+    for (i, v) in others.into_iter().enumerate() {
+        if let Err(e) =
+            beemu_kvm::machine::processors::start(i as u32 + 1, v, to_machine.clone(), this_thread)
+        {
+            eprintln!("beemu: processor {} could not be started: {e}", i + 1);
+        }
+    }
+    drop(to_machine);
+    let mut processor_accesses: u64 = 0;
+
+    println!(
+        "beemu: running on hardware (KVM), {} MiB, {cpus} processor{}",
+        ram_size >> 20,
+        if cpus == 1 { "" } else { "s" }
+    );
     let start = Instant::now();
     let dbg = env::var("BEEMU_KVMDBG").is_ok();
     if env::var("BEEMU_PIODBG").is_ok() {
@@ -3467,6 +3581,19 @@ fn run_on_hardware(
                 hda_for_service.borrow_mut().service(bus);
             }
         };
+        // What the other processors have been waiting on, before and after
+        // this one runs: each request pulled this processor out of its guest
+        // to be here.
+        let (served, stopped) =
+            beemu_kvm::machine::processors::serve(&from_processors, bus, pio, &mut serviced);
+        processor_accesses += served;
+        if let Some((cpu, why, reset)) = stopped {
+            if reset {
+                restart_machine(&format!("processor {cpu} took {why}"));
+            }
+            eprintln!("beemu: processor {cpu} stopped: {why}");
+            break;
+        }
         match machine.run(bus, pio, 4096, &mut serviced) {
             Ok(Stop::Halted) => {
                 // Halted with interrupts enabled: the guest is idle until a
@@ -3501,7 +3628,7 @@ fn run_on_hardware(
         // along at a couple of exits per round forever and never once looks
         // still. A real machine at an idle prompt does the same.
         const IDLE_EXITS_PER_ROUND: u64 = 8;
-        let exits_now = machine.pio_exits + machine.mmio_exits;
+        let exits_now = machine.pio_exits + machine.mmio_exits + processor_accesses;
         if exits_now - exits_seen <= IDLE_EXITS_PER_ROUND {
             idle_rounds += 1;
         } else {

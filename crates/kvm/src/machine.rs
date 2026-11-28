@@ -8,9 +8,10 @@
 //! is beemu's regardless of what is executing it.
 
 use crate::ioctl::KvmSregs;
-use crate::{Exit, GuestMemory, Vcpu, Vm};
+use crate::{Exit, GuestMemory, Vcpu, VcpuWaker, Vm};
 use beemu_mem::{Bus, PioBus};
 use std::io;
+use std::sync::mpsc::{self, Receiver, Sender};
 
 /// Why the machine loop returned.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -215,11 +216,6 @@ impl Machine {
         Ok(Stop::Budget)
     }
 
-    /// A port access, answered by beemu's PIO map.
-    ///
-    /// `count` is the repeat count of a string instruction: KVM coalesces
-    /// `rep outsb` into one exit carrying many bytes, which is exactly why
-    /// this is fast — the guest's whole transfer costs a single round trip.
     fn service_pio(
         &mut self,
         pio: &mut dyn PioBus,
@@ -229,36 +225,51 @@ impl Machine {
         count: u32,
         data_offset: u64,
     ) {
-        let stride = size as usize;
-        let total = stride * count as usize;
+        let total = size as usize * count as usize;
         // SAFETY: immediately after the IO exit that named this offset and
         // these dimensions.
         let data = unsafe { self.vcpu.io_data(data_offset, total) };
-        for i in 0..count as usize {
-            let slot = &mut data[i * stride..(i + 1) * stride];
-            if out {
-                match size {
-                    1 => pio.pio_write8(port, slot[0]),
-                    2 => pio.pio_write16(port, u16::from_le_bytes([slot[0], slot[1]])),
-                    _ => pio.pio_write32(
-                        port,
-                        u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]),
-                    ),
-                }
-            } else {
-                match size {
-                    1 => slot[0] = pio.pio_read8(port),
-                    2 => slot.copy_from_slice(&pio.pio_read16(port).to_le_bytes()),
-                    _ => slot.copy_from_slice(&pio.pio_read32(port).to_le_bytes()),
-                }
-            }
-        }
+        serve_pio(pio, out, size, port, count, data);
     }
 
-    /// An access to something that is not RAM, answered by beemu's bus.
     fn service_mmio(&mut self, bus: &mut dyn Bus, addr: u64, len: u32, write: bool) {
         // SAFETY: immediately after the MMIO exit that named this length.
         let data = unsafe { self.vcpu.mmio_data(len as usize) };
+        serve_mmio(bus, addr, len, write, data);
+    }
+}
+
+/// A port access, answered by beemu's PIO map, whichever processor made it.
+///
+/// `count` is the repeat count of a string instruction: KVM coalesces
+/// `rep outsb` into one exit carrying many bytes, which is exactly why this
+/// is fast — the guest's whole transfer costs a single round trip.
+pub fn serve_pio(pio: &mut dyn PioBus, out: bool, size: u8, port: u16, count: u32, data: &mut [u8]) {
+    let stride = size as usize;
+    for i in 0..count as usize {
+        let Some(slot) = data.get_mut(i * stride..(i + 1) * stride) else {
+            return;
+        };
+        if out {
+            match size {
+                1 => pio.pio_write8(port, slot[0]),
+                2 => pio.pio_write16(port, u16::from_le_bytes([slot[0], slot[1]])),
+                _ => pio.pio_write32(port, u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]])),
+            }
+        } else {
+            match size {
+                1 => slot[0] = pio.pio_read8(port),
+                2 => slot.copy_from_slice(&pio.pio_read16(port).to_le_bytes()),
+                _ => slot.copy_from_slice(&pio.pio_read32(port).to_le_bytes()),
+            }
+        }
+    }
+}
+
+/// An access to something that is not RAM, answered by beemu's bus,
+/// whichever processor made it.
+pub fn serve_mmio(bus: &mut dyn Bus, addr: u64, len: u32, write: bool, data: &mut [u8]) {
+    {
         if write {
             match len {
                 1 => bus.write8(addr, data[0]),
@@ -301,6 +312,182 @@ impl Machine {
                     data[..len as usize].copy_from_slice(&tmp[..len as usize]);
                 }
             }
+        }
+    }
+}
+
+/// The processors after the first.
+///
+/// Each runs on a thread of its own, because each is a `KVM_RUN` that blocks
+/// for as long as its guest code runs. What they cannot do on their own
+/// thread is touch a device: the devices belong to the machine's thread, as
+/// they always have, and a model written for one caller is not made safe for
+/// several by adding processors. So an access a processor makes to a port or
+/// a device's registers is copied out, handed to the machine's thread, made
+/// there, and the answer copied back — while the processor that made it
+/// waits, which is what a processor stalled on an uncached read does anyway.
+///
+/// The machine's thread is usually inside its own processor's guest code, so
+/// a request also pulls that processor out, the same targeted wakeup a frame
+/// arriving on the wire uses. Everything else a processor needs —
+/// interrupts, its own APIC, being started by the others with INIT and
+/// SIPI — the kernel already does.
+pub mod processors {
+    use super::*;
+
+    /// A device access, as one processor's exit described it.
+    pub enum Access {
+        Pio { out: bool, size: u8, port: u16, count: u32 },
+        Mmio { addr: u64, len: u32, write: bool },
+    }
+
+    /// An access waiting to be made on the machine's thread.
+    pub struct Request {
+        pub cpu: u32,
+        pub access: Access,
+        data: Vec<u8>,
+        answer: Sender<Vec<u8>>,
+    }
+
+    impl Request {
+        /// Make the access, and let the processor that asked go on.
+        pub fn serve(self, bus: &mut dyn Bus, pio: &mut dyn PioBus) {
+            let mut data = self.data;
+            match self.access {
+                Access::Pio { out, size, port, count } => {
+                    serve_pio(pio, out, size, port, count, &mut data)
+                }
+                Access::Mmio { addr, len, write } => serve_mmio(bus, addr, len, write, &mut data),
+            }
+            let _ = self.answer.send(data);
+        }
+    }
+
+    /// What a processor sends the machine's thread.
+    pub enum Message {
+        Access(Request),
+        /// It can go no further. A triple fault on any processor is a
+        /// shutdown cycle, which on a PC is the chipset resetting the whole
+        /// machine; anything else is a fault in this program.
+        Stopped { cpu: u32, why: String, reset: bool },
+    }
+
+    /// Start processor `cpu` on a thread of its own. Its accesses arrive on
+    /// `machine_inbox`, and `machine` is pulled out of its guest each time
+    /// one does.
+    pub fn start(
+        cpu: u32,
+        mut vcpu: Vcpu,
+        machine_inbox: Sender<Message>,
+        machine: VcpuWaker,
+    ) -> io::Result<std::thread::JoinHandle<()>> {
+        std::thread::Builder::new()
+            .name(format!("cpu{cpu}"))
+            .spawn(move || {
+                // The periodic wakeup is for the machine's thread. Taken here
+                // instead, it would interrupt a processor that has nothing to
+                // come back for, and the machine's devices would miss a tick.
+                block_on_this_thread(&[libc::SIGALRM, crate::WAKE_SIGNAL]);
+                let (answers_to, answers) = mpsc::channel();
+                let stop = |why: String, reset: bool| {
+                    let _ = machine_inbox.send(Message::Stopped { cpu, why, reset });
+                    machine.wake();
+                };
+                let ask = |access: Access, data: Vec<u8>| -> Option<Vec<u8>> {
+                    let request = Request {
+                        cpu,
+                        access,
+                        data,
+                        answer: answers_to.clone(),
+                    };
+                    machine_inbox.send(Message::Access(request)).ok()?;
+                    machine.wake();
+                    answers.recv().ok()
+                };
+                loop {
+                    let exit = match vcpu.run() {
+                        Ok(e) => e,
+                        Err(e) => return stop(format!("could not run: {e}"), false),
+                    };
+                    match exit {
+                        Exit::Io { out, size, port, count, data_offset } => {
+                            let len = size as usize * count as usize;
+                            // SAFETY: immediately after the exit that named
+                            // this offset and length.
+                            let data = unsafe { vcpu.io_data(data_offset, len) }.to_vec();
+                            let Some(answer) = ask(Access::Pio { out, size, port, count }, data)
+                            else {
+                                return;
+                            };
+                            if !out {
+                                // SAFETY: as above; the guest has not run since.
+                                unsafe { vcpu.io_data(data_offset, len) }.copy_from_slice(&answer);
+                            }
+                        }
+                        Exit::Mmio { addr, len, write } => {
+                            // SAFETY: immediately after the exit that named
+                            // this length.
+                            let data = unsafe { vcpu.mmio_data(len as usize) }.to_vec();
+                            let Some(answer) = ask(Access::Mmio { addr, len, write }, data) else {
+                                return;
+                            };
+                            if !write {
+                                // SAFETY: as above.
+                                unsafe { vcpu.mmio_data(len as usize) }.copy_from_slice(&answer);
+                            }
+                        }
+                        Exit::Rdmsr { index } => {
+                            vcpu.complete_msr(Some(msr_read(index).unwrap_or(0)))
+                        }
+                        Exit::Wrmsr { .. } => vcpu.complete_msr(Some(0)),
+                        // Halting is the kernel's to wait out when it has the
+                        // interrupt controllers, and these two are nothing to
+                        // act on: back into the guest.
+                        Exit::Hlt | Exit::IrqWindowOpen | Exit::Interrupted => {}
+                        Exit::Shutdown => return stop("a triple fault".into(), true),
+                        Exit::FailEntry => return stop("KVM could not enter the guest".into(), false),
+                        Exit::InternalError => return stop("a KVM internal error".into(), false),
+                        Exit::Other(n) => return stop(format!("an unhandled exit ({n})"), false),
+                        Exit::Unknown => return stop("an unknown exit".into(), false),
+                    }
+                }
+            })
+    }
+
+    /// Make every access the other processors are waiting on. Returns how
+    /// many were made, and the first processor that has stopped, if one has.
+    pub fn serve(
+        inbox: &Receiver<Message>,
+        bus: &mut dyn Bus,
+        pio: &mut dyn PioBus,
+        serviced: &mut dyn FnMut(&mut dyn Bus),
+    ) -> (u64, Option<(u32, String, bool)>) {
+        let mut made = 0;
+        while let Ok(message) = inbox.try_recv() {
+            match message {
+                Message::Access(request) => {
+                    request.serve(bus, pio);
+                    made += 1;
+                    // The same follow-up an access from the first processor
+                    // gets: a doorbell rung from any processor is a doorbell.
+                    serviced(bus);
+                }
+                Message::Stopped { cpu, why, reset } => return (made, Some((cpu, why, reset))),
+            }
+        }
+        (made, None)
+    }
+
+    /// Keep these signals from being delivered to the calling thread.
+    pub fn block_on_this_thread(signals: &[libc::c_int]) {
+        // SAFETY: a set built here and handed to the call that reads it.
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            for &s in signals {
+                libc::sigaddset(&mut set, s);
+            }
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
         }
     }
 }

@@ -75,6 +75,11 @@ variables at the top of `crates/vmm/src/main.rs` (`BEEMU_TRACE`,
 `BEEMU_PROGRESS`, `BEEMU_DUMP`, `BEEMU_WATCH`, `BEEMU_SYSLOG`, `BEEMU_IDEDBG`,
 `BEEMU_KEYS`) for the tooling used to find the bugs along the way.
 
+Under KVM the machine has `BEEMU_CPUS` processors (four by default, capped at
+the host's count), presented as that many cores with Hyper-Threading off —
+which a board's firmware can set up on real hardware. A processor that is
+idle halts inside the kernel and costs the host nothing.
+
 The machine has a TPM 2.0 (the chipset's firmware TPM, behind its CRB
 interface) whose cryptography is done by `swtpm`, which needs to be installed
 (`apt install swtpm swtpm-tools`). Each boot disk gets its own TPM, kept under

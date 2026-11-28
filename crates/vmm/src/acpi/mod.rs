@@ -342,7 +342,7 @@ fn madt(m: &Machine) -> Vec<u8> {
     for cpu in 0..m.cpus {
         t.u8(0); // processor local APIC
         t.u8(8); // length
-        t.u8(cpu); // the processor's ACPI identifier
+        t.u8(acpi_processor_id(cpu)); // the processor's ACPI identifier
         t.u8(cpu); // and its APIC identifier
         t.u32(1); // enabled
     }
@@ -383,12 +383,31 @@ fn madt(m: &Machine) -> Vec<u8> {
     for cpu in 0..m.cpus {
         t.u8(4); // local APIC NMI
         t.u8(6);
-        t.u8(cpu);
-        t.u16(0); // edge triggered, active high
+        t.u8(acpi_processor_id(cpu));
+        // Edge triggered and active high, said rather than left to the bus's
+        // default, as the board's own tables say it.
+        t.u16(0b01 | (0b01 << 2));
         t.u8(1); // on LINT1
     }
 
     t.build()
+}
+
+/// The identifier the ACPI tables give processor `cpu`: counted from one, as
+/// the firmware of this kind of board counts them, while the APIC identifiers
+/// count from zero. The MADT and the namespace below have to agree on it —
+/// it is the only thing that ties a processor object to a processor.
+fn acpi_processor_id(cpu: u8) -> u8 {
+    cpu + 1
+}
+
+/// The processors, as the namespace declares them: `\_SB.PR00` onwards.
+fn processors(m: &Machine) -> aml::Aml {
+    let mut out = aml::Aml::new();
+    for cpu in 0..m.cpus {
+        out.append(aml::processor(&format!("PR{cpu:02X}"), acpi_processor_id(cpu)));
+    }
+    out
 }
 
 /// Where the high-precision timer is, and what it can do.
@@ -537,6 +556,7 @@ fn dsdt(m: &Machine) -> Vec<u8> {
     body.append(method("\\_PIC", 1, Aml::new()));
 
     let mut sb = Aml::new();
+    sb.append(processors(m));
     sb.append(pci_root(m));
     if m.tpm {
         sb.append(tpm_device());
@@ -848,6 +868,30 @@ mod tests {
             return;
         };
         std::fs::write(path, dsdt(&machine())).unwrap();
+    }
+
+    /// Every processor in the MADT has an object in the namespace with the
+    /// same identifier, and the identifiers are the board's, from one.
+    #[test]
+    fn each_processor_is_declared_where_the_madt_says() {
+        let mut m = machine();
+        m.cpus = 4;
+        let t = madt(&m);
+        // The local APIC entries follow the forty-four byte header.
+        for cpu in 0..4usize {
+            let e = &t[44 + cpu * 8..52 + cpu * 8];
+            assert_eq!((e[0], e[2], e[3]), (0, cpu as u8 + 1, cpu as u8));
+        }
+        let d = dsdt(&m);
+        for cpu in 0..4u8 {
+            let name = format!("PR{cpu:02X}");
+            let at = d
+                .windows(4)
+                .position(|w| w == name.as_bytes())
+                .unwrap_or_else(|| panic!("{name} is declared"));
+            assert_eq!(d[at + 4], cpu + 1, "{name} carries the MADT's identifier");
+            assert_eq!(&d[at - 3..at - 1], &[0x5B, 0x83], "as a Processor object");
+        }
     }
 
     /// The configuration space's window is published, claimed as the

@@ -244,6 +244,18 @@ impl Engine {
         std::thread::Builder::new()
             .name("tpm".into())
             .spawn(move || {
+                // The machine's periodic wakeup is a process-wide signal that
+                // goes to whichever thread will take it, and it is meant for
+                // the thread running the processor. Taken here, it interrupts
+                // a thread with nothing to come back for and the machine's
+                // timers miss a tick.
+                // SAFETY: a set built here and handed to the call that reads it.
+                unsafe {
+                    let mut set: libc::sigset_t = std::mem::zeroed();
+                    libc::sigemptyset(&mut set);
+                    libc::sigaddset(&mut set, libc::SIGALRM);
+                    libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                }
                 for command in inbox {
                     let response = backend.execute(&command).unwrap_or_else(|e| {
                         eprintln!("beemu: tpm: the engine failed: {e}");
