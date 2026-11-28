@@ -27,6 +27,8 @@ pub struct Machine {
     pub tables: u64,
     pub cpus: u32,
     pub debug: bool,
+    /// Secure Boot switched on in the firmware's settings.
+    pub secure_boot: bool,
 }
 
 pub fn handoff(m: &Machine) -> Handoff {
@@ -38,7 +40,7 @@ pub fn handoff(m: &Machine) -> Handoff {
     h.smbios = m.smbios;
     h.tables = m.tables;
     h.cpus = m.cpus;
-    h.debug = if m.debug { DEBUG_SERIAL } else { 0 };
+    h.debug = if m.debug { DEBUG_SERIAL } else { 0 } | if m.secure_boot { SECURE_BOOT } else { 0 };
     let mut map: Vec<MapEntry> = crate::firmware::memory_map(m.ram_bytes)
         .iter()
         .map(|e| MapEntry {
@@ -95,9 +97,31 @@ pub fn descriptor() -> Vec<u8> {
     d
 }
 
+/// The Secure Boot keys this board ships with: the host board's own, as its
+/// firmware has them — the platform key, the key exchange keys, db and dbx —
+/// read from the variables it publishes. The machine already takes its board
+/// from the host; these are the keys that board came with. None when the
+/// host has no platform key to give (a host that is not UEFI, or whose keys
+/// were cleared), and the machine is a board in setup mode.
+pub fn host_keys() -> Option<Vec<u8>> {
+    const GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+    const SECURITY: &str = "d719b2cb-3d3a-4596-a3bc-dad00e67656f";
+    let read = |name: &str, owner: &str| -> Option<Vec<u8>> {
+        let raw = std::fs::read(format!("/sys/firmware/efi/efivars/{name}-{owner}")).ok()?;
+        // The first four bytes are the variable's attributes.
+        (raw.len() > 4).then(|| raw[4..].to_vec())
+    };
+    let pk = read("PK", GLOBAL)?;
+    let kek = read("KEK", GLOBAL).unwrap_or_default();
+    let db = read("db", SECURITY).unwrap_or_default();
+    let dbx = read("dbx", SECURITY).unwrap_or_default();
+    let keys = encode_keys(&[("PK", &pk), ("KEK", &kek), ("db", &db), ("dbx", &dbx)]);
+    (keys.len() as u64 <= KEYS_LEN).then_some(keys)
+}
+
 /// The whole part, sixteen megabytes of it. What is not written is erased
 /// flash, which reads as all ones.
-pub fn flash(h: &Handoff, font: Option<&[u8]>, nvram: Option<&[u8]>) -> Vec<u8> {
+pub fn flash(h: &Handoff, font: Option<&[u8]>, nvram: Option<&[u8]>, keys: Option<&[u8]>) -> Vec<u8> {
     let mut part = vec![0xFFu8; FLASH_LEN as usize];
     let put = |part: &mut Vec<u8>, at: u64, bytes: &[u8]| {
         part[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
@@ -107,6 +131,9 @@ pub fn flash(h: &Handoff, font: Option<&[u8]>, nvram: Option<&[u8]>) -> Vec<u8> 
         put(&mut part, NVRAM_OFFSET, &v[..v.len().min(NVRAM_LEN as usize)]);
     }
     put(&mut part, HANDOFF_OFFSET, &h.to_bytes());
+    if let Some(k) = keys {
+        put(&mut part, KEYS_OFFSET, &k[..k.len().min(KEYS_LEN as usize)]);
+    }
     if let Some(f) = font {
         put(&mut part, FONT_OFFSET, &f[..f.len().min(FONT_LEN as usize)]);
     }
@@ -128,8 +155,12 @@ mod tests {
             tables: tables_base(crate::firmware::PCI_HOLE),
             cpus: 4,
             debug: false,
+            secure_boot: false,
         });
-        let part = flash(&h, None, None);
+        let part = flash(&h, None, None, Some(&encode_keys(&[("PK", b"key")])));
+        // The keys where the firmware enrolls them from.
+        let at = KEYS_OFFSET as usize;
+        assert_eq!(decode_keys(&part[at..at + 64]), [("PK", &b"key"[..])]);
         assert_eq!(part.len() as u64, FLASH_LEN);
         // A near jump, sixteen bytes from the end.
         assert_eq!(part[part.len() - 16], 0xE9);

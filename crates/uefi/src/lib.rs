@@ -16,7 +16,10 @@ extern crate std;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IoError;
 
+pub mod asn1;
+pub mod authenticode;
 pub mod crc32;
+pub mod rsa;
 pub mod fat;
 pub mod guid;
 pub mod layout;

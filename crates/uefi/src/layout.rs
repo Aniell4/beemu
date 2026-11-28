@@ -30,8 +30,16 @@ pub const HANDOFF_OFFSET: u64 = 0x5_0000;
 pub const FONT_OFFSET: u64 = 0x5_1000;
 pub const FONT_LEN: u64 = 0x1000;
 
+/// The Secure Boot keys the board ships with — PK, KEK, db, dbx — as signature
+/// lists: what the firmware enrolls when its variable store is new, and keeps
+/// as the defaults a reset to factory keys goes back to.
+pub const KEYS_OFFSET: u64 = 0x5_2000;
+pub const KEYS_LEN: u64 = 0x2_E000;
+
 const _: () = assert!(NVRAM_OFFSET >= DESCRIPTOR_LEN);
 const _: () = assert!(HANDOFF_OFFSET >= NVRAM_OFFSET + NVRAM_LEN);
+const _: () = assert!(KEYS_OFFSET >= FONT_OFFSET + FONT_LEN);
+const _: () = assert!(KEYS_OFFSET + KEYS_LEN <= IMAGE_OFFSET);
 
 /// The firmware's code and data, packed by [`crate::pack`].
 pub const IMAGE_OFFSET: u64 = 0x10_0000;
@@ -108,7 +116,8 @@ pub struct Handoff {
     /// The platform tables' block (see [`tables_base`]), where the TPM's
     /// event log goes.
     pub tables: u64,
-    /// Bit 0: write what the firmware does to the first serial port.
+    /// Bit 0: write what the firmware does to the first serial port. Bit 1:
+    /// Secure Boot is enabled in the firmware's settings.
     pub debug: u32,
     /// How many processors the tables describe.
     pub cpus: u32,
@@ -122,6 +131,48 @@ pub const HANDOFF_MAGIC: [u8; 8] = *b"BEEMUHO1";
 pub const MAP_MAX: usize = 32;
 /// Write the firmware's own account of itself to COM1.
 pub const DEBUG_SERIAL: u32 = 1;
+/// Secure Boot is switched on in the firmware's settings: with a platform
+/// key enrolled, images are checked against db and dbx before they run.
+pub const SECURE_BOOT: u32 = 2;
+
+/// The factory keys' format in flash: "BEEMUKEY", a count, then for each a
+/// name of eight bytes (NUL-padded ASCII), a length, and the signature
+/// lists themselves.
+pub const KEYS_MAGIC: [u8; 8] = *b"BEEMUKEY";
+
+pub fn encode_keys(keys: &[(&str, &[u8])]) -> alloc::vec::Vec<u8> {
+    let mut out = alloc::vec::Vec::new();
+    out.extend_from_slice(&KEYS_MAGIC);
+    out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+    for (name, data) in keys {
+        let mut n = [0u8; 8];
+        n[..name.len().min(8)].copy_from_slice(&name.as_bytes()[..name.len().min(8)]);
+        out.extend_from_slice(&n);
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+    }
+    out
+}
+
+/// The keys back out: names and lists.
+pub fn decode_keys(b: &[u8]) -> alloc::vec::Vec<(&str, &[u8])> {
+    let mut out = alloc::vec::Vec::new();
+    if b.len() < 12 || b[..8] != KEYS_MAGIC {
+        return out;
+    }
+    let n = u32::from_le_bytes(b[8..12].try_into().unwrap());
+    let mut at = 12;
+    for _ in 0..n {
+        let Some(head) = b.get(at..at + 12) else { break };
+        let end = head[..8].iter().position(|&c| c == 0).unwrap_or(8);
+        let Ok(name) = core::str::from_utf8(&b[at..at + end]) else { break };
+        let len = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
+        let Some(data) = b.get(at + 12..at + 12 + len) else { break };
+        out.push((name, data));
+        at += 12 + len;
+    }
+    out
+}
 
 /// One range of the physical address space, in the terms an E820 table
 /// uses: 1 is memory, 2 is not.
@@ -212,6 +263,15 @@ mod tests {
         assert_eq!(back.map_count, 1);
         // The stub reads the top of memory at offset 8.
         assert_eq!(&b[8..16], &0xC000_0000u64.to_le_bytes());
+    }
+
+    #[test]
+    fn keys_go_in_and_come_out() {
+        let b = encode_keys(&[("PK", b"one"), ("dbx", b"three bytes and more")]);
+        let k = decode_keys(&b);
+        assert_eq!(k, [("PK", &b"one"[..]), ("dbx", &b"three bytes and more"[..])]);
+        // Erased flash is no keys.
+        assert!(decode_keys(&[0xFF; 64]).is_empty());
     }
 
     #[test]

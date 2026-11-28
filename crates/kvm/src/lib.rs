@@ -895,6 +895,24 @@ pub fn stop_periodic_interrupt() {
     }
 }
 
+/// Name this process `name` in the process table.
+///
+/// A machine its guest restarts replaces itself through `/proc/self/exe`,
+/// and the kernel names a process for the file it executed: the restarted
+/// machine was called `exe`. Nothing that looked for `beemu` found it —
+/// including the check meant to stop a second machine starting on the same
+/// disk while the first was still installing to it.
+pub fn set_process_name(name: &str) {
+    let mut buf = [0u8; 16];
+    let n = name.len().min(15);
+    buf[..n].copy_from_slice(&name.as_bytes()[..n]);
+    // SAFETY: PR_SET_NAME reads a NUL-terminated string of at most sixteen
+    // bytes, which `buf` is.
+    unsafe {
+        libc::prctl(libc::PR_SET_NAME, buf.as_ptr() as libc::c_ulong, 0, 0, 0);
+    }
+}
+
 /// Page-aligned guest RAM.
 ///
 /// KVM requires the host address of a memory region to be page-aligned, and

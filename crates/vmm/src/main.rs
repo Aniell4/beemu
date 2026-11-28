@@ -1101,6 +1101,8 @@ fn start_tpm(
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    // Called what it is, even when it was started as /proc/self/exe.
+    beemu_kvm::set_process_name("beemu");
 
     // The manager is a different program wearing the same binary: it lists
     // machines and starts them, and starting one runs this binary again with
@@ -1996,12 +1998,19 @@ fn main() {
                 tables: base,
                 cpus,
                 debug: env::var_os("BEEMU_UEFIDBG").is_some(),
+                // Off unless asked for, as on the host board this machine
+                // takes its keys from: enrolled, and not enforcing.
+                secure_boot: env::var("BEEMU_SECUREBOOT").is_ok_and(|v| v == "on" || v == "1"),
             });
+            let keys = beemu::uefi::host_keys();
+            if keys.is_none() {
+                eprintln!("beemu: no Secure Boot keys on the host; the firmware starts in setup mode");
+            }
             let font = beemu::firmware::host_font().map(|(_, glyphs)| glyphs);
             // The variable store, as this machine last left it.
             let store_path = nvram_path(disk_path.filter(|_| booting_disk && !boot_is_optical));
             let (store, store_file) = open_nvram(&store_path);
-            let part = beemu::uefi::flash(&handoff, font.as_deref(), Some(&store));
+            let part = beemu::uefi::flash(&handoff, font.as_deref(), Some(&store), keys.as_deref());
             let mem = beemu_kvm::GuestMemory::new(part.len()).expect("memory for the flash part");
             // SAFETY: the mapping is `part.len()` bytes, freshly made and
             // not yet shared with anything.

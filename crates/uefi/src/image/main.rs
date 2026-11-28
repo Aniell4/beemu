@@ -131,6 +131,7 @@ pub unsafe extern "efiapi" fn _start(handoff: *const Handoff, image_base: u64, r
     }
     runtime::load_persisted();
     runtime::defaults();
+    secure::enroll(handoff.debug & SECURE_BOOT != 0);
     {
         // The firmware's own code as it sits in flash: the packed image and
         // the reset stub.

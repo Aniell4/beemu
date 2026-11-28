@@ -748,8 +748,8 @@ pub fn defaults() {
     set("OsIndicationsSupported", g, bs_rt, &1u64.to_le_bytes());
     // Boot options may name a key, and may be applications.
     set("BootOptionSupport", g, bs_rt, &0x0000_0003u32.to_le_bytes());
-    set("SecureBoot", g, bs_rt, &[0]);
-    set("SetupMode", g, bs_rt, &[1]);
+    // SecureBoot and SetupMode are the Secure Boot module's: they depend on
+    // the keys.
     set("AuditMode", g, bs_rt, &[0]);
     set("DeployedMode", g, bs_rt, &[0]);
     let mut sigs = alloc::vec::Vec::new();
