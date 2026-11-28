@@ -52,6 +52,8 @@ pub const KVM_GET_VCPU_MMAP_SIZE: u64 = io(0x04);
 pub const KVM_CREATE_VCPU: u64 = io(0x41);
 pub const KVM_SET_USER_MEMORY_REGION: u64 =
     iow(0x46, std::mem::size_of::<KvmUserspaceMemoryRegion>());
+/// A memory slot the guest may read and execute but not write.
+pub const KVM_MEM_READONLY: u32 = 1 << 1;
 pub const KVM_SET_TSS_ADDR: u64 = io(0x47);
 pub const KVM_SET_IDENTITY_MAP_ADDR: u64 = iow(0x48, 8);
 pub const KVM_CREATE_IRQCHIP: u64 = io(0x60);

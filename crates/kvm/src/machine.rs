@@ -499,6 +499,17 @@ pub mod processors {
 /// there, so the guest reaches ISOLINUX and the kernel through our own boot
 /// path rather than anything the kernel provides.
 pub fn reset_vcpu(vcpu: &Vcpu) -> io::Result<()> {
+    reset_vcpu_with(vcpu, 0xF_0000)
+}
+
+/// Power-on state with CS based where the silicon bases it, `ffff0000`, so
+/// the first fetch is sixteen bytes below 4 GiB: the end of a flash part.
+/// This is the real reset state; the UEFI firmware is where real firmware is.
+pub fn reset_vcpu_at_top(vcpu: &Vcpu) -> io::Result<()> {
+    reset_vcpu_with(vcpu, 0xFFFF_0000)
+}
+
+fn reset_vcpu_with(vcpu: &Vcpu, cs_base: u64) -> io::Result<()> {
     let mut sregs = vcpu.sregs()?;
     for seg in [
         &mut sregs.ds,
@@ -523,7 +534,7 @@ pub fn reset_vcpu(vcpu: &Vcpu) -> io::Result<()> {
     // first fetch is at fffffff0. Real firmware is aliased there; ours lives
     // in the low megabyte, so the base is f0000 and execution starts at
     // ffff into it — the classic 16-byte-from-the-top entry point.
-    sregs.cs.base = 0xF_0000;
+    sregs.cs.base = cs_base;
     sregs.cs.selector = 0xF000;
     sregs.cs.limit = 0xFFFF;
     sregs.cs.present = 1;

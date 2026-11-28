@@ -10,6 +10,7 @@ members = [
     "crates/platform",
     "crates/timing",
     "crates/vmm",
+    "crates/uefi",
 ]
 
 [workspace.package]
@@ -28,6 +29,7 @@ beemu-host-ui = { path = "crates/host-ui" }
 beemu-mem = { path = "crates/mem" }
 beemu-platform = { path = "crates/platform" }
 beemu-timing = { path = "crates/timing" }
+beemu-uefi = { path = "crates/uefi" }
 
 [profile.release]
 debug = true

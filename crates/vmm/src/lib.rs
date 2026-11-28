@@ -16,6 +16,10 @@ pub mod bios;
 /// machine description the VMM hands it.
 pub mod firmware;
 
+/// The UEFI firmware's flash part: the image `crates/uefi` builds, and the
+/// page describing the machine it is put in.
+pub mod uefi;
+
 /// The tables that describe the parts of the machine nothing can be asked
 /// about: interrupt routing, the power controls, where the APICs are.
 pub mod acpi;

@@ -176,7 +176,7 @@ fn install_font(bus: &mut dyn Bus) {
 /// PSF version one: a four-byte header, then two hundred and fifty-six
 /// characters of `charsize` bytes each. Version two has a longer header and
 /// says so in its own magic, and is read the same way once past it.
-fn host_font() -> Option<(std::path::PathBuf, Vec<u8>)> {
+pub fn host_font() -> Option<(std::path::PathBuf, Vec<u8>)> {
     const DIRS: &[&str] = &[
         "/usr/share/consolefonts",
         "/usr/share/kbd/consolefonts",

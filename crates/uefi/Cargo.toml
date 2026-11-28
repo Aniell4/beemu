@@ -1,0 +1,27 @@
+[package]
+name = "beemu-uefi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "beemu's UEFI firmware, and the pieces of it the host needs to know"
+
+# The library is the firmware's logic that does not need a machine under it —
+# memory maps, PE images, FAT, partition tables — plus the layout the VMM and
+# the firmware have to agree on. It builds for the host, where it is tested,
+# and for bare metal, where the image links it.
+[lib]
+name = "beemu_uefi"
+
+# The firmware image itself. Only built for `x86_64-unknown-none`, by the
+# VMM's build script; the feature keeps it out of host builds, where it has
+# no `main` to link against.
+[[bin]]
+name = "firmware"
+path = "src/image/main.rs"
+required-features = ["image"]
+test = false
+bench = false
+
+[features]
+image = []

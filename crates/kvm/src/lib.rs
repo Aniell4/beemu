@@ -38,8 +38,12 @@ use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 /// memory looks like from inside.
 ///
 /// They sit above any RAM the machine has and below 4 GiB, which is where
-/// every VMM puts them for the same reason.
-const TSS_ADDR: u64 = 0xFFFB_D000;
+/// every VMM puts them for the same reason — and below the sixteen megabytes
+/// of flash that end at 4 GiB. The TSS was at fffbd000, inside the flash, and
+/// the UEFI firmware's very first fetch at fffffff0 shut the machine down
+/// before executing anything: the part could not be mapped as one slot over
+/// a range the kernel had already claimed.
+const TSS_ADDR: u64 = 0xFEFF_D000;
 const IDENTITY_MAP_ADDR: u64 = 0xFEFF_C000;
 
 /// A thin `ioctl` wrapper that turns the kernel's -1 into an `io::Error`.
@@ -255,10 +259,38 @@ impl Vm {
         size: u64,
         host_addr: *mut u8,
     ) -> io::Result<u32> {
+        // SAFETY: the caller's promise, passed on.
+        unsafe { self.map_region(guest_phys, size, host_addr, 0) }
+    }
+
+    /// Map host memory into the guest as something the guest can read and
+    /// execute but not write: a flash part. A store to it leaves the guest as
+    /// an MMIO write, which is what a store to a flash chip that has not been
+    /// put in its programming mode amounts to.
+    ///
+    /// # Safety
+    /// As for [`Vm::set_user_memory_region`].
+    pub unsafe fn set_readonly_memory_region(
+        &mut self,
+        guest_phys: u64,
+        size: u64,
+        host_addr: *mut u8,
+    ) -> io::Result<u32> {
+        // SAFETY: the caller's promise, passed on.
+        unsafe { self.map_region(guest_phys, size, host_addr, KVM_MEM_READONLY) }
+    }
+
+    unsafe fn map_region(
+        &mut self,
+        guest_phys: u64,
+        size: u64,
+        host_addr: *mut u8,
+        flags: u32,
+    ) -> io::Result<u32> {
         let slot = self.slots;
         let region = KvmUserspaceMemoryRegion {
             slot,
-            flags: 0,
+            flags,
             guest_phys_addr: guest_phys,
             memory_size: size,
             userspace_addr: host_addr as u64,

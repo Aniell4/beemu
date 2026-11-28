@@ -18,8 +18,10 @@ beemu-host-ui.workspace = true
 beemu-mem.workspace = true
 beemu-platform.workspace = true
 beemu-timing.workspace = true
+beemu-uefi.workspace = true
 
 [build-dependencies]
+beemu-uefi.workspace = true
 
 [[bin]]
 name = "beemu"

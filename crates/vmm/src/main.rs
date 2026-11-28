@@ -1709,6 +1709,17 @@ fn main() {
     let hpet: Rc<RefCell<Hpet>> = Rc::new(RefCell::new(Hpet::new(pic.clone())));
     bus.register_mmio(Hpet::BASE, 0x1000, hpet.clone());
 
+    // Which firmware the board has: `BEEMU_FIRMWARE=uefi` for UEFI, in flash
+    // at the top of the address space; the BIOS in the low megabyte
+    // otherwise. UEFI runs under hardware virtualisation only for now — the
+    // interpreter has no flash part to fetch from.
+    let uefi = env::var("BEEMU_FIRMWARE").is_ok_and(|v| v.eq_ignore_ascii_case("uefi"));
+    if uefi && !kvm_requested {
+        eprintln!("beemu: the UEFI firmware needs BEEMU_KVM");
+        std::process::exit(1);
+    }
+    let mut flash: Option<Vec<u8>> = None;
+
     // Set up the CPU and load the boot sector.
     let mut cpu = Interpreter::new();
     let is_iso;
@@ -1822,17 +1833,21 @@ fn main() {
         // boot image through the disk controller — all as guest code, which
         // is what lets the same firmware serve the interpreter, the JIT and
         // hardware virtualisation without any of them intercepting anything.
-        beemu::firmware::install(
-            &mut bus,
-            ram_size as u64,
-            Some(beemu::firmware::BootImage {
-                lba: boot_image_sector,
-                sectors: boot_sector_count,
-                drive: if is_iso { 0xE0 } else { 0x80 },
-                catalog_sector: boot_catalog,
-                virt_sectors: boot_virt_sectors,
-            }),
-        );
+        // A UEFI machine has none of this: its firmware is in flash, at the
+        // top of the address space, and finds its boot device for itself.
+        if !uefi {
+            beemu::firmware::install(
+                &mut bus,
+                ram_size as u64,
+                Some(beemu::firmware::BootImage {
+                    lba: boot_image_sector,
+                    sectors: boot_sector_count,
+                    drive: if is_iso { 0xE0 } else { 0x80 },
+                    catalog_sector: boot_catalog,
+                    virt_sectors: boot_virt_sectors,
+                }),
+            );
+        }
 
         beemu::firmware::set_hard_disk_size(&mut bus, sata_sectors);
         // And the disc's own size, in its own blocks. The firmware answers
@@ -1884,7 +1899,19 @@ fn main() {
             .map(|(slot, lines)| format!("{slot:02}:{}", lines[0]))
             .collect();
         println!("beemu: acpi tables, pci interrupts [{}]", routed.join(" "));
-        beemu::acpi::install(&mut bus, &machine);
+        let rsdp = beemu::acpi::install(&mut bus, &machine);
+        if uefi {
+            let handoff = beemu::uefi::handoff(&beemu::uefi::Machine {
+                ram_bytes: ram_size as u64,
+                rsdp,
+                smbios: beemu::smbios::ENTRY_AT,
+                cpus,
+                debug: env::var_os("BEEMU_UEFIDBG").is_some(),
+            });
+            let font = beemu::firmware::host_font().map(|(_, glyphs)| glyphs);
+            flash = Some(beemu::uefi::flash(&handoff, font.as_deref(), None));
+            println!("beemu: UEFI firmware, {} KiB", beemu::uefi::image().len() / 1024);
+        }
         // The boot's measurements, where the TPM2 table says they are. The
         // rest of the area is left zero, which is where a log reader stops.
         if let Some(measured) = &tpm_log {
@@ -2138,6 +2165,7 @@ fn main() {
             hpet.clone(),
             pci_hb.clone(),
             cpus,
+            flash,
         );
         return;
     }
@@ -2941,8 +2969,9 @@ fn run_on_hardware(
     hpet: Rc<RefCell<Hpet>>,
     pci_hb: Rc<RefCell<PciHostBridge>>,
     cpus: u32,
+    flash: Option<Vec<u8>>,
 ) {
-    use beemu_kvm::machine::{reset_vcpu, Stop};
+    use beemu_kvm::machine::{reset_vcpu, reset_vcpu_at_top, Stop};
 
     let kvm = match beemu_kvm::Kvm::open() {
         Ok(k) => k,
@@ -3012,6 +3041,26 @@ fn run_on_hardware(
         )
         .expect("map video memory");
     }
+
+    // The UEFI firmware's flash part, at the top of the 32-bit space where a
+    // board's is, read-only. Kept in a mapping of its own for as long as the
+    // VM exists.
+    let flash_mem = flash.map(|part| {
+        let m = beemu_kvm::GuestMemory::new(part.len()).expect("memory for the flash part");
+        // SAFETY: the mapping is `part.len()` bytes, freshly made and unshared.
+        unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), m.as_ptr(), part.len()) };
+        // SAFETY: `m` is returned and kept alive beside `mem` for as long as
+        // the VM runs.
+        unsafe {
+            vm.set_readonly_memory_region(
+                beemu_uefi::layout::FLASH_BASE,
+                part.len() as u64,
+                m.as_ptr(),
+            )
+            .expect("map the flash part");
+        }
+        m
+    });
 
     // Devices still raise interrupts through beemu's PIC; forward them to the
     // controller that is actually live.
@@ -3135,7 +3184,11 @@ fn run_on_hardware(
             .map_err(|e| eprintln!("beemu: could not watch the network: {e}"))
             .ok()
     });
-    reset_vcpu(&vcpu).expect("reset state");
+    if flash_mem.is_some() {
+        reset_vcpu_at_top(&vcpu).expect("reset state");
+    } else {
+        reset_vcpu(&vcpu).expect("reset state");
+    }
     let mut machine = beemu_kvm::machine::Machine::new(vcpu);
 
     // The other processors on threads of their own. What they ask of the
@@ -3603,6 +3656,23 @@ fn run_on_hardware(
             Ok(Stop::Budget) => {}
             Ok(Stop::Shutdown) => {
                 println!("beemu: guest shut down");
+                // A triple fault, which is a processor with nowhere left to
+                // go: where it was is the only clue, so it is always said.
+                if let (Ok(r), Ok(s)) = (machine.vcpu.regs(), machine.vcpu.sregs()) {
+                    println!(
+                        "beemu: at {} cs={:#x} (base {:#x}) rip={:#x} rsp={:#x} \
+                         cr0={:#x} cr3={:#x} cr4={:#x} efer={:#x}",
+                        beemu_kvm::machine::mode_of(&s),
+                        s.cs.selector,
+                        s.cs.base,
+                        r.rip,
+                        r.rsp,
+                        s.cr0,
+                        s.cr3,
+                        s.cr4,
+                        s.efer
+                    );
+                }
                 break;
             }
             Ok(Stop::Failed(why)) => {

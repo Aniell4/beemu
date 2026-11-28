@@ -87,9 +87,18 @@ interface) whose cryptography is done by `swtpm`, which needs to be installed
 `BEEMU_TPM_STATE=<dir>` chooses where it is kept, and `BEEMU_TPMDBG` traces
 every command and its result.
 
+`BEEMU_FIRMWARE=uefi` gives the machine UEFI firmware instead of the BIOS:
+beemu's own, written from scratch in `crates/uefi` and kept in a flash part
+at the top of the address space, where the processor's first fetch lands. It
+finds its disks and discs on the SATA controller, reads FAT, and boots
+`\EFI\BOOT\BOOTX64.EFI` or whatever boot options the operating system has
+written. Under KVM only, for now. `BEEMU_UEFIDBG` has it describe what it is
+doing on the first serial port.
+
 ## Prerequisites
 
-- Rust (rustc/cargo, edition 2021).
+- Rust (rustc/cargo, edition 2021), and the bare-metal target the UEFI
+  firmware is built for: `rustup target add x86_64-unknown-none`.
 - `nasm` — assembles the boot sector from source (build.rs).
 - `libsdl2-dev` and `libsdl2-ttf-dev` — the display window (SDL2_ttf + a
   system monospace font such as DejaVu Sans Mono).

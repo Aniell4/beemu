@@ -1,0 +1,182 @@
+//! Where things are, as both sides of the machine have to agree on it.
+//!
+//! The firmware lives in flash at the top of the 32-bit address space, as a
+//! board's does: the processor's first fetch is sixteen bytes below 4 GiB, and
+//! that is the last sixteen bytes of this region. The VMM builds the flash
+//! image at start-up — the firmware the build produced, the glyphs a console
+//! draws with, and a page describing the machine — and maps it read-only, so
+//! the guest reads it at full speed and a write to it is a write to a chip
+//! that ignores it.
+
+/// The flash part: sixteen megabytes, ending at 4 GiB, which is the size of
+/// the SPI flash on the boards this machine claims to be.
+pub const FLASH_BASE: u64 = 0xFF00_0000;
+pub const FLASH_LEN: u64 = 0x0100_0000;
+
+/// The variable store, at the bottom of the part, where firmware keeps it.
+pub const NVRAM_OFFSET: u64 = 0;
+pub const NVRAM_LEN: u64 = 0x4_0000;
+
+/// The page describing the machine: see [`Handoff`].
+pub const HANDOFF_OFFSET: u64 = 0x4_0000;
+/// 256 glyphs, eight pixels wide and sixteen tall, a byte per row.
+pub const FONT_OFFSET: u64 = 0x4_1000;
+pub const FONT_LEN: u64 = 0x1000;
+
+/// The firmware's code and data, packed by [`crate::pack`].
+pub const IMAGE_OFFSET: u64 = 0x10_0000;
+/// The reset stub: the last page of the part, with the reset vector at its
+/// end. It is real-mode code that takes the processor to long mode, copies
+/// the image into memory and jumps into it.
+pub const RESET_OFFSET: u64 = FLASH_LEN - 0x1000;
+pub const RESET_LEN: u64 = 0x1000;
+
+/// The memory the firmware keeps for itself, at the top of the memory below
+/// 4 GiB: the stub's page tables, the stack, and the image. Eight megabytes,
+/// aligned to two so the stub can map it with large pages.
+pub const REGION_LEN: u64 = 0x80_0000;
+/// Offsets within it. The page tables are the stub's: they map the first
+/// four gigabytes and are replaced once the firmware has its own.
+pub const REGION_TABLES: u64 = 0;
+pub const REGION_STACK_TOP: u64 = 0x20_0000;
+pub const REGION_IMAGE: u64 = 0x20_0000;
+
+/// Which of the region's addresses the firmware ends up at, for a machine
+/// with `low_ram` bytes of memory below 4 GiB. The stub computes the same
+/// thing in assembly; the tests hold the two together.
+pub const fn region_base(low_ram: u64) -> u64 {
+    (low_ram - REGION_LEN) & !0x1F_FFFF
+}
+
+/// The page the VMM writes describing the machine.
+///
+/// It stands for what a board's firmware learns by training its memory and
+/// walking its buses before any of this code would run. The memory map is the
+/// part it cannot work out by asking hardware this machine has; the tables'
+/// addresses are where the VMM, which authored them, put them.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Handoff {
+    /// [`HANDOFF_MAGIC`].
+    pub magic: [u8; 8],
+    /// The top of the memory below 4 GiB. Read by the stub at this offset, so
+    /// it stays the second field.
+    pub ram_below_4g: u64,
+    /// How much memory there is above 4 GiB.
+    pub ram_above_4g: u64,
+    /// The ACPI root pointer, already written into memory.
+    pub rsdp: u64,
+    /// The SMBIOS entry point, already written into memory.
+    pub smbios: u64,
+    /// Bit 0: write what the firmware does to the first serial port.
+    pub debug: u32,
+    /// How many processors the tables describe.
+    pub cpus: u32,
+    /// How many of `map` are filled in.
+    pub map_count: u32,
+    pub _pad: u32,
+    pub map: [MapEntry; MAP_MAX],
+}
+
+pub const HANDOFF_MAGIC: [u8; 8] = *b"BEEMUHO1";
+pub const MAP_MAX: usize = 32;
+/// Write the firmware's own account of itself to COM1.
+pub const DEBUG_SERIAL: u32 = 1;
+
+/// One range of the physical address space, in the terms an E820 table
+/// uses: 1 is memory, 2 is not.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MapEntry {
+    pub base: u64,
+    pub length: u64,
+    pub kind: u32,
+    pub _pad: u32,
+}
+
+pub const MAP_USABLE: u32 = 1;
+pub const MAP_RESERVED: u32 = 2;
+
+impl Handoff {
+    pub const fn empty() -> Self {
+        Handoff {
+            magic: HANDOFF_MAGIC,
+            ram_below_4g: 0,
+            ram_above_4g: 0,
+            rsdp: 0,
+            smbios: 0,
+            debug: 0,
+            cpus: 1,
+            map_count: 0,
+            _pad: 0,
+            map: [MapEntry {
+                base: 0,
+                length: 0,
+                kind: 0,
+                _pad: 0,
+            }; MAP_MAX],
+        }
+    }
+
+    /// The bytes the VMM puts in flash.
+    pub fn to_bytes(&self) -> alloc::vec::Vec<u8> {
+        let mut out = alloc::vec::Vec::with_capacity(core::mem::size_of::<Self>());
+        out.extend_from_slice(&self.magic);
+        for v in [self.ram_below_4g, self.ram_above_4g, self.rsdp, self.smbios] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [self.debug, self.cpus, self.map_count, 0] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for e in &self.map {
+            out.extend_from_slice(&e.base.to_le_bytes());
+            out.extend_from_slice(&e.length.to_le_bytes());
+            out.extend_from_slice(&e.kind.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+        out
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<Handoff>() <= 0x1000);
+const _: () = assert!(core::mem::size_of::<MapEntry>() == 24);
+const _: () = assert!(IMAGE_OFFSET >= FONT_OFFSET + FONT_LEN);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bytes_are_the_struct() {
+        let mut h = Handoff::empty();
+        h.ram_below_4g = 0xC000_0000;
+        h.map_count = 1;
+        h.map[0] = MapEntry {
+            base: 0x10_0000,
+            length: 0x1000,
+            kind: MAP_USABLE,
+            _pad: 0,
+        };
+        let b = h.to_bytes();
+        assert_eq!(b.len(), core::mem::size_of::<Handoff>());
+        // SAFETY: Handoff is plain old data and `b` is exactly its size.
+        let back: Handoff = unsafe { core::ptr::read_unaligned(b.as_ptr().cast()) };
+        assert_eq!(back.ram_below_4g, 0xC000_0000);
+        assert_eq!(back.map[0].base, 0x10_0000);
+        assert_eq!(back.map_count, 1);
+        // The stub reads the top of memory at offset 8.
+        assert_eq!(&b[8..16], &0xC000_0000u64.to_le_bytes());
+    }
+
+    #[test]
+    fn the_region_is_below_the_top_and_aligned() {
+        let b = region_base(0xC000_0000);
+        assert_eq!(b, 0xBF80_0000);
+        assert_eq!(b % 0x20_0000, 0);
+        assert!(b + REGION_LEN <= 0xC000_0000);
+        // A top that is not a multiple of two megabytes rounds down.
+        let b = region_base(0x7FFF_0000);
+        assert!(b + REGION_LEN <= 0x7FFF_0000);
+        assert_eq!(b % 0x20_0000, 0);
+    }
+}
