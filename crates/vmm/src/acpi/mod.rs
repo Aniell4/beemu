@@ -18,6 +18,7 @@
 //! hardware is worse than no table: the guest believes the table.
 
 use beemu_devices::acpi_pm;
+use beemu_devices::pci::{ECAM_BASE, ECAM_LEN};
 use beemu_mem::Bus;
 
 pub mod aml;
@@ -406,6 +407,19 @@ fn hpet() -> Vec<u8> {
     t.build()
 }
 
+/// The MCFG table: where the memory-mapped configuration space is, and which
+/// buses it covers. One segment, every bus.
+fn mcfg() -> Vec<u8> {
+    let mut t = Table::new(b"MCFG", 1);
+    t.u64(0); // reserved
+    t.u64(ECAM_BASE);
+    t.u16(0); // segment group 0
+    t.u8(0); // first bus
+    t.u8(((ECAM_LEN >> 20) - 1) as u8); // last bus
+    t.u32(0); // reserved
+    t.build()
+}
+
 /// The TPM2 table: where the TPM's control area is, how commands are
 /// started, and where the boot's event log is.
 ///
@@ -561,8 +575,12 @@ fn pci_root(m: &Machine) -> aml::Aml {
         // started, on whatever mode the firmware had left behind.
         .dword_memory(0x000A_0000, 0x000B_FFFF)
         // Everything between the top of RAM and the local APIC belongs to
-        // devices on the bus.
-        .dword_memory(m.pci_hole, 0xFEBF_FFFF)
+        // devices on the bus — except the configuration space's own window,
+        // which is the chipset's and not the bus's to hand out. Left inside
+        // the bridge's window it is memory an operating system may place a
+        // device's registers on top of.
+        .dword_memory(m.pci_hole, ECAM_BASE as u32 - 1)
+        .dword_memory((ECAM_BASE + ECAM_LEN) as u32, 0xFEBF_FFFF)
         .build();
     body.append(name("_CRS", buffer(&crs)));
 
@@ -676,6 +694,10 @@ fn isa_bridge() -> aml::Aml {
             &Template::new()
                 .io(acpi_pm::PM_BASE, 0x40)
                 .memory32_fixed(LAPIC_BASE, 0x1000)
+                // The configuration space's window. Linux will not use one
+                // that is not claimed here: it takes an unclaimed window for
+                // a table that disagrees with the machine.
+                .memory32_fixed(ECAM_BASE as u32, ECAM_LEN as u32)
                 .memory32_fixed(IOAPIC_BASE, 0x1000)
                 .build(),
         ),
@@ -709,7 +731,8 @@ pub fn install(bus: &mut dyn Bus, m: &Machine) -> u64 {
     let madt_at = place(bus, madt(m));
     let hpet_at = place(bus, hpet());
 
-    let mut others = vec![fadt_at, madt_at, hpet_at];
+    let mcfg_at = place(bus, mcfg());
+    let mut others = vec![fadt_at, madt_at, hpet_at, mcfg_at];
     if m.tpm {
         others.push(place(bus, tpm2()));
     }
@@ -780,6 +803,7 @@ mod tests {
             ("HPET", hpet()),
             ("DSDT", dsdt(&m)),
             ("TPM2", tpm2()),
+            ("MCFG", mcfg()),
         ] {
             assert_eq!(
                 table.iter().fold(0u8, |a, &b| a.wrapping_add(b)),
@@ -824,6 +848,32 @@ mod tests {
             return;
         };
         std::fs::write(path, dsdt(&machine())).unwrap();
+    }
+
+    /// The configuration space's window is published, claimed as the
+    /// motherboard's, and kept out of what the root bridge hands to
+    /// devices. Any one of the three missing and an operating system either
+    /// ignores the window or puts a device on top of it.
+    #[test]
+    fn the_configuration_window_is_published_and_kept_clear() {
+        let t = mcfg();
+        assert_eq!(t.len(), 60);
+        assert_eq!(u64::from_le_bytes(t[44..52].try_into().unwrap()), ECAM_BASE);
+        assert_eq!((t[54], t[55]), (0, 255), "buses 0 to 255");
+
+        let d = dsdt(&machine());
+        let claims = |base: u32, len: u32| {
+            let mut fixed = vec![0x86, 9, 0, 1];
+            fixed.extend_from_slice(&base.to_le_bytes());
+            fixed.extend_from_slice(&len.to_le_bytes());
+            d.windows(fixed.len()).any(|w| w == fixed)
+        };
+        assert!(claims(ECAM_BASE as u32, ECAM_LEN as u32), "claimed by the motherboard");
+        // The bridge's windows end below it and start above it.
+        let ends_below = (ECAM_BASE as u32 - 1).to_le_bytes();
+        let starts_above = ((ECAM_BASE + ECAM_LEN) as u32).to_le_bytes();
+        assert!(d.windows(4).any(|w| w == ends_below));
+        assert!(d.windows(4).any(|w| w == starts_above));
     }
 
     /// A board's tables carry its firmware vendor's header, NULs included.
@@ -880,7 +930,7 @@ mod tests {
             assert_eq!(a, b, "entry {i} differs between the roots");
             let sig = ram.ram_view(a, 4).to_vec();
             assert!(
-                [b"FACP", b"APIC", b"HPET", b"TPM2"]
+                [b"FACP", b"APIC", b"HPET", b"MCFG", b"TPM2"]
                     .contains(&<&[u8; 4]>::try_from(&sig[..]).unwrap()),
                 "entry {i} points at {:?}",
                 String::from_utf8_lossy(&sig)

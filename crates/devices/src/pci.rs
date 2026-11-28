@@ -15,8 +15,90 @@
 //! Devices implement [`PciDevice`] and register with the [`PciHostBridge`]
 //! which dispatches config space accesses by bus:device.function.
 
-use beemu_mem::Pio;
+use beemu_mem::{Mmio, Pio};
 use crate::Device;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// Where the memory-mapped configuration space is, and how much of it: a
+/// megabyte for each of 256 buses, four kilobytes for each function.
+///
+/// Every PCI Express machine has it, at an address its chipset's `PCIEXBAR`
+/// register names and its MCFG table publishes, and it is the only way to
+/// reach the part of a PCI Express function's configuration space above the
+/// first 256 bytes. Without it Linux logged "fail to add MMCONFIG
+/// information" on every boot, and a machine whose root ports are PCI Express
+/// ports had no extended configuration space at all.
+pub const ECAM_BASE: u64 = 0xE000_0000;
+pub const ECAM_LEN: u64 = 0x1000_0000;
+
+/// The configuration space, reached by address rather than through the
+/// port pair. Every access lands on the same functions the ports reach.
+pub struct Ecam(pub Rc<RefCell<PciHostBridge>>);
+
+impl Ecam {
+    /// Bus, device, function, and the byte within the function's 4 KiB.
+    fn decode(offset: u64) -> (u8, u8, u8, u16) {
+        (
+            (offset >> 20) as u8,
+            ((offset >> 15) & 0x1F) as u8,
+            ((offset >> 12) & 0x07) as u8,
+            (offset & 0xFFF) as u16,
+        )
+    }
+
+    /// One dword. The first 256 bytes are the function's own; above them is
+    /// the extended space, where a function that exists and offers no
+    /// extended capabilities reads zero — a capability list that ends where
+    /// it starts — and a function that does not exist reads all ones, as it
+    /// does everywhere else.
+    fn dword(&self, offset: u64) -> u32 {
+        let (bus, dev, fun, reg) = Self::decode(offset & !3);
+        let hb = self.0.borrow();
+        if reg < 0x100 {
+            hb.read(bus, dev, fun, reg as u8)
+        } else if hb.exists(bus, dev, fun) {
+            0
+        } else {
+            0xFFFF_FFFF
+        }
+    }
+}
+
+impl Mmio for Ecam {
+    fn mmio_read(&self, offset: u64, len: u8) -> u64 {
+        let mut v = 0u64;
+        for i in 0..u64::from(len.min(8)) {
+            let at = offset + i;
+            let byte = (self.dword(at) >> ((at & 3) * 8)) as u8;
+            v |= u64::from(byte) << (i * 8);
+        }
+        v
+    }
+
+    fn mmio_write(&mut self, offset: u64, len: u8, val: u64) {
+        // Dword by dword, merging a narrower write into what is there, as the
+        // port pair does.
+        let mut done = 0u64;
+        while done < u64::from(len.min(8)) {
+            let at = offset + done;
+            let (bus, dev, fun, reg) = Self::decode(at & !3);
+            let lane = at & 3;
+            let n = (4 - lane).min(u64::from(len) - done);
+            if reg < 0x100 {
+                let mut hb = self.0.borrow_mut();
+                let mut dword = hb.read(bus, dev, fun, reg as u8);
+                for i in 0..n {
+                    let shift = (lane + i) * 8;
+                    let byte = ((val >> ((done + i) * 8)) & 0xFF) as u32;
+                    dword = (dword & !(0xFF << shift)) | (byte << shift);
+                }
+                hb.write(bus, dev, fun, reg as u8, dword);
+            }
+            done += n;
+        }
+    }
+}
 
 /// A PCI device. Config space read/write is dispatched by the host bridge.
 /// Each device is identified by its bus, device, function triple.
@@ -174,11 +256,36 @@ impl PciHostBridge {
         if !self.config_addr.enabled() {
             return 0xFFFFFFFF;
         }
-        let bus = self.config_addr.bus();
-        let dev = self.config_addr.device();
-        let fun = self.config_addr.function();
-        let reg = self.config_addr.reg();
+        self.read(
+            self.config_addr.bus(),
+            self.config_addr.device(),
+            self.config_addr.function(),
+            self.config_addr.reg(),
+        )
+    }
 
+    /// Write a 32-bit config dword to the currently selected device.
+    fn config_dword_write(&mut self, val: u32) {
+        if !self.config_addr.enabled() {
+            return;
+        }
+        let (bus, dev, fun, reg) = (
+            self.config_addr.bus(),
+            self.config_addr.device(),
+            self.config_addr.function(),
+            self.config_addr.reg(),
+        );
+        self.write(bus, dev, fun, reg, val);
+    }
+
+    /// Whether a function is there to answer.
+    pub fn exists(&self, bus: u8, dev: u8, fun: u8) -> bool {
+        self.find(bus, dev, fun).is_some()
+    }
+
+    /// One dword of a function's configuration space, by address — however
+    /// software reached it, through the port pair or through ECAM.
+    pub fn read(&self, bus: u8, dev: u8, fun: u8, reg: u8) -> u32 {
         match self.find(bus, dev, fun) {
             Some(d) => {
                 let v = d.config_read(reg);
@@ -195,16 +302,8 @@ impl PciHostBridge {
         }
     }
 
-    /// Write a 32-bit config dword to the currently selected device.
-    fn config_dword_write(&mut self, val: u32) {
-        if !self.config_addr.enabled() {
-            return;
-        }
-        let bus = self.config_addr.bus();
-        let dev = self.config_addr.device();
-        let fun = self.config_addr.function();
-        let reg = self.config_addr.reg();
-
+    /// The same, written.
+    pub fn write(&mut self, bus: u8, dev: u8, fun: u8, reg: u8, val: u32) {
         if let Some(d) = self.find_mut(bus, dev, fun) {
             if beemu_mem::debug_flag!("BEEMU_PCIDBG") {
                 eprintln!("beemu: pci {bus:02x}:{dev:02x}.{fun} write {reg:#04x} = {val:#010x}");
@@ -656,6 +755,11 @@ impl IntelHostBridge {
         // Offset 0x0C: Cache line size (0), latency timer (0), header type (0 = multi-function)
         cs[0x0E] = 0x00; // Header type (0 = general device)
         // Offset 0x0C: self-test (0)
+        // PCIEXBAR: where the memory-mapped configuration space is, with
+        // the length field at 256 buses and the enable bit set, as firmware
+        // leaves it. Software that finds the window from the chipset rather
+        // than from the MCFG table reads it here.
+        cs[0x60..0x64].copy_from_slice(&((ECAM_BASE as u32) | 1).to_le_bytes());
 
         Self {
             bdf: 0x0000, // bus=0, device=0, function=0
@@ -814,7 +918,8 @@ impl PciDevice for IntelHostBridge {
         // guest that wrote to the identity registers — which is a thing
         // software does to see whether they are real — read its own value
         // back out of a bridge that had become whatever it was told to be.
-        if matches!(o, 0x00 | 0x08 | 0x0C | 0x2C) {
+        // Nor where the configuration space is: the window does not move.
+        if matches!(o, 0x00 | 0x08 | 0x0C | 0x2C | 0x60 | 0x64) {
             return;
         }
         if o + 4 <= self.config_space.len() {
@@ -861,6 +966,28 @@ mod tests {
         assert_eq!(ca.device(), 3);
         assert_eq!(ca.function(), 2);
         assert_eq!(ca.reg(), 0x10);
+    }
+
+    /// The window reaches the same functions the ports do, a function's
+    /// extended space ends its capability list at once, and an absent
+    /// function reads all ones throughout.
+    #[test]
+    fn the_configuration_window_reaches_every_function() {
+        let hb = Rc::new(RefCell::new(a_slot_with_a_card()));
+        let mut ecam = Ecam(hb.clone());
+        let at = |bus: u64, dev: u64, reg: u64| (bus << 20) | (dev << 15) | reg;
+        assert_eq!(ecam.mmio_read(at(0, 0, 0), 4) as u32, 0x3EC2_8086, "the host bridge");
+        assert_eq!(ecam.mmio_read(at(0, 0, 2), 2) as u16, 0x3EC2, "and narrower");
+        assert_eq!(ecam.mmio_read(at(2, 0, 0), 4) >> 16, 0xA306, "the card behind the port");
+        assert_eq!(ecam.mmio_read(at(0, 0x1C, 0x100), 4), 0, "no extended capabilities");
+        assert_eq!(ecam.mmio_read(at(0, 5, 0x100), 4), 0xFFFF_FFFF, "nothing there");
+        assert_eq!(ecam.mmio_read(at(0, 0, 0x60), 4) as u32, ECAM_BASE as u32 | 1, "PCIEXBAR");
+
+        // A byte written lands in the one byte, through either path.
+        ecam.mmio_write(at(0, 0x1C, 0x3C), 1, 0x0B);
+        assert_eq!(read_config(&mut hb.borrow_mut(), 0, 0x1C, 0x3C) & 0xFF, 0x0B);
+        ecam.mmio_write(at(0, 0, 0x60), 4, 0xC000_0001);
+        assert_eq!(ecam.mmio_read(at(0, 0, 0x60), 4) as u32, ECAM_BASE as u32 | 1, "it stays put");
     }
 
     /// A card behind a port, as the machine fits one.

@@ -1473,6 +1473,13 @@ fn main() {
     // register are two halves of the same device, and the bus hands the
     // device an offset within the region.
     pio.register(0xCF8, 8, pci_hb.clone());
+    // And the same functions by address, as a PCI Express machine reaches
+    // them, at the window the host bridge's PCIEXBAR and the MCFG table name.
+    bus.register_mmio(
+        beemu_devices::pci::ECAM_BASE,
+        beemu_devices::pci::ECAM_LEN,
+        Rc::new(RefCell::new(beemu_devices::pci::Ecam(pci_hb.clone()))),
+    );
 
     // The image named on the command line, as the drive it belongs in.
     //

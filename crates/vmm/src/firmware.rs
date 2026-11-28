@@ -125,6 +125,15 @@ pub fn memory_map(ram_bytes: u64) -> Vec<E820Entry> {
         });
     }
 
+    // The PCI Express configuration space's window, which belongs to the
+    // chipset. Real firmware reserves it here as well as in ACPI, and an
+    // operating system that checks one against the other wants both.
+    map.push(E820Entry {
+        base: beemu_devices::pci::ECAM_BASE,
+        length: beemu_devices::pci::ECAM_LEN,
+        kind: E820_RESERVED,
+    });
+
     // The local APIC window, which is never RAM.
     map.push(E820Entry {
         base: 0xFEE0_0000,
