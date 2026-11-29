@@ -66,7 +66,10 @@ const CTR_TRANSLATE: u8 = 0x40;
 
 /// 8042 PS/2 keyboard controller with an attached PS/2 keyboard.
 pub struct Kbc8042 {
-    /// Bytes readable at port 0x60 (scancodes and command replies).
+    /// Bytes readable at port 0x60: the controller's own replies, and the
+    /// one keyboard byte that has been let into the output buffer. Keyboard
+    /// bytes behind it wait in `held`, in the keyboard, as they do on a real
+    /// one — see `refill`.
     output: VecDeque<u8>,
     /// Shared PIC reference for raising IRQ 1.
     pic: Rc<RefCell<Pic>>,
@@ -79,15 +82,26 @@ pub struct Kbc8042 {
     /// Output port latch (0xD0 reads it, 0xD1 writes it). Bit 1 is the A20
     /// gate and bit 0 is the CPU reset line.
     output_port: u8,
-    /// Whether the keyboard is currently sending scancodes (0xF4/0xF5).
+    /// Whether the keyboard is scanning at all (0xF4 on, 0xF5 off). A key
+    /// pressed on a keyboard that is not scanning is not a key.
     scanning: bool,
-    /// Typed while the port was disabled, waiting for it to be enabled again.
+    /// Whether the controller lets the keyboard send (0xAE open, 0xAD shut).
+    /// Shut, the keyboard keeps what is typed and sends it later — a different
+    /// thing from not scanning, and drivers rely on the difference.
+    port_open: bool,
+    /// Typed and not yet in the output buffer: waiting for the guest to read
+    /// the byte before it, or for the port to be enabled again.
     held: VecDeque<u8>,
     /// Set while the last port write went to 0x64 (status bit 3).
     last_write_cmd: bool,
     /// Whether the guest has pulsed the reset line and expects the machine to
     /// restart.
     reset_requested: bool,
+    /// The level IRQ 1 is being driven at: see `update_line`.
+    line: bool,
+    /// The byte at the front of `output` came from the keyboard, rather than
+    /// being a reply to a command.
+    key_in_buffer: bool,
 }
 
 impl Kbc8042 {
@@ -102,9 +116,12 @@ impl Kbc8042 {
             kbd_pending: None,
             output_port: 0x02, // A20 enabled
             scanning: true,
+            port_open: true,
             held: VecDeque::new(),
             last_write_cmd: false,
             reset_requested: false,
+            line: false,
+            key_in_buffer: false,
         }
     }
 
@@ -117,8 +134,23 @@ impl Kbc8042 {
     /// controller has keyboard interrupts enabled.
     fn reply(&mut self, byte: u8) {
         self.output.push_back(byte);
-        if self.config & CTR_KBD_INT != 0 {
-            self.pic.borrow_mut().raise(1);
+        self.update_line();
+    }
+
+    /// Drive IRQ 1 the way the controller's pin is driven: high while the
+    /// output buffer is full and keyboard interrupts are on, low otherwise.
+    /// Reading a byte with another behind it takes the line low and high
+    /// again, which is the edge that byte is delivered on.
+    ///
+    /// A level that follows the buffer rather than a pulse per byte also
+    /// covers the command byte being written with interrupts back on while a
+    /// byte waits — which Windows does, many times a minute — where a pulse
+    /// would already be over and the byte would sit there unannounced.
+    fn update_line(&mut self) {
+        let level = !self.output.is_empty() && self.config & CTR_KBD_INT != 0;
+        if level != self.line {
+            self.line = level;
+            self.pic.borrow_mut().set_line(1, level);
         }
     }
 
@@ -135,18 +167,57 @@ impl Kbc8042 {
     /// believing shift is held, and everything typed afterwards is the wrong
     /// character.
     pub fn push_scancode(&mut self, sc: u8) {
-        if self.scanning {
+        if !self.scanning {
+            return;
+        }
+        self.held.push_back(sc);
+        self.refill();
+    }
+
+    /// Let the keyboard's next byte into the output buffer, if the buffer is
+    /// empty and the port is open, and interrupt for it.
+    ///
+    /// One byte at a time, with an edge for each, because that is what the
+    /// hardware does and what drivers are written against. Queuing a whole
+    /// keystroke into the buffer at once went wrong two ways under Windows:
+    ///
+    /// - The interrupt is an edge. Six bytes pushed in one instant are six
+    ///   edges on a line whose interrupt is still pending from the first, and
+    ///   they coalesce into one or two. Windows' handler takes one byte per
+    ///   interrupt, so the rest sat in the buffer until some later key's
+    ///   interrupt — a key typed and seen a key late, or a release not seen
+    ///   at all.
+    /// - Windows disables the port (0xAD) and then reads the command byte
+    ///   (0x20) around its housekeeping, many times a minute. A reply queued
+    ///   behind scancodes already in the buffer is read as a scancode, and
+    ///   the scancode is taken for the command byte — and written back as
+    ///   one, switching interrupts off.
+    ///
+    /// Together they were the keys lost during setup: the guest read every
+    /// byte it was interrupted for, and was not interrupted for all of them.
+    fn refill(&mut self) {
+        if !self.output.is_empty() || !self.port_open {
+            return;
+        }
+        if let Some(sc) = self.held.pop_front() {
+            self.key_in_buffer = true;
             self.reply(sc);
-        } else {
-            self.held.push_back(sc);
         }
     }
 
-    /// Hand over anything typed while the port was disabled.
-    fn release_held(&mut self) {
-        while let Some(sc) = self.held.pop_front() {
-            self.reply(sc);
+    /// A reply from the controller itself, to a command written at 0x64. It
+    /// is what the driver reads next even if a keystroke had already been let
+    /// into the buffer: a real controller overwrites the buffer with it. The
+    /// keystroke goes back to the keyboard rather than being lost, and comes
+    /// after.
+    fn controller_reply(&mut self, byte: u8) {
+        if self.key_in_buffer {
+            if let Some(sc) = self.output.pop_front() {
+                self.held.push_front(sc);
+            }
+            self.key_in_buffer = false;
         }
+        self.reply(byte);
     }
 
     /// Handle a byte written to port 0x60 that is destined for the keyboard
@@ -174,20 +245,25 @@ impl Kbc8042 {
                 self.reply(0xAB);
                 self.reply(0x83);
             }
+            // Enable, disable and set-defaults all clear what the keyboard
+            // was holding, as reset does: a driver that has just taken the
+            // keyboard over is not asking for keys pressed before it did.
+            // Kept, they were replayed into the next thing to read the
+            // keyboard — keys sent at a boot prompt arrived in the installer
+            // a minute later, as answers to questions not yet asked.
             0xF4 => {
+                self.held.clear();
                 self.scanning = true;
                 self.reply(KBD_ACK);
-                self.release_held();
             }
             0xF5 | 0xF6 => {
+                self.held.clear();
                 self.scanning = byte == 0xF6;
                 self.reply(KBD_ACK);
-                if self.scanning {
-                    self.release_held();
-                }
             }
             0xFF => {
                 // Reset: ACK, then report a passed self-test.
+                self.held.clear();
                 self.scanning = true;
                 self.reply(KBD_ACK);
                 self.reply(KBD_SELFTEST_OK);
@@ -218,20 +294,18 @@ impl Pio for Kbc8042 {
             KBC_DATA => {
                 // Data port: pop and return the next byte.
                 let b = self.output.pop_front().unwrap_or(0);
+                self.key_in_buffer = false;
                 if std::env::var_os("BEEMU_KBCTRACE").is_some() {
-                    eprintln!("beemu: kbc read {b:#04x} ({} left)", self.output.len());
+                    eprintln!(
+                        "beemu: kbc read {b:#04x} ({} left, {} held)",
+                        self.output.len(),
+                        self.held.len()
+                    );
                 }
+                self.taken();
                 b as u64
             }
-            KBC_STATUS_CMD => {
-                // The interrupt line follows the output-buffer-full status, so
-                // anything still queued keeps IRQ 1 asserted rather than being
-                // stranded behind the byte that was just read.
-                if self.obf() && self.config & CTR_KBD_INT != 0 {
-                    self.pic.borrow_mut().raise(1);
-                }
-                self.status() as u64
-            }
+            KBC_STATUS_CMD => self.status() as u64,
             _ => 0,
         }
     }
@@ -250,7 +324,10 @@ impl Pio for Kbc8042 {
                 // A byte here is the parameter of a pending controller command,
                 // otherwise a command for the keyboard device.
                 match self.pending_cmd.take() {
-                    Some(0x60) => self.config = v,
+                    Some(0x60) => {
+                        self.config = v;
+                        self.update_line();
+                    }
                     Some(0xD1) => self.output_port = v,
                     // 0xD2 injects a byte as though the keyboard sent it;
                     // 0xD4 addresses the (absent) auxiliary device, so its
@@ -275,37 +352,36 @@ impl Pio for Kbc8042 {
                 }
                 match v {
                     // Read/write the controller command byte.
+                    // A controller's own replies are not keyboard data: they
+                    // take the buffer even when a keystroke is in it, which is
+                    // what a driver that has disabled the port and drained it
+                    // is entitled to assume. Put behind a scancode, the reply
+                    // to 0x20 was read as the scancode's value.
                     0x20 => {
                         let c = self.config;
-                        self.output.push_back(c);
+                        self.controller_reply(c);
                     }
                     0x60 | 0xD1 | 0xD2 | 0xD3 | 0xD4 => self.pending_cmd = Some(v),
                     // Controller self-test.
-                    0xAA => {
-                        self.output.push_back(0x55);
-                    }
+                    0xAA => self.controller_reply(0x55),
                     // Test the keyboard port: 0x00 means no error.
-                    0xAB => {
-                        self.output.push_back(0x00);
-                    }
+                    0xAB => self.controller_reply(0x00),
                     // Test the auxiliary port. We have no mouse, so report a
                     // failure — that tells Linux there is no second port
                     // instead of leaving it waiting for one to answer.
-                    0xA9 => {
-                        self.output.push_back(0xFF);
-                    }
+                    0xA9 => self.controller_reply(0xFF),
                     // Read the output port (A20 state and reset line).
                     0xD0 => {
                         let p = self.output_port;
-                        self.output.push_back(p);
+                        self.controller_reply(p);
                     }
                     // Enable/disable the keyboard port. Re-enabling hands over
                     // whatever was typed while it was shut.
                     0xAE => {
-                        self.scanning = true;
-                        self.release_held();
+                        self.port_open = true;
+                        self.refill();
                     }
-                    0xAD => self.scanning = false,
+                    0xAD => self.port_open = false,
                     // Enable/disable the (absent) auxiliary port.
                     0xA7 | 0xA8 => {}
                     // Pulse the output port. Bit zero of it is the processor's
@@ -373,8 +449,11 @@ impl Device for Kbc8042 {
         self.pending_cmd = None;
         self.kbd_pending = None;
         self.scanning = true;
+        self.port_open = true;
         self.held.clear();
         self.last_write_cmd = false;
+        self.key_in_buffer = false;
+        self.update_line();
     }
 }
 
@@ -382,7 +461,27 @@ impl Device for Kbc8042 {
 /// also what `pio_read(0)` does; the method exists for direct testing.
 impl Kbc8042 {
     pub fn pop_scancode(&mut self) -> Option<u8> {
-        self.output.pop_front()
+        let b = self.output.pop_front();
+        self.key_in_buffer = false;
+        self.taken();
+        b
+    }
+
+    /// The guest has read the buffer. The line drops, and whatever is next —
+    /// a further byte of a reply, or the keyboard's next key — raises it
+    /// again, so every byte arrives on its own edge.
+    ///
+    /// Dropping it unconditionally matters for replies: identify answers
+    /// ACK, 0xAB, 0x83 in one go, and with the line merely following the
+    /// buffer it stayed high from the ACK on. Linux took the ACK and waited
+    /// for an ID that never interrupted it, and the keyboard was not bound.
+    fn taken(&mut self) {
+        if self.line {
+            self.line = false;
+            self.pic.borrow_mut().set_line(1, false);
+        }
+        self.update_line();
+        self.refill();
     }
 
     /// Check if a scancode is available without removing it.
@@ -535,34 +634,130 @@ mod tests {
         assert_eq!(kbc.pop_scancode(), Some(0x42));
     }
 
-    #[test]
-    fn every_queued_byte_raises_irq1() {
-        // The driver takes one byte per interrupt, so each byte that lands in
-        // the output buffer needs its own. Signalling only the empty →
-        // non-empty transition strands every keystroke that arrives while the
-        // guest has not yet drained the buffer.
-        let (mut kbc, pic) = make_kbc();
-        kbc.push_scancode(0x1E);
-        pic.borrow_mut().irr = 0;
-        kbc.push_scancode(0x9E);
-        assert_ne!(pic.borrow().irr & (1 << 1), 0);
+    /// The edges IRQ 1 is driven with, as an edge-triggered interrupt
+    /// controller would count them: a rising edge each.
+    fn edges() -> (Kbc8042, Rc<RefCell<Vec<bool>>>) {
+        let pic = Rc::new(RefCell::new(Pic::new()));
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let s = seen.clone();
+        pic.borrow_mut()
+            .set_line_sink(Box::new(move |irq, level| {
+                if irq == 1 {
+                    s.borrow_mut().push(level);
+                }
+            }));
+        (Kbc8042::new(pic), seen)
     }
 
+    fn rising(seen: &Rc<RefCell<Vec<bool>>>) -> usize {
+        let s = seen.borrow();
+        s.iter().filter(|&&l| l).count()
+    }
+
+    /// One edge per byte, each after the guest has read the one before. A
+    /// whole keystroke put into the buffer at once was one or two edges on a
+    /// line whose interrupt was still pending, and Windows, which takes one
+    /// byte an interrupt, saw the rest a key late or never.
     #[test]
-    fn irq1_reasserts_while_data_remains() {
-        // Reading one byte with more still queued must leave the interrupt
-        // asserted — on real hardware the line follows the output-buffer-full
-        // status rather than pulsing once.
-        let (mut kbc, pic) = make_kbc();
+    fn each_byte_gets_its_own_edge_once_the_last_is_read() {
+        let (mut kbc, seen) = edges();
+        for sc in [0x2A, 0x1E, 0x9E, 0xAA] {
+            kbc.push_scancode(sc);
+        }
+        assert_eq!(rising(&seen), 1, "one byte in the buffer, one edge");
+        let mut got = Vec::new();
+        for n in 1..=4 {
+            assert_eq!(rising(&seen), n);
+            assert_ne!(kbc.pio_read(KBC_STATUS_CMD, 1) as u8 & STS_OBF, 0);
+            got.push(kbc.pio_read(KBC_DATA, 1) as u8);
+        }
+        assert_eq!(got, [0x2A, 0x1E, 0x9E, 0xAA]);
+        assert_eq!(kbc.pio_read(KBC_STATUS_CMD, 1) as u8 & STS_OBF, 0);
+        assert_eq!(rising(&seen), 4, "and none for an empty buffer");
+    }
+
+    /// Windows writes the command byte with keyboard interrupts off and then
+    /// on again around its housekeeping. A key arriving in between must be
+    /// announced when they come back on, not left in the buffer silently.
+    #[test]
+    fn a_key_typed_with_interrupts_off_is_announced_when_they_return() {
+        let (mut kbc, seen) = edges();
+        kbc.pio_write(KBC_STATUS_CMD, 1, 0x60);
+        kbc.pio_write(KBC_DATA, 1, 0x60); // interrupts off
+        kbc.push_scancode(0x1C);
+        assert_eq!(rising(&seen), 0);
+        kbc.pio_write(KBC_STATUS_CMD, 1, 0x60);
+        kbc.pio_write(KBC_DATA, 1, 0x61); // and on
+        assert_eq!(rising(&seen), 1);
+        assert_eq!(kbc.pio_read(KBC_DATA, 1), 0x1C);
+    }
+
+    /// The reply to reading the command byte is the next thing read, even
+    /// with a keystroke already in the buffer. Behind it, Windows read the
+    /// scancode as its command byte and wrote it back as one.
+    #[test]
+    fn a_controller_reply_is_read_before_a_waiting_key() {
+        let (mut kbc, _pic) = make_kbc();
+        kbc.push_scancode(0x1C);
+        kbc.push_scancode(0x9C);
+        kbc.pio_write(KBC_STATUS_CMD, 1, 0xAD);
+        kbc.pio_write(KBC_STATUS_CMD, 1, 0x20);
+        assert_eq!(kbc.pio_read(KBC_DATA, 1) as u8, kbc.config);
+        assert_eq!(kbc.pio_read(KBC_DATA, 1), 0, "nothing while it is shut");
+        kbc.pio_write(KBC_STATUS_CMD, 1, 0xAE);
+        assert_eq!(kbc.pio_read(KBC_DATA, 1), 0x1C, "the key is not lost");
+        assert_eq!(kbc.pio_read(KBC_DATA, 1), 0x9C);
+    }
+
+    /// A driver that resets the keyboard does not get keys pressed before it
+    /// did, and a keyboard told to stop scanning does not see keys at all —
+    /// unlike a port the controller has merely shut, above, where the
+    /// keyboard keeps them.
+    #[test]
+    fn reset_and_disable_forget_what_was_typed() {
+        let (mut kbc, _pic) = make_kbc();
+        kbc.pio_write(KBC_STATUS_CMD, 1, 0xAD);
+        kbc.push_scancode(0x1C);
+        kbc.push_scancode(0x9C);
+        kbc.pio_write(KBC_DATA, 1, 0xFF);
+        kbc.pio_write(KBC_STATUS_CMD, 1, 0xAE);
+        assert_eq!(kbc.pio_read(KBC_DATA, 1), KBD_ACK as u64);
+        assert_eq!(kbc.pio_read(KBC_DATA, 1), KBD_SELFTEST_OK as u64);
+        assert_eq!(kbc.pio_read(KBC_DATA, 1), 0, "the Enter is gone");
+
+        kbc.pio_write(KBC_DATA, 1, 0xF5);
+        assert_eq!(kbc.pio_read(KBC_DATA, 1), KBD_ACK as u64);
         kbc.push_scancode(0x1E);
-        kbc.push_scancode(0x9E);
-        let _ = kbc.pio_read(KBC_DATA, 1);
-        pic.borrow_mut().irr = 0;
-        let _ = kbc.pio_read(KBC_STATUS_CMD, 1);
-        assert_ne!(
-            pic.borrow().irr & (1 << 1),
-            0,
-            "a byte is still pending, so IRQ 1 must still be asserted"
-        );
+        kbc.pio_write(KBC_DATA, 1, 0xF4);
+        assert_eq!(kbc.pio_read(KBC_DATA, 1), KBD_ACK as u64);
+        assert_eq!(kbc.pio_read(KBC_DATA, 1), 0, "not scanning, not typed");
+        kbc.push_scancode(0x1E);
+        assert_eq!(kbc.pio_read(KBC_DATA, 1), 0x1E);
+    }
+
+    /// Each byte of a several-byte reply interrupts on its own.
+    #[test]
+    fn each_byte_of_a_reply_gets_its_own_edge() {
+        let (mut kbc, seen) = edges();
+        kbc.pio_write(KBC_DATA, 1, 0xF2); // identify: ACK, 0xAB, 0x83
+        for n in 1..=3 {
+            assert_eq!(rising(&seen), n);
+            kbc.pio_read(KBC_DATA, 1);
+        }
+        assert_eq!(rising(&seen), 3);
+    }
+
+    /// A keyboard command's acknowledgement is not stuck behind typing that
+    /// has not reached the buffer yet.
+    #[test]
+    fn a_keyboard_ack_comes_before_held_keys() {
+        let (mut kbc, _pic) = make_kbc();
+        kbc.push_scancode(0x1C);
+        kbc.push_scancode(0x9C);
+        assert_eq!(kbc.pio_read(KBC_DATA, 1), 0x1C);
+        // 0x9C is in the buffer now; the LED command's ACK follows it.
+        kbc.pio_write(KBC_DATA, 1, 0xED);
+        assert_eq!(kbc.pio_read(KBC_DATA, 1), 0x9C);
+        assert_eq!(kbc.pio_read(KBC_DATA, 1), KBD_ACK as u64);
     }
 }
