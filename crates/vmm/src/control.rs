@@ -17,7 +17,8 @@
 //! | `window`                 | opens a native window onto the screen  |
 //! | `kbd <mods> <usage>...`  | the USB keyboard's state, as a report  |
 //! | `sc <byte>...`           | bytes from the PS/2 keyboard, in hex   |
-//! | `move <dx> <dy>`         | moves the mouse                        |
+//! | `move <dx> <dy>`         | moves the mouse (boot protocol)        |
+//! | `pos <x> <y>`            | puts the pointer at x, y of 0..32767   |
 //! | `buttons <bits>`         | the mouse buttons held                 |
 //! | `wheel <n>`              | turns the wheel                        |
 //!
@@ -188,6 +189,13 @@ fn request(line: &str) -> Result<Request, String> {
         "move" => match nums(words, 10)?[..] {
             [dx, dy] => Request::Input(vec![InputEvent::MouseMove { dx: dx as i32, dy: dy as i32 }]),
             _ => return Err("move needs dx and dy".into()),
+        },
+        "pos" => match nums(words, 10)?[..] {
+            [x, y] => Request::Input(vec![InputEvent::MousePosition {
+                x: x.clamp(0, 32767) as u16,
+                y: y.clamp(0, 32767) as u16,
+            }]),
+            _ => return Err("pos needs x and y".into()),
         },
         "buttons" => match nums(words, 10)?[..] {
             [b] => Request::Input(vec![InputEvent::MouseButtons(b as u8)]),

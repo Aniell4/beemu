@@ -59,6 +59,9 @@ pub enum InputEvent {
     KeyboardReport { modifiers: u8, keys: [u8; 6] },
     /// Pointer movement since the last one, in whatever units the host uses.
     MouseMove { dx: i32, dy: i32 },
+    /// Where the pointer is over the guest's screen, 0 to 32767 across and
+    /// down — what an absolute pointer reports.
+    MousePosition { x: u16, y: u16 },
     /// Which buttons are held, as the bits a HID mouse report carries.
     MouseButtons(u8),
     /// Wheel movement, positive away from the user.
@@ -117,6 +120,15 @@ pub struct Display {
     held: Vec<u8>,
     /// Which mouse buttons are held, as the bits a report carries.
     buttons: u8,
+    /// Where in the window the guest's picture is, in drawable pixels: the
+    /// largest rectangle of the picture's shape that fits, centred. The
+    /// pointer's position is measured against this, so the guest's pointer
+    /// lands under the host's whatever the window's size.
+    view: sdl2::rect::Rect,
+    /// Whether the window fills the screen.
+    fullscreen: bool,
+    /// Set between the Enter of Ctrl+Alt+Enter going down and coming up.
+    swallow_enter: bool,
 }
 
 /// Width of the composed frame in pixels.
@@ -141,11 +153,20 @@ impl Display {
         let win_w = VGA_TEXT_COLS as u32 * CELL_W * SCALE;
         let win_h = VGA_TEXT_ROWS as u32 * CELL_H * SCALE;
 
+        // Named for the machine when it has a name, so two are told apart.
+        let title = match std::env::var("BEEMU_NAME") {
+            Ok(n) => format!("{n} — beemu"),
+            Err(_) => "beemu".into(),
+        };
         let window = video
-            .window("beemu", win_w, win_h)
+            .window(&title, win_w, win_h)
             .position_centered()
+            .resizable()
             .build()
             .map_err(|e| e.to_string())?;
+        // The guest draws its own pointer, and the absolute mouse puts it
+        // under the host's; showing both is two arrows, one a frame late.
+        sdl.mouse().show_cursor(false);
         let canvas = window.into_canvas().build().map_err(|e| e.to_string())?;
 
         let font = load_cell_font(ttf)?;
@@ -178,7 +199,57 @@ impl Display {
             gfx_buf: Vec::new(),
             held: Vec::new(),
             buttons: 0,
+            view: sdl2::rect::Rect::new(0, 0, win_w, win_h),
+            fullscreen: false,
+            swallow_enter: false,
         })
+    }
+
+    /// Where a picture `w` by `h` goes in the window as it is now: as large as
+    /// fits with its shape kept, centred, the rest black. Remembered for the
+    /// pointer.
+    fn fit(&mut self, w: u32, h: u32) -> sdl2::rect::Rect {
+        let (ow, oh) = self.canvas.output_size().unwrap_or((w, h));
+        let scale = (ow as f64 / w.max(1) as f64).min(oh as f64 / h.max(1) as f64);
+        let (vw, vh) = (((w as f64) * scale) as u32, ((h as f64) * scale) as u32);
+        self.view = sdl2::rect::Rect::new(
+            ((ow - vw.min(ow)) / 2) as i32,
+            ((oh - vh.min(oh)) / 2) as i32,
+            vw.max(1),
+            vh.max(1),
+        );
+        self.view
+    }
+
+    /// Fill the screen, or stop.
+    pub fn toggle_fullscreen(&mut self) {
+        use sdl2::video::FullscreenType;
+        self.fullscreen = !self.fullscreen;
+        let _ = self.canvas.window_mut().set_fullscreen(if self.fullscreen {
+            FullscreenType::Desktop
+        } else {
+            FullscreenType::Off
+        });
+        self.first = true;
+    }
+
+    /// A pointer at window coordinates `x`, `y`, as a position on the guest's
+    /// screen from 0 to 32767 each way — or nothing if it is in the black
+    /// bars around the picture.
+    fn pointer_at(&self, x: i32, y: i32) -> Option<(u16, u16)> {
+        // Events come in window coordinates, the view is in drawable pixels;
+        // they differ on a scaled display.
+        let (ww, wh) = self.canvas.window().size();
+        let (ow, oh) = self.canvas.output_size().unwrap_or((ww, wh));
+        let px = x as f64 * ow as f64 / ww.max(1) as f64;
+        let py = y as f64 * oh as f64 / wh.max(1) as f64;
+        let v = self.view;
+        let fx = (px - v.x() as f64) / (v.width().max(2) - 1) as f64;
+        let fy = (py - v.y() as f64) / (v.height().max(2) - 1) as f64;
+        if !(0.0..=1.0).contains(&fx) || !(0.0..=1.0).contains(&fy) {
+            return None;
+        }
+        Some(((fx * 32767.0).round() as u16, (fy * 32767.0).round() as u16))
     }
 
     /// The keyboard's state as a boot report.
@@ -229,7 +300,11 @@ impl Display {
                     return;
                 }
             };
-            let _ = self.canvas.window_mut().set_size(w, h);
+            // The window takes the mode's size, unless it is filling the
+            // screen; the picture is fitted to whatever the window is.
+            if !self.fullscreen {
+                let _ = self.canvas.window_mut().set_size(w, h);
+            }
             self.gfx = Some((w, h, tex));
             self.gfx_buf = vec![0; (w as usize) * (h as usize) * BPP];
             self.first = true;
@@ -247,6 +322,7 @@ impl Display {
             convert_line(line, row, bpp, w as usize);
         }
 
+        let view = self.fit(w, h);
         let Some((_, _, tex)) = &mut self.gfx else {
             return;
         };
@@ -254,7 +330,7 @@ impl Display {
             return;
         }
         self.canvas.clear();
-        let _ = self.canvas.copy(tex, None, None);
+        let _ = self.canvas.copy(tex, None, Some(view));
         self.canvas.present();
     }
 
@@ -328,8 +404,9 @@ impl Display {
         }
 
         let _ = self.frame_tex.update(None, &self.frame, FRAME_W * BPP);
+        let view = self.fit(FRAME_W as u32, FRAME_H as u32);
         self.canvas.clear();
-        let _ = self.canvas.copy(&self.frame_tex, None, None);
+        let _ = self.canvas.copy(&self.frame_tex, None, Some(view));
         self.canvas.present();
     }
 
@@ -402,6 +479,10 @@ impl Display {
     pub fn leave_graphics(&mut self) {
         if self.gfx.take().is_some() {
             self.gfx_buf = Vec::new();
+            if self.fullscreen {
+                self.first = true;
+                return;
+            }
             let _ = self.canvas.window_mut().set_size(
                 VGA_TEXT_COLS as u32 * CELL_W * SCALE,
                 VGA_TEXT_ROWS as u32 * CELL_H * SCALE,
@@ -489,8 +570,9 @@ impl Display {
         }
 
         let _ = self.frame_tex.update(None, &self.frame, FRAME_W * BPP);
+        let view = self.fit(FRAME_W as u32, FRAME_H as u32);
         self.canvas.clear();
-        let _ = self.canvas.copy(&self.frame_tex, None, None);
+        let _ = self.canvas.copy(&self.frame_tex, None, Some(view));
         self.canvas.present();
     }
 
@@ -522,6 +604,24 @@ impl Display {
                 {
                     events.push(InputEvent::Quit)
                 }
+                // Ctrl+Alt+Enter fills the screen and gives it back, as it
+                // does in the virtual machine software people already know.
+                // Not passed on: the guest has seen Ctrl and Alt go down and
+                // will see them come up, and Enter was the window's.
+                sdl2::event::Event::KeyDown {
+                    keycode: Some(sdl2::keyboard::Keycode::Return),
+                    keymod,
+                    repeat: false,
+                    ..
+                } if keymod.intersects(
+                    sdl2::keyboard::Mod::LCTRLMOD | sdl2::keyboard::Mod::RCTRLMOD,
+                ) && keymod.intersects(
+                    sdl2::keyboard::Mod::LALTMOD | sdl2::keyboard::Mod::RALTMOD,
+                ) =>
+                {
+                    self.toggle_fullscreen();
+                    self.swallow_enter = true;
+                }
                 // Repeats are the guest's business, not the host's: the
                 // keyboard controller and the guest's own driver decide the
                 // rate, and forwarding the host's autorepeat as well would
@@ -548,6 +648,12 @@ impl Display {
                         events.push(InputEvent::Scancode(code));
                     }
                 }
+                // The release of the Enter that toggled full screen, which the
+                // guest never saw pressed.
+                sdl2::event::Event::KeyUp {
+                    scancode: Some(sdl2::keyboard::Scancode::Return),
+                    ..
+                } if self.swallow_enter => self.swallow_enter = false,
                 sdl2::event::Event::KeyUp {
                     scancode: Some(sc),
                     ..
@@ -563,11 +669,23 @@ impl Display {
                         events.push(InputEvent::Scancode(code | XT_BREAK));
                     }
                 }
-                sdl2::event::Event::MouseMotion { xrel, yrel, .. } => {
+                // Both forms: where the pointer is, for the absolute pointer an
+                // operating system drives, and how far it moved, for the boot
+                // mouse a BIOS reads. The device reports whichever it is.
+                sdl2::event::Event::MouseMotion { x, y, xrel, yrel, .. } => {
+                    if let Some((ax, ay)) = self.pointer_at(x, y) {
+                        events.push(InputEvent::MousePosition { x: ax, y: ay });
+                    }
                     if xrel != 0 || yrel != 0 {
                         events.push(InputEvent::MouseMove { dx: xrel, dy: yrel });
                     }
                 }
+                // A resized window has to be drawn again in full; the text
+                // console otherwise draws only what changed, which is nothing.
+                sdl2::event::Event::Window {
+                    win_event: sdl2::event::WindowEvent::SizeChanged(..),
+                    ..
+                } => self.first = true,
                 sdl2::event::Event::MouseButtonDown { mouse_btn, .. } => {
                     self.buttons |= mouse_bit(mouse_btn);
                     events.push(InputEvent::MouseButtons(self.buttons));

@@ -65,6 +65,19 @@ pub fn serve(library: &Path, exe: &Path, port: u16) -> io::Result<()> {
         samples: HashMap::new(),
         launched: HashMap::new(),
     }));
+    // Machines this dashboard started are its children, and one that powers
+    // off stays a zombie until waited for. Waiting only when a page asked for
+    // the state left Windows, shut down with no page open, sitting there as
+    // a process that looked alive.
+    {
+        let state = state.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(1));
+            if let Ok(mut st) = state.lock() {
+                st.children.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
+            }
+        });
+    }
     for conn in listener.incoming().flatten() {
         let state = state.clone();
         std::thread::spawn(move || {
@@ -283,7 +296,13 @@ fn running() -> Vec<Running> {
     for e in entries.flatten() {
         let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
         let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
-        if comm.trim() != "beemu" {
+        // A machine that has exited and not yet been reaped is still called
+        // beemu, and is not running.
+        let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|s| s.rfind(')').and_then(|i| s.get(i + 2..i + 3)).map(|c| c == "Z"))
+            .unwrap_or(false);
+        if comm.trim() != "beemu" || zombie {
             // Gone, and nothing tidied up after it: a machine killed outright
             // leaves its directory behind.
             if !Path::new(&format!("/proc/{pid}")).exists() {

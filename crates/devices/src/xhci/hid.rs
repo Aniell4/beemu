@@ -1,5 +1,8 @@
 //! The USB devices on the controller: a keyboard and a mouse.
 //!
+//! (In report protocol, where an operating system's HID driver leaves it, the
+//! mouse is an absolute pointer; see its report descriptor.)
+//!
 //! Both are *boot protocol* HID devices, which is the small fixed subset every
 //! host understands before it has parsed anything. A BIOS uses it to run a
 //! setup screen, and Windows' installer uses it to let you press a key, so a
@@ -43,6 +46,12 @@ mod descriptor {
     pub const HID: u8 = 0x21;
     pub const HID_REPORT: u8 = 0x22;
 }
+
+/// The two protocols of a boot-interface device (SET_PROTOCOL's value).
+const REPORT_PROTOCOL: u8 = 1;
+
+/// The largest coordinate of the absolute pointer, on either axis.
+pub const ABS_MAX: u16 = 0x7FFF;
 
 /// Which of the two devices this is. They differ only in their descriptors and
 /// the shape of the reports they send.
@@ -90,11 +99,15 @@ pub struct HidDevice {
     /// The address the host has assigned. Zero until it does.
     pub address: u8,
     pub configured: bool,
-    /// Boot protocol until the host says otherwise. A host that loads its own
-    /// HID driver switches to report protocol; the reports are the same shape
-    /// for these two devices, so this is remembered and answered rather than
-    /// acted on.
+    /// Report protocol (1) until a host asks for boot protocol (0), as the HID
+    /// specification has every device start (§7.2.6). The keyboard's reports
+    /// are the same either way. The mouse's are not: in report protocol it is
+    /// an absolute pointer, in boot protocol the relative mouse a BIOS
+    /// expects.
     protocol: u8,
+    /// Where an absolute pointer is, 0 to `ABS_MAX` on each axis.
+    x: u16,
+    y: u16,
     idle: u8,
     /// Reports waiting to go to the host, oldest first.
     pending: std::collections::VecDeque<Vec<u8>>,
@@ -114,7 +127,9 @@ impl HidDevice {
             kind,
             address: 0,
             configured: false,
-            protocol: 0,
+            protocol: REPORT_PROTOCOL,
+            x: ABS_MAX / 2,
+            y: ABS_MAX / 2,
             idle: 0,
             pending: std::collections::VecDeque::new(),
             last: Vec::new(),
@@ -130,8 +145,15 @@ impl HidDevice {
     pub fn report_len(&self) -> usize {
         match self.kind {
             Kind::Keyboard => 8,
+            Kind::Mouse if self.absolute() => 6,
             Kind::Mouse => 4,
         }
+    }
+
+    /// Whether the mouse reports where the pointer is rather than how far it
+    /// moved.
+    fn absolute(&self) -> bool {
+        self.kind == Kind::Mouse && self.protocol == REPORT_PROTOCOL
     }
 
     /// Queue a keyboard report: modifier bits and up to six held keys, as
@@ -150,19 +172,44 @@ impl HidDevice {
     /// Movement is relative and is clamped rather than wrapped — a large jump
     /// that wrapped would send the pointer the other way, which is worse than
     /// a slow one.
+    ///
+    /// In report protocol the report says where the pointer is instead, and
+    /// relative movement is not reported at all: the host's window sends
+    /// both, and the position is the one that keeps the two pointers
+    /// together.
     pub fn push_mouse(&mut self, buttons: u8, dx: i32, dy: i32, wheel: i32) {
-        let r = vec![
-            buttons,
-            dx.clamp(-127, 127) as i8 as u8,
-            dy.clamp(-127, 127) as i8 as u8,
-            wheel.clamp(-127, 127) as i8 as u8,
-        ];
+        let wheel = wheel.clamp(-127, 127) as i8 as u8;
+        let r = if self.absolute() {
+            let [xl, xh] = self.x.to_le_bytes();
+            let [yl, yh] = self.y.to_le_bytes();
+            vec![buttons, xl, xh, yl, yh, wheel]
+        } else {
+            vec![
+                buttons,
+                dx.clamp(-127, 127) as i8 as u8,
+                dy.clamp(-127, 127) as i8 as u8,
+                wheel,
+            ]
+        };
         self.queue(r);
     }
 
-    /// Movement, carrying whatever buttons are held.
+    /// Movement, carrying whatever buttons are held. Only a relative mouse
+    /// reports it.
     pub fn push_mouse_move(&mut self, dx: i32, dy: i32) {
-        self.push_mouse(self.buttons, dx, dy, 0);
+        if !self.absolute() {
+            self.push_mouse(self.buttons, dx, dy, 0);
+        }
+    }
+
+    /// Where the pointer is, 0 to `ABS_MAX` across and down the screen.
+    /// Only an absolute pointer reports it; a relative one has the movement.
+    pub fn push_mouse_position(&mut self, x: u16, y: u16) {
+        self.x = x.min(ABS_MAX);
+        self.y = y.min(ABS_MAX);
+        if self.absolute() {
+            self.push_mouse(self.buttons, 0, 0, 0);
+        }
     }
 
     /// A change of buttons, with no movement.
@@ -182,6 +229,11 @@ impl HidDevice {
         // busy saying nothing; the host is asking "tell me when something
         // happens", and this is the answer to that question.
         if r == self.last && r.iter().skip(1).all(|&b| b == 0) {
+            return;
+        }
+        // For an absolute pointer the same position again, with nothing
+        // pressed differently and no wheel, is likewise nothing.
+        if self.absolute() && r == self.last && r[5] == 0 {
             return;
         }
         // Bound the backlog. A guest that stops draining the endpoint must not
@@ -262,6 +314,8 @@ impl HidDevice {
             }
             request::SET_PROTOCOL => {
                 self.protocol = setup.value as u8;
+                // The reports change shape; nothing of the old one compares.
+                self.last.clear();
                 Some(Vec::new())
             }
             request::GET_PROTOCOL => Some(vec![self.protocol]),
@@ -394,7 +448,9 @@ impl HidDevice {
             5,    // bDescriptorType: endpoint
             0x81, // bEndpointAddress: IN 1
             0x03, // bmAttributes: interrupt
-            self.report_len() as u8,
+            // wMaxPacketSize: eight, which holds every report either device
+            // sends in either protocol.
+            8,
             0,
             10, // bInterval
         ]);
@@ -460,14 +516,31 @@ impl HidDevice {
                 0x95, 0x01, //     Report Count (1)
                 0x75, 0x05, //     Report Size (5)
                 0x81, 0x01, //     Input (Constant) — padding
+                // Where the pointer is, not how far it moved. A relative
+                // mouse and the host's pointer drift apart — the guest
+                // applies its own acceleration to every movement and clips at
+                // its screen's edges — and a person looking at the window
+                // sees two pointers that no longer agree. An absolute pointer
+                // is told the host's position and puts its own there. Both
+                // systems' HID drivers take one as a mouse; it is what a
+                // touchscreen or a remote-console card presents.
                 0x05, 0x01, //     Usage Page (Generic Desktop)
                 0x09, 0x30, //     Usage (X)
                 0x09, 0x31, //     Usage (Y)
+                0x15, 0x00, //     Logical Minimum (0)
+                0x26, 0xFF, 0x7F, // Logical Maximum (32767)
+                0x35, 0x00, //     Physical Minimum (0)
+                0x46, 0xFF, 0x7F, // Physical Maximum (32767)
+                0x75, 0x10, //     Report Size (16)
+                0x95, 0x02, //     Report Count (2)
+                0x81, 0x02, //     Input (Data, Variable, Absolute)
                 0x09, 0x38, //     Usage (Wheel)
                 0x15, 0x81, //     Logical Minimum (-127)
                 0x25, 0x7F, //     Logical Maximum (127)
+                0x35, 0x00, //     Physical Minimum (0)
+                0x45, 0x00, //     Physical Maximum (0)
                 0x75, 0x08, //     Report Size (8)
-                0x95, 0x03, //     Report Count (3)
+                0x95, 0x01, //     Report Count (1)
                 0x81, 0x06, //     Input (Data, Variable, Relative)
                 0xC0, //   End Collection
                 0xC0, // End Collection
@@ -639,11 +712,55 @@ mod tests {
         assert_eq!(&r[2..8], &[1, 2, 3, 4, 5, 6]);
     }
 
+    /// The mouse as a BIOS has it, having asked for boot protocol.
+    fn boot_mouse() -> HidDevice {
+        let mut m = HidDevice::new(Kind::Mouse);
+        m.control(&Setup {
+            request_type: 0x21,
+            request: request::SET_PROTOCOL,
+            value: 0,
+            ..Default::default()
+        })
+        .expect("SET_PROTOCOL is answered");
+        m
+    }
+
+    /// In report protocol, where every operating system leaves it, the mouse
+    /// reports where the pointer is: six bytes, buttons, X and Y in sixteen
+    /// bits each, wheel. Movement alone says nothing; the position does.
+    #[test]
+    fn the_mouse_is_an_absolute_pointer_in_report_protocol() {
+        let mut m = HidDevice::new(Kind::Mouse);
+        m.push_mouse_move(5, 5);
+        assert!(!m.has_report(), "relative movement is not this pointer's");
+        m.push_mouse_position(0x1234, ABS_MAX);
+        assert_eq!(m.take_report().unwrap(), [0, 0x34, 0x12, 0xFF, 0x7F, 0]);
+        m.push_mouse_buttons(1);
+        assert_eq!(m.take_report().unwrap(), [1, 0x34, 0x12, 0xFF, 0x7F, 0], "a click is where the pointer is");
+        m.push_mouse_position(0x1234, ABS_MAX);
+        assert!(!m.has_report(), "the same place again is not news");
+        // And the layout the report descriptor promises, byte for byte.
+        let d = m.report_descriptor();
+        assert!(d.windows(3).any(|w| w == [0x26, 0xFF, 0x7F]), "logical maximum 32767");
+        assert_eq!(m.report_len(), 6);
+    }
+
+    /// Asked for boot protocol, it is the relative mouse a BIOS reads.
+    #[test]
+    fn a_boot_protocol_mouse_is_relative() {
+        let mut m = boot_mouse();
+        m.push_mouse_position(100, 100);
+        assert!(!m.has_report(), "a position is not a boot mouse's");
+        m.push_mouse_move(3, -2);
+        assert_eq!(m.take_report().unwrap(), [0, 3, (-2i8) as u8, 0]);
+        assert_eq!(m.report_len(), 4);
+    }
+
     /// Mouse movement is relative and signed, and a jump too large for the
     /// report is clamped — wrapping would send the pointer the other way.
     #[test]
     fn mouse_movement_is_clamped_not_wrapped() {
-        let mut m = HidDevice::new(Kind::Mouse);
+        let mut m = boot_mouse();
         m.push_mouse(1, 500, -500, 0);
         let r = m.take_report().unwrap();
         assert_eq!(r.len(), 4);
@@ -657,7 +774,7 @@ mod tests {
     /// answer to it.
     #[test]
     fn an_unchanged_idle_state_is_not_reported_again() {
-        let mut m = HidDevice::new(Kind::Mouse);
+        let mut m = boot_mouse();
         m.push_mouse(0, 0, 0, 0);
         assert!(m.has_report(), "the first one establishes the state");
         m.take_report();
@@ -673,7 +790,7 @@ mod tests {
     /// without bound.
     #[test]
     fn the_backlog_is_bounded() {
-        let mut m = HidDevice::new(Kind::Mouse);
+        let mut m = boot_mouse();
         for i in 0..500 {
             m.push_mouse(0, (i % 100) + 1, 0, 0);
         }

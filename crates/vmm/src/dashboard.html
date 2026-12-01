@@ -574,14 +574,32 @@ function releaseInput() {
 }
 function bindConsoleInput(cv, run) {
   input = { pid: run.pid, held: new Set(), mods: 0, queue: [], sending: false, buttons: 0, dx: 0, dy: 0 };
-  const grab = () => { cv.focus(); cv.classList.add("grabbed"); cv.requestPointerLock?.(); $("#c-hint").textContent = "Typing into the machine · press Ctrl+Alt to release"; };
+  // No pointer lock: the machine's mouse is an absolute pointer, told where
+  // the pointer is over the screen, so the guest's pointer sits under this
+  // one and nothing has to be captured.
+  const grab = () => { cv.focus(); cv.classList.add("grabbed"); $("#c-hint").textContent = "Typing into the machine · press Ctrl+Alt to release"; };
   cv.addEventListener("mousedown", e => { if (!cv.classList.contains("grabbed")) { grab(); e.preventDefault(); return; } input.buttons |= [1, 4, 2][e.button] || 0; send(["buttons " + input.buttons]); e.preventDefault(); });
   cv.addEventListener("mouseup", e => { if (!cv.classList.contains("grabbed")) return; input.buttons &= ~([1, 4, 2][e.button] || 0); send(["buttons " + input.buttons]); });
   cv.addEventListener("contextmenu", e => e.preventDefault());
   cv.addEventListener("dblclick", () => fullscreen());
   cv.addEventListener("wheel", e => { if (!cv.classList.contains("grabbed")) return; send(["wheel " + (e.deltaY < 0 ? 1 : -1)]); e.preventDefault(); }, { passive: false });
-  cv.addEventListener("mousemove", e => { if (document.pointerLockElement !== cv) return; input.dx += e.movementX; input.dy += e.movementY; });
-  const flushMove = () => { if (!input || run.stop) return; if (input.dx || input.dy) { send([`move ${Math.round(input.dx)} ${Math.round(input.dy)}`]); input.dx = input.dy = 0; } requestAnimationFrame(flushMove); };
+  cv.addEventListener("mousemove", e => {
+    if (!cv.classList.contains("grabbed")) return;
+    const r = cv.getBoundingClientRect();
+    input.px = Math.round(Math.min(1, Math.max(0, (e.clientX - r.left) / Math.max(1, r.width - 1))) * 32767);
+    input.py = Math.round(Math.min(1, Math.max(0, (e.clientY - r.top) / Math.max(1, r.height - 1))) * 32767);
+    input.dx += e.movementX; input.dy += e.movementY;
+  });
+  // Once a frame: where the pointer is, for the absolute pointer an operating
+  // system drives, and how far it moved, for a boot mouse.
+  const flushMove = () => {
+    if (!input || run.stop) return;
+    const lines = [];
+    if (input.px !== undefined && (input.px !== input.sx || input.py !== input.sy)) { lines.push(`pos ${input.px} ${input.py}`); input.sx = input.px; input.sy = input.py; }
+    if (input.dx || input.dy) { lines.push(`move ${Math.round(input.dx)} ${Math.round(input.dy)}`); input.dx = input.dy = 0; }
+    if (lines.length) send(lines);
+    requestAnimationFrame(flushMove);
+  };
   requestAnimationFrame(flushMove);
   cv.addEventListener("keydown", e => {
     if (!cv.classList.contains("grabbed")) return;
@@ -592,7 +610,6 @@ function bindConsoleInput(cv, run) {
   });
   cv.addEventListener("keyup", e => { if (!cv.classList.contains("grabbed")) return; e.preventDefault(); const k = KEYS[e.code]; if (k) send(keyLines(k, false)); });
   cv.addEventListener("blur", () => releaseInput());
-  document.addEventListener("pointerlockchange", () => { if (!document.pointerLockElement && cv.classList.contains("grabbed")) { releaseInput(); cv.blur(); } });
 }
 
 // The screen alone on the monitor, with the keyboard and pointer the
@@ -603,7 +620,7 @@ async function fullscreen() {
   if (!area || !cv) return;
   try { await area.requestFullscreen({ navigationUI: "hide" }); } catch (e) { toast("Full screen was refused: " + e.message, true); return; }
   try { await navigator.keyboard?.lock(); } catch {}
-  cv.focus(); cv.classList.add("grabbed"); cv.requestPointerLock?.();
+  cv.focus(); cv.classList.add("grabbed");
   $("#c-hint").textContent = "Full screen · press Ctrl+Alt to leave";
 }
 document.addEventListener("fullscreenchange", () => {

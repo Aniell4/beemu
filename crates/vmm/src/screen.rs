@@ -288,6 +288,7 @@ pub fn deliver_input(
             InputEvent::MouseMove { dx, dy } => {
                 usb.borrow_mut().mouse().push_mouse_move(dx, dy)
             }
+            InputEvent::MousePosition { x, y } => usb.borrow_mut().mouse().push_mouse_position(x, y),
             InputEvent::MouseButtons(b) => usb.borrow_mut().mouse().push_mouse_buttons(b),
             InputEvent::MouseWheel(w) => usb.borrow_mut().mouse().push_mouse_wheel(w),
             InputEvent::Quit => {}
