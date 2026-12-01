@@ -250,6 +250,9 @@ pub struct Xhci {
     erdp: u64,
     /// Events waiting for room on a full event ring, oldest first.
     held_events: std::collections::VecDeque<Trb>,
+    /// The driver has written the dequeue pointer, and whether that leaves
+    /// events unread is still to be looked at — with a bus, in `service`.
+    erdp_written: bool,
 
     command: ConsumerRing,
     events: EventRing,
@@ -317,6 +320,7 @@ impl Xhci {
             erstba: 0,
             erdp: 0,
             held_events: std::collections::VecDeque::new(),
+            erdp_written: false,
             command: ConsumerRing::new(0, true),
             events: EventRing::default(),
             command_running: false,
@@ -384,6 +388,7 @@ impl Xhci {
         self.erstba = 0;
         self.erdp = 0;
         self.held_events.clear();
+        self.erdp_written = false;
         self.iman = 0;
         self.interrupt_pending = false;
         self.pending.clear();
@@ -1129,7 +1134,7 @@ impl Xhci {
     /// two happen because the outside world did something, and nothing would
     /// otherwise bring the machine round to look.
     pub fn wants_service(&self) -> bool {
-        if !self.pending.is_empty() || !self.held_events.is_empty() {
+        if !self.pending.is_empty() || !self.held_events.is_empty() || self.erdp_written {
             return true;
         }
         if !self.running() {
@@ -1145,6 +1150,16 @@ impl Xhci {
         // events stay in the order they happened.
         if !self.held_events.is_empty() {
             self.release_held_events(bus);
+        }
+        // The driver said it had read up to somewhere, and that acknowledged
+        // the interrupt. If events landed after the last one it read — while
+        // its handler was finishing — they are owed an interrupt of their
+        // own, as the controller asserts one again for a ring left non-empty.
+        // Without it they sat unread until something else interrupted: typed
+        // text stopped mid-word in Windows, and the rest arrived all at once
+        // the moment the mouse moved.
+        if std::mem::take(&mut self.erdp_written) && self.events.has_unread(bus) {
+            self.signal_event();
         }
         if !self.pending.is_empty() {
             for (slot, target) in std::mem::take(&mut self.pending) {
@@ -1335,6 +1350,7 @@ impl Mmio for Xhci {
                     self.interrupt_pending = false;
                     self.erdp = (self.erdp & !0xFFFF_FFFF) | u64::from(v);
                     self.events.dequeue = self.erdp & !0xF;
+                    self.erdp_written = true;
                 }
                 0x3C => self.erdp = (self.erdp & 0xFFFF_FFFF) | (u64::from(v) << 32),
                 _ => {}
@@ -1746,6 +1762,34 @@ mod tests {
     }
 
     /// A keystroke reaches the driver's buffer — and waits until there is one.
+    /// A driver that acknowledges having read only part of the ring is
+    /// interrupted again for the rest; one that has read it all is not.
+    #[test]
+    fn events_left_unread_at_an_acknowledgement_interrupt_again() {
+        let mut bus = PhysBus::new(1 << 20);
+        let mut c = started(&mut bus);
+        c.mmio_write(CAP_LENGTH, 4, u64::from(CMD_RUN | CMD_INTE));
+        c.mmio_write(RUNTIME_OFFSET + 0x20, 4, 2); // interrupter enabled
+        addressed(&mut bus, &mut c, 1); // two completions, at 0x9000 and 0x9010
+        assert!(c.interrupt_pending);
+
+        // Its handler read the first; the second landed as it finished.
+        c.mmio_write(RUNTIME_OFFSET + 0x38, 4, 0x9010 | 8);
+        assert!(!c.interrupt_pending, "acknowledged");
+        assert!(c.wants_service());
+        c.service(&mut bus);
+        assert!(c.interrupt_pending, "the second is owed an interrupt");
+        assert!(c.iman & 1 != 0);
+
+        // Everything, wherever that is by now: servicing announces the ports.
+        c.service(&mut bus);
+        let end = 0x9000 + u64::from(c.events.index) * 16;
+        c.mmio_write(RUNTIME_OFFSET + 0x38, 4, end | 8);
+        c.service(&mut bus);
+        assert!(!c.interrupt_pending, "all read: nothing owed");
+        assert!(!c.wants_service());
+    }
+
     /// A report taken with nowhere to put it is a keystroke lost for good.
     #[test]
     fn a_keystroke_reaches_a_queued_buffer() {

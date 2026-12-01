@@ -311,6 +311,16 @@ impl EventRing {
         next == self.dequeue
     }
 
+    /// Whether there are events software has not read: it has not caught up
+    /// with where the next one would be written.
+    pub fn has_unread(&self, bus: &dyn Bus) -> bool {
+        if self.segments == 0 || self.table == 0 || self.dequeue == 0 {
+            return false;
+        }
+        let (base, _) = self.segment_at(bus, self.segment);
+        base + u64::from(self.index) * TRB_SIZE != self.dequeue
+    }
+
     /// Post an event, and say where it landed.
     ///
     /// Returns `None` when the ring has no table yet, which is what it looks
@@ -434,8 +444,12 @@ mod tests {
             ring.push(&mut bus, ev);
         }
         assert!(ring.is_full(&bus), "three of four: the last stays empty");
+        assert!(ring.has_unread(&bus));
         ring.dequeue = 0x8010; // software has read one
         assert!(!ring.is_full(&bus), "room again");
+        assert!(ring.has_unread(&bus), "two still unread");
+        ring.dequeue = 0x8030; // and the rest
+        assert!(!ring.has_unread(&bus), "caught up");
     }
 
     #[test]
