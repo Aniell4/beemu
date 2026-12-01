@@ -117,6 +117,7 @@ pub fn render(c: &MachineConfig) -> String {
     ));
     s.push_str(&format!("tpm = {}\n", if c.tpm { "yes" } else { "no" }));
     s.push_str(&format!("secure_boot = {}\n", if c.secure_boot { "yes" } else { "no" }));
+    s.push_str(&format!("resolution = {}\n", resolution_text(c.resolution)));
     if let Some(b) = &c.boot_image {
         s.push_str(&format!("boot = {}\n", b.display()));
     }
@@ -138,6 +139,11 @@ pub fn render(c: &MachineConfig) -> String {
     }
     s.push_str(&format!("display = {}\n", if c.display { "yes" } else { "no" }));
     s
+}
+
+/// A monitor mode as text: `1920x1080`, or `host` for the host's monitor's.
+pub fn resolution_text(r: Option<(u32, u32)>) -> String {
+    r.map_or("host".into(), |(w, h)| format!("{w}x{h}"))
 }
 
 /// Read a machine back.
@@ -189,6 +195,7 @@ pub fn parse(text: &str) -> MachineConfig {
             }
             "tpm" => c.tpm = matches!(value, "yes" | "true" | "1" | "on"),
             "secure_boot" => c.secure_boot = matches!(value, "yes" | "true" | "1" | "on"),
+            "resolution" => c.resolution = crate::config::parse_resolution(value),
             "boot" => c.boot_image = Some(PathBuf::from(value)),
             "disk" => c.disks.push(parse_disk_line(value)),
             "network" => {
@@ -264,6 +271,8 @@ pub fn launch_command(exe: &Path, c: &MachineConfig) -> Vec<String> {
     v.push(if c.tpm { "on" } else { "off" }.into());
     v.push("--secure-boot".into());
     v.push(if c.secure_boot { "on" } else { "off" }.into());
+    v.push("--resolution".into());
+    v.push(resolution_text(c.resolution));
     for d in &c.disks {
         v.push(
             match d.bus {
@@ -521,6 +530,7 @@ mod tests {
             firmware: Firmware::Uefi,
             tpm: false,
             secure_boot: true,
+            resolution: Some((1600, 900)),
             boot_image: Some("/iso/win.iso".into()),
             ..MachineConfig::default()
         };
@@ -612,6 +622,7 @@ mod tests {
         assert_eq!(rebuilt.firmware, Firmware::Uefi);
         assert!(!rebuilt.tpm);
         assert!(rebuilt.secure_boot);
+        assert_eq!(rebuilt.resolution, Some((1600, 900)));
         assert_eq!(rest, vec!["/iso/win.iso"], "the boot image is positional");
     }
 

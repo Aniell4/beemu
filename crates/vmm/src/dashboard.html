@@ -396,7 +396,7 @@ const devices = m => {
   d.push(["net", "Network Adapter", c.network ? "Intel 82574L · NAT on beemu0" : `<span class="muted">Disconnected</span>`]);
   d.push(["usb", "USB Controller", "Intel xHCI · USB 3.0 · keyboard and mouse"]);
   d.push(["sound", "Sound Card", "Intel High Definition Audio"]);
-  d.push(["display", "Display", `VESA/GOP framebuffer · ${c.display ? "own window" : "dashboard console"}`]);
+  d.push(["display", "Display", `${c.resolution === "host" ? `${esc(data.host.monitor || "1024x768")} (this computer's monitor)` : esc(c.resolution)} · ${c.display ? "own window" : "dashboard console"}`]);
   d.push(["tpm", "Trusted Platform Module", c.tpm ? "TPM 2.0 (CRB)" : `<span class="muted">Not present</span>`]);
   d.push(["fw", "Firmware", c.firmware === "uefi" ? `beemu UEFI · Secure Boot ${c.secure_boot ? "on" : "off"}` : "beemu BIOS"]);
   d.push(["chip", "Chipset", "Intel Q370 · Coffee Lake"]);
@@ -633,7 +633,7 @@ document.addEventListener("fullscreenchange", () => {
 function draftOf(m) {
   const c = m.config;
   return drafts[c.name] ||= { original: c.name, name: c.name, engine: c.engine, memory_mib: c.memory_mib, cpus: c.cpus, firmware: c.firmware,
-    secure_boot: c.secure_boot, tpm: c.tpm, display: c.display, network: c.network || "", boot: c.boot || "",
+    secure_boot: c.secure_boot, tpm: c.tpm, display: c.display, resolution: c.resolution, network: c.network || "", boot: c.boot || "",
     disks: c.disks.map(d => ({ path: d.path, size_gib: d.size_gib, bus: d.bus, read_only: d.read_only })), item: "memory" };
 }
 function settingsHTML(m) {
@@ -643,7 +643,7 @@ function settingsHTML(m) {
     ["tpm", "tpm", "Trusted Platform Module", d.tpm ? "Present" : "Not present"],
     ["disks", "disk", "Hard Disks", d.disks.length ? d.disks.map(x => x.size_gib + " GB").join(", ") : "None"],
     ["cd", "cd", "CD/DVD", d.boot ? base(d.boot) : "Empty"], ["network", "net", "Network Adapter", d.network ? "NAT" : "Disconnected"],
-    ["display", "display", "Display", d.display ? "Own window" : "Dashboard console"], ["options", "opt", "Options", esc(d.name)]];
+    ["display", "display", "Display", (d.resolution === "host" ? (h.monitor || "Monitor's") : d.resolution) + (d.display ? " · own window" : "")], ["options", "opt", "Options", esc(d.name)]];
   const pane = {
     memory: () => { const max = Math.max(1024, Math.floor(h.mem_total / 1048576 / 1024) * 1024);
       return `<h2>Memory</h2><div class="field"><div class="row"><input type="range" min="256" max="${max}" step="256" value="${d.memory_mib}" data-f="memory_mib" style="flex:1"><input type="number" min="64" max="${max}" value="${d.memory_mib}" data-f="memory_mib" style="width:100px"> MB</div>
@@ -668,7 +668,11 @@ function settingsHTML(m) {
       <div class="help">Leave empty for no disc. The firmware tries the disc before the disk.</div></div>`,
     network: () => `<h2>Network Adapter</h2><div class="field"><label class="row"><input type="checkbox" data-f="network" ${d.network ? "checked" : ""}> Connected</label>
       <div class="help">An Intel 82574L behind beemu0, with NAT and DHCP from this computer. Disconnected, the card is fitted with no cable.</div></div>`,
-    display: () => `<h2>Display</h2><div class="field">
+    display: () => `<h2>Display</h2><div class="field"><label>Resolution</label>
+      <select data-f="resolution">${["host", "1024x768", "1280x720", "1280x800", "1280x1024", "1366x768", "1440x900", "1600x900", "1680x1050", "1920x1080", "1920x1200"]
+        .map(r => `<option value="${r}" ${d.resolution === r ? "selected" : ""}>${r === "host" ? `This computer's monitor (${esc(h.monitor || "none found")})` : r}</option>`).join("")}</select>
+      <div class="help">The monitor the machine's display is attached to. The firmware starts in its resolution, and Windows without a display driver keeps it — so this is the size of the desktop. Takes effect at the next power on.</div></div>
+      <div class="field"><div class="lbl">Where it is shown</div>
       <label class="row"><input type="radio" name="dp" value="0" data-f="display" ${d.display ? "" : "checked"}> In the dashboard's console</label>
       <label class="row"><input type="radio" name="dp" value="1" data-f="display" ${d.display ? "checked" : ""}> In a window of its own, as well</label></div>`,
     options: () => `<h2>Options</h2><div class="field"><label>Machine name</label><input type="text" value="${esc(d.name)}" data-f="name"></div>
@@ -702,7 +706,7 @@ function bindSettings(m) {
   $("#save").onclick = async () => {
     try {
       const r = await api("/api/save", { original: d.original, name: d.name, engine: d.engine, memory_mib: d.memory_mib, cpus: d.cpus, firmware: d.firmware,
-        secure_boot: d.secure_boot, tpm: d.tpm, display: d.display, network: d.network, boot: d.boot,
+        secure_boot: d.secure_boot, tpm: d.tpm, display: d.display, resolution: d.resolution, network: d.network, boot: d.boot,
         disks: d.disks.filter(x => x.path.trim()).map(x => [x.path.trim(), x.size_gib, x.bus, x.read_only ? "ro" : "rw"].join("\t")).join("\n") });
       const name = await r.text(); delete drafts[m.config.name];
       if (name !== active) { tabs = tabs.map(t => t === active ? name : t); active = name; selected = name; }

@@ -164,7 +164,9 @@ pub unsafe extern "efiapi" fn _start(handoff: *const Handoff, image_base: u64, r
 /// the system table names.
 fn connect_consoles(functions: &[pci::Function]) {
     let display = functions.iter().find(|f| f.class >> 8 == 0x0300);
-    let gop = display.and_then(gop::init);
+    let h = platform().handoff;
+    let preferred = (h.display_width != 0).then_some((h.display_width, h.display_height));
+    let gop = display.and_then(|f| gop::init(f, preferred));
     if let (Some(f), Some(g)) = (display, gop) {
         let mut b = devpath::Builder::new().pci_root();
         if let Some((dev, fun)) = f.parent {

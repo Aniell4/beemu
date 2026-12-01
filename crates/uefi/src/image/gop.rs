@@ -12,18 +12,26 @@ use crate::global::Global;
 use crate::pci::Function;
 use alloc::boxed::Box;
 
-/// What the adapter offers: the common panel sizes up to what it can drive.
-const MODES: &[(u32, u32)] = &[
-    (640, 480),
-    (800, 600),
-    (1024, 768),
-    (1280, 720),
-    (1280, 1024),
-    (1600, 900),
-    (1920, 1080),
-];
-/// Where the machine starts.
-pub const DEFAULT_MODE: u32 = 2;
+use beemu_uefi::display::{starting_mode, MODES};
+
+/// The monitor's preferred mode, offered after the list when the list does
+/// not already have it.
+static NATIVE: Global<Option<(u32, u32)>> = Global::new(None);
+
+fn mode_count() -> u32 {
+    MODES.len() as u32 + u32::from((*NATIVE.get()).is_some())
+}
+
+fn mode_size(n: u32) -> Option<(u32, u32)> {
+    match MODES.get(n as usize) {
+        Some(&m) => Some(m),
+        None if n as usize == MODES.len() => *NATIVE.get(),
+        None => None,
+    }
+}
+
+const DISPI_VIDEO_MEMORY_64K: u16 = 0x0A;
+const DISPI_GETCAPS: u16 = 0x02;
 
 const DISPI_XRES: u16 = 1;
 const DISPI_YRES: u16 = 2;
@@ -67,7 +75,7 @@ fn reg_read(io: u16, index: u16) -> u16 {
 }
 
 fn info_for(n: u32) -> GraphicsModeInfo {
-    let (w, h) = MODES[n as usize];
+    let (w, h) = mode_size(n).unwrap_or(MODES[0]);
     GraphicsModeInfo {
         version: 0,
         horizontal_resolution: w,
@@ -78,8 +86,9 @@ fn info_for(n: u32) -> GraphicsModeInfo {
     }
 }
 
-/// Find the display and make it the console's screen.
-pub fn init(f: &Function) -> Option<*mut Gop> {
+/// Find the display and make it the console's screen, in the monitor's
+/// preferred mode (`preferred`) where the adapter can show it.
+pub fn init(f: &Function, preferred: Option<(u32, u32)>) -> Option<*mut Gop> {
     f.enable();
     let fb = f.bar(0);
     // The register block is the I/O BAR, wherever it is.
@@ -90,6 +99,13 @@ pub fn init(f: &Function) -> Option<*mut Gop> {
     if fb == 0 {
         return None;
     }
+    // What the adapter can drive, as it says itself.
+    reg(io, DISPI_ENABLE, DISPI_GETCAPS);
+    let max = (u32::from(reg_read(io, DISPI_XRES)), u32::from(reg_read(io, DISPI_YRES)));
+    reg(io, DISPI_ENABLE, 0);
+    let vram = u64::from(reg_read(io, DISPI_VIDEO_MEMORY_64K)) * 64 * 1024;
+    let (start, native) = starting_mode(preferred, max, vram);
+    *NATIVE.get() = native;
     let g = Box::into_raw(Box::new(Gop {
         proto: GraphicsOutput {
             query_mode,
@@ -98,7 +114,7 @@ pub fn init(f: &Function) -> Option<*mut Gop> {
             mode: core::ptr::null_mut(),
         },
         mode: GraphicsOutputMode {
-            max_mode: MODES.len() as u32,
+            max_mode: mode_count(),
             mode: 0,
             info: core::ptr::null_mut(),
             size_of_info: core::mem::size_of::<GraphicsModeInfo>(),
@@ -112,12 +128,13 @@ pub fn init(f: &Function) -> Option<*mut Gop> {
     unsafe {
         (*g).proto.mode = &mut (*g).mode;
         (*g).mode.info = &mut (*g).info;
-        if set_mode(g.cast(), DEFAULT_MODE) != SUCCESS {
+        if set_mode(g.cast(), start) != SUCCESS {
             return None;
         }
     }
     *GOP.get() = Some(g);
-    log!("display: framebuffer {fb:#x}, registers {io:#x}");
+    let (w, h) = mode_size(start).unwrap_or_default();
+    log!("display: framebuffer {fb:#x}, registers {io:#x}, {w}x{h} (monitor prefers {preferred:?})");
     Some(g)
 }
 
@@ -127,7 +144,7 @@ unsafe extern "efiapi" fn query_mode(
     size: *mut usize,
     out: *mut *mut GraphicsModeInfo,
 ) -> Status {
-    if this.is_null() || size.is_null() || out.is_null() || n as usize >= MODES.len() {
+    if this.is_null() || size.is_null() || out.is_null() || n >= mode_count() {
         return INVALID_PARAMETER;
     }
     let info = Box::into_raw(Box::new(info_for(n)));
@@ -139,11 +156,10 @@ unsafe extern "efiapi" fn query_mode(
 }
 
 unsafe extern "efiapi" fn set_mode(this: *mut GraphicsOutput, n: u32) -> Status {
-    if this.is_null() || n as usize >= MODES.len() {
+    let Some((w, h)) = mode_size(n).filter(|_| !this.is_null()) else {
         return UNSUPPORTED;
-    }
+    };
     let g = &mut *(this as *mut Gop);
-    let (w, h) = MODES[n as usize];
     reg(g.io, DISPI_ENABLE, 0);
     reg(g.io, DISPI_XRES, w as u16);
     reg(g.io, DISPI_YRES, h as u16);

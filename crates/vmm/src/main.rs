@@ -2060,6 +2060,7 @@ fn main() {
                 // Off unless asked for, as on the host board this machine
                 // takes its keys from: enrolled, and not enforcing.
                 secure_boot: env::var("BEEMU_SECUREBOOT").is_ok_and(|v| v == "on" || v == "1"),
+                monitor: beemu::uefi::monitor_mode(),
             });
             let keys = beemu::uefi::host_keys();
             if keys.is_none() {

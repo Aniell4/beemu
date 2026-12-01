@@ -125,6 +125,15 @@ pub struct Handoff {
     pub map_count: u32,
     pub _pad: u32,
     pub map: [MapEntry; MAP_MAX],
+    /// The monitor's preferred mode, as a board reads it from the monitor's
+    /// EDID: the firmware starts the display in it. Zero for none.
+    ///
+    /// It matters past the firmware. An operating system with no driver for
+    /// the adapter — Windows, with its Basic Display driver — keeps the mode
+    /// the firmware left and can offer no other, so a board that started in
+    /// 1024x768 left a desktop locked at 1024x768 on a 1920x1080 monitor.
+    pub display_width: u32,
+    pub display_height: u32,
 }
 
 pub const HANDOFF_MAGIC: [u8; 8] = *b"BEEMUHO1";
@@ -212,6 +221,8 @@ impl Handoff {
                 kind: 0,
                 _pad: 0,
             }; MAP_MAX],
+            display_width: 0,
+            display_height: 0,
         }
     }
 
@@ -231,11 +242,16 @@ impl Handoff {
             out.extend_from_slice(&e.kind.to_le_bytes());
             out.extend_from_slice(&0u32.to_le_bytes());
         }
+        out.extend_from_slice(&self.display_width.to_le_bytes());
+        out.extend_from_slice(&self.display_height.to_le_bytes());
         out
     }
 }
 
 const _: () = assert!(core::mem::size_of::<Handoff>() <= 0x1000);
+// The firmware reads the structure in place; `to_bytes` writes it field by
+// field. Where they put the monitor's mode has to be the same place.
+const _: () = assert!(core::mem::offset_of!(Handoff, display_width) == 8 + 5 * 8 + 4 * 4 + MAP_MAX * 24);
 const _: () = assert!(core::mem::size_of::<MapEntry>() == 24);
 const _: () = assert!(IMAGE_OFFSET >= FONT_OFFSET + FONT_LEN);
 

@@ -424,8 +424,9 @@ fn config_json(c: &MachineConfig) -> String {
         })
         .collect();
     format!(
-        "{{\"name\":{},\"engine\":{},\"memory_mib\":{},\"cpus\":{},\"firmware\":{},\"tpm\":{},\"secure_boot\":{},\"boot\":{},\"boot_exists\":{},\"disks\":[{}],\"network\":{},\"display\":{}}}",
+        "{{\"name\":{},\"resolution\":{},\"engine\":{},\"memory_mib\":{},\"cpus\":{},\"firmware\":{},\"tpm\":{},\"secure_boot\":{},\"boot\":{},\"boot_exists\":{},\"disks\":[{}],\"network\":{},\"display\":{}}}",
         js(&c.name),
+        js(&manager::resolution_text(c.resolution)),
         js(engine_name(c.engine)),
         c.memory_mib,
         c.cpus,
@@ -551,7 +552,9 @@ fn host_json() -> String {
         .ok();
     let (free, total) = space(Path::new("/")).unwrap_or((0, 0));
     format!(
-        "{{\"hostname\":{},\"kernel\":{},\"cpu\":{},\"threads\":{threads},\"load\":[{}],\"mem_total\":{mem_total},\"mem_avail\":{mem_avail},\"uptime\":{uptime:.0},\"kvm\":{},\"tap\":{},\"tap_rx\":{},\"tap_tx\":{},\"root_free\":{free},\"root_total\":{total},\"now\":{}}}",
+        "{{\"monitor\":{},\"hostname\":{},\"kernel\":{},\"cpu\":{},\"threads\":{threads},\"load\":[{}],\"mem_total\":{mem_total},\"mem_avail\":{mem_avail},\"uptime\":{uptime:.0},\"kvm\":{},\"tap\":{},\"tap_rx\":{},\"tap_tx\":{},\"root_free\":{free},\"root_total\":{total},\"now\":{}}}",
+        // What a machine left on "host" gets.
+        crate::uefi::monitor_mode().map_or("null".into(), |(w, h)| js(&format!("{w}x{h}"))),
         js(hostname.trim()),
         js(kernel.trim()),
         js(&model),
@@ -814,6 +817,7 @@ fn save(state: &Mutex<State>, f: &HashMap<String, String>) -> Result<String, Str
     c.firmware = if get("firmware") == "uefi" { Firmware::Uefi } else { Firmware::Bios };
     c.tpm = get("tpm") == "true";
     c.secure_boot = get("secure_boot") == "true";
+    c.resolution = crate::config::parse_resolution(get("resolution"));
     c.display = get("display") == "true";
     c.network = match get("network") {
         "" | "none" => None,

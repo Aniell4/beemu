@@ -80,6 +80,9 @@ pub struct MachineConfig {
     pub tpm: bool,
     /// Secure Boot switched on in the firmware's settings (UEFI only).
     pub secure_boot: bool,
+    /// The monitor's preferred mode, which the firmware starts the display
+    /// in; `None` for the host's own monitor's.
+    pub resolution: Option<(u32, u32)>,
     /// What to boot: an optical image, or nothing.
     pub boot_image: Option<PathBuf>,
     pub disks: Vec<DiskSpec>,
@@ -101,6 +104,7 @@ impl Default for MachineConfig {
             firmware: Firmware::default(),
             tpm: true,
             secure_boot: false,
+            resolution: None,
             boot_image: None,
             disks: Vec::new(),
             network: Some("beemu0".into()),
@@ -146,6 +150,7 @@ impl MachineConfig {
         }
         c.tpm = var("BEEMU_TPM").is_none_or(|v| v != "off" && v != "0");
         c.secure_boot = var("BEEMU_SECUREBOOT").is_some_and(|v| v == "on" || v == "1");
+        c.resolution = var("BEEMU_RESOLUTION").and_then(|v| parse_resolution(&v));
         if var("BEEMU_NETWORK").is_some_and(|v| v == "none") {
             c.network = None;
         }
@@ -204,6 +209,8 @@ impl MachineConfig {
                 },
                 "--tpm" => self.tpm = it.next().as_deref() != Some("off"),
                 "--secure-boot" => self.secure_boot = it.next().as_deref() == Some("on"),
+                // `WxH`, or `host` for the host's monitor's.
+                "--resolution" => self.resolution = it.next().and_then(|v| parse_resolution(&v)),
                 "--no-network" => self.network = None,
                 "--network" => self.network = it.next(),
                 // `--disk path[:size][:bus]`, so a whole disk is one argument
@@ -293,6 +300,10 @@ impl MachineConfig {
         );
         put("BEEMU_TPM", if self.tpm { "on" } else { "off" });
         put("BEEMU_SECUREBOOT", if self.secure_boot { "on" } else { "off" });
+        match self.resolution {
+            Some((w, h)) => put("BEEMU_RESOLUTION", format!("{w}x{h}")),
+            None => std::env::remove_var("BEEMU_RESOLUTION"),
+        }
         flag("BEEMU_HEADLESS", !self.display);
         match &self.network {
             None => put("BEEMU_NETWORK", "none"),
@@ -338,6 +349,12 @@ impl MachineConfig {
 /// way.
 pub const DEFAULT_DISK_GIB: u64 = 16;
 
+
+/// `1920x1080`; anything else (`host`, say) is the host monitor's.
+pub fn parse_resolution(s: &str) -> Option<(u32, u32)> {
+    let (w, h) = s.trim().split_once('x')?;
+    Some((w.parse().ok()?, h.parse().ok()?)).filter(|&(w, h)| w > 0 && h > 0)
+}
 
 /// `path`, `path:size`, or `path:size:ro`.
 fn parse_disk(spec: &str, bus: DiskBus) -> DiskSpec {

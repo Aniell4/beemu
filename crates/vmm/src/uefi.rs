@@ -29,6 +29,40 @@ pub struct Machine {
     pub debug: bool,
     /// Secure Boot switched on in the firmware's settings.
     pub secure_boot: bool,
+    /// The attached monitor's preferred mode, which the firmware starts the
+    /// display in. See `monitor_mode`.
+    pub monitor: Option<(u32, u32)>,
+}
+
+/// The monitor this machine's display is attached to: its preferred mode.
+///
+/// `BEEMU_RESOLUTION=WxH` says what it is. Otherwise it is the host's own
+/// monitor — the machine is shown on it, and its board already comes from
+/// the host — as the first connected display reports its preferred mode in
+/// `/sys/class/drm`. A host with none (a server, or a session without a
+/// display) gives none, and the firmware keeps its default.
+pub fn monitor_mode() -> Option<(u32, u32)> {
+    if let Ok(v) = std::env::var("BEEMU_RESOLUTION") {
+        return parse_mode(&v);
+    }
+    let mut connectors: Vec<_> = std::fs::read_dir("/sys/class/drm").ok()?.flatten().map(|e| e.path()).collect();
+    connectors.sort();
+    connectors.iter().find_map(|c| {
+        let status = std::fs::read_to_string(c.join("status")).ok()?;
+        if status.trim() != "connected" {
+            return None;
+        }
+        // The first mode listed is the one the monitor prefers.
+        parse_mode(std::fs::read_to_string(c.join("modes")).ok()?.lines().next()?)
+    })
+}
+
+/// `1920x1080`, as the kernel and a person both write it.
+pub fn parse_mode(s: &str) -> Option<(u32, u32)> {
+    let (w, h) = s.trim().split_once('x')?;
+    // The kernel sometimes appends an "i" for interlaced.
+    let h = h.trim_end_matches(|c: char| !c.is_ascii_digit());
+    Some((w.parse().ok()?, h.parse().ok()?)).filter(|&(w, h)| w > 0 && h > 0)
 }
 
 pub fn handoff(m: &Machine) -> Handoff {
@@ -40,6 +74,10 @@ pub fn handoff(m: &Machine) -> Handoff {
     h.smbios = m.smbios;
     h.tables = m.tables;
     h.cpus = m.cpus;
+    if let Some((w, hh)) = m.monitor {
+        h.display_width = w;
+        h.display_height = hh;
+    }
     h.debug = if m.debug { DEBUG_SERIAL } else { 0 } | if m.secure_boot { SECURE_BOOT } else { 0 };
     let mut map: Vec<MapEntry> = crate::firmware::memory_map(m.ram_bytes)
         .iter()
@@ -156,7 +194,15 @@ mod tests {
             cpus: 4,
             debug: false,
             secure_boot: false,
+            monitor: Some((1920, 1080)),
         });
+        // The monitor's mode, where the firmware reads it.
+        let b = h.to_bytes();
+        let at = 8 + 5 * 8 + 4 * 4 + MAP_MAX * 24;
+        assert_eq!(&b[at..at + 8], &[0x80, 0x07, 0, 0, 0x38, 0x04, 0, 0]);
+        assert_eq!(parse_mode("1920x1080"), Some((1920, 1080)));
+        assert_eq!(parse_mode("1920x1080i\n"), Some((1920, 1080)));
+        assert_eq!(parse_mode("wide"), None);
         let part = flash(&h, None, None, Some(&encode_keys(&[("PK", b"key")])));
         // The keys where the firmware enrolls them from.
         let at = KEYS_OFFSET as usize;

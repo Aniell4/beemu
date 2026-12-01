@@ -303,7 +303,21 @@ impl Display {
             // The window takes the mode's size, unless it is filling the
             // screen; the picture is fitted to whatever the window is.
             if !self.fullscreen {
-                let _ = self.canvas.window_mut().set_size(w, h);
+                // As large as the mode, unless that does not fit the screen
+                // the window is on — a guest at the monitor's own resolution
+                // is exactly the size of the screen, and a window that size
+                // runs under the panel and off the edge. Then the largest
+                // that fits, shape kept; full screen shows it pixel for pixel.
+                let (mut ww, mut wh) = (w, h);
+                let win = self.canvas.window();
+                if let Ok(b) = win.display_index().and_then(|i| win.subsystem().display_usable_bounds(i)) {
+                    // Room for the window's own frame and title.
+                    let (bw, bh) = (b.width().saturating_sub(16), b.height().saturating_sub(48));
+                    let scale = (bw as f64 / w as f64).min(bh as f64 / h as f64).min(1.0);
+                    ww = (w as f64 * scale) as u32;
+                    wh = (h as f64 * scale) as u32;
+                }
+                let _ = self.canvas.window_mut().set_size(ww.max(1), wh.max(1));
             }
             self.gfx = Some((w, h, tex));
             self.gfx_buf = vec![0; (w as usize) * (h as usize) * BPP];
