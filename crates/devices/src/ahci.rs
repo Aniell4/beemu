@@ -97,6 +97,8 @@ const CMD_LIST_RUNNING: u32 = 1 << 15;
 /// `PxIS` / `PxIE`: the only cause raised here is "a register FIS arrived",
 /// which is what completing a command produces.
 const INT_D2H_REGISTER_FIS: u32 = 1 << 0;
+/// "A Set Device Bits FIS arrived": queued commands have finished.
+const INT_SET_DEVICE_BITS: u32 = 1 << 3;
 /// "The drive reported an error." An optical drive's driver is told about a
 /// refused command through this and no other way: it does not look at the
 /// status the command left behind unless this says there is something to
@@ -166,6 +168,11 @@ const COMMAND_SLOTS: u32 = 32;
 /// ATA commands this controller answers.
 const ATA_READ_DMA_EXT: u8 = 0x25;
 const ATA_WRITE_DMA_EXT: u8 = 0x35;
+/// Native command queueing: up to thirty-two reads and writes outstanding at
+/// once, each tagged with its slot, completed by a Set Device Bits FIS that
+/// names every tag it finishes.
+const ATA_READ_FPDMA_QUEUED: u8 = 0x60;
+const ATA_WRITE_FPDMA_QUEUED: u8 = 0x61;
 const ATA_READ_DMA: u8 = 0xC8;
 const ATA_WRITE_DMA: u8 = 0xCA;
 const ATA_IDENTIFY: u8 = 0xEC;
@@ -362,27 +369,60 @@ impl Ahci {
         if p.cmd & CMD_START == 0 || p.clb == 0 {
             return;
         }
+        // Which slots finished as queued commands, and whether any finished
+        // the ordinary way: they are reported differently.
+        let mut queued_done = 0u32;
+        let mut plain_done = false;
         for slot in 0..COMMAND_SLOTS {
             if self.ports[port].ci & (1 << slot) == 0 {
                 continue;
             }
-            if self.ports[port].optical.is_some() {
-                if !self.run_packet_slot(bus, port, slot) {
-                    // A refused command stops the port with the slot still
-                    // issued, which is how the driver finds out which
-                    // command it was. Nothing further runs until the driver
-                    // has stopped the port and started it again.
-                    self.ports[port].is |= INT_TASK_FILE_ERROR;
-                    break;
-                }
-            } else {
-                self.run_slot(bus, port, slot);
+            if self.ports[port].optical.is_none() && self.run_slot(bus, port, slot) {
+                queued_done |= 1 << slot;
+                self.ports[port].ci &= !(1 << slot);
+                continue;
+            }
+            // An ordinary command, already run above if this is a disk.
+            plain_done = true;
+            if self.ports[port].optical.is_some() && !self.run_packet_slot(bus, port, slot) {
+                // A refused command stops the port with the slot still
+                // issued, which is how the driver finds out which command it
+                // was. Nothing further runs until the driver has stopped the
+                // port and started it again.
+                self.ports[port].is |= INT_TASK_FILE_ERROR;
+                break;
             }
             // Clearing the bit is how the controller says the slot is free
             // again; a driver polls exactly this to know its command finished.
             self.ports[port].ci &= !(1 << slot);
         }
-        self.complete(bus, port);
+        if queued_done != 0 {
+            self.complete_queued(bus, port, queued_done);
+        }
+        if plain_done || queued_done == 0 {
+            self.complete(bus, port);
+        }
+    }
+
+    /// Say queued commands finished: a Set Device Bits FIS naming their
+    /// tags, which the controller also clears from `PxSACT`, and one
+    /// interrupt for all of them. That one interrupt for a batch, rather than
+    /// one per command, is most of what queueing is for.
+    fn complete_queued(&mut self, bus: &mut dyn Bus, port: usize, tags: u32) {
+        let p = &mut self.ports[port];
+        p.sact &= !tags;
+        if p.fb != 0 && p.cmd & CMD_FIS_RECEIVE_ENABLE != 0 {
+            // The received-FIS area keeps a Set Device Bits FIS at 0x58.
+            let at = p.fb + 0x58;
+            bus.write8(at, 0xA1);
+            bus.write8(at + 1, 0x40); // interrupt
+            bus.write8(at + 2, (p.tfd as u8) & 0x77); // status, low and high
+            bus.write8(at + 3, (p.tfd >> 8) as u8); // error
+            bus.write32(at + 4, tags); // the tags now done
+        }
+        p.is |= INT_SET_DEVICE_BITS;
+        self.is |= 1 << port;
+        self.update_irq();
     }
 
     /// Execute one command slot on a port with an optical drive. Returns
@@ -438,14 +478,15 @@ impl Ahci {
         }
     }
 
-    /// Execute one command slot.
-    fn run_slot(&mut self, bus: &mut dyn Bus, port: usize, slot: u32) {
+    /// Execute one command slot. Returns whether it was a queued command
+    /// that succeeded, which is finished differently from the others.
+    fn run_slot(&mut self, bus: &mut dyn Bus, port: usize, slot: u32) -> bool {
         let header = self.ports[port].clb + u64::from(slot) * 32;
         let dw0 = bus.read32(header);
         let prdt_len = (dw0 >> 16) as usize;
         let table = u64::from(bus.read32(header + 8)) | (u64::from(bus.read32(header + 12)) << 32);
         if table == 0 {
-            return;
+            return false;
         }
 
         // The command FIS sits at the front of the table. Byte 2 is the ATA
@@ -465,10 +506,12 @@ impl Ahci {
         // the driver retries, and is refused again, for ever. Windows
         // formatting a volume issues exactly these, and sat rewriting the
         // same four blocks until it was killed.
-        let wide = matches!(
-            command,
-            ATA_READ_DMA_EXT | ATA_WRITE_DMA_EXT | ATA_VERIFY_EXT
-        );
+        let queued = matches!(command, ATA_READ_FPDMA_QUEUED | ATA_WRITE_FPDMA_QUEUED);
+        let wide = queued
+            || matches!(
+                command,
+                ATA_READ_DMA_EXT | ATA_WRITE_DMA_EXT | ATA_VERIFY_EXT
+            );
         let lba = if wide {
             u64::from(bus.read8(table + 4))
                 | (u64::from(bus.read8(table + 5)) << 8)
@@ -482,7 +525,14 @@ impl Ahci {
                 | (u64::from(bus.read8(table + 6)) << 16)
                 | (u64::from(bus.read8(table + 7) & 0x0F) << 24)
         };
-        let count = if wide {
+        let count = if queued {
+            // A queued command's count is in the features registers; its
+            // count register holds the tag instead.
+            match u64::from(bus.read8(table + 3)) | (u64::from(bus.read8(table + 11)) << 8) {
+                0 => 65536,
+                n => n,
+            }
+        } else if wide {
             match u64::from(bus.read8(table + 12)) | (u64::from(bus.read8(table + 13)) << 8) {
                 0 => 65536,
                 n => n,
@@ -511,37 +561,37 @@ impl Ahci {
                 let id = self.identify(port);
                 self.scatter(bus, prdt, prdt_len, &id)
             }
-            ATA_READ_DMA | ATA_READ_DMA_EXT => {
+            ATA_READ_DMA | ATA_READ_DMA_EXT | ATA_READ_FPDMA_QUEUED => {
                 let len = (count as usize).saturating_mul(SECTOR as usize);
                 if len > MAX_TRANSFER {
                     self.fail(port);
-                    return;
+                    return false;
                 }
                 let mut buf = vec![0u8; len];
                 let Some(disk) = self.ports[port].disk.as_mut() else {
                     self.fail(port);
-                    return;
+                    return false;
                 };
                 if disk.read(lba, &mut buf).is_err() {
                     self.fail(port);
-                    return;
+                    return false;
                 }
                 self.scatter(bus, prdt, prdt_len, &buf)
             }
-            ATA_WRITE_DMA | ATA_WRITE_DMA_EXT => {
+            ATA_WRITE_DMA | ATA_WRITE_DMA_EXT | ATA_WRITE_FPDMA_QUEUED => {
                 let len = (count as usize).saturating_mul(SECTOR as usize);
                 if len > MAX_TRANSFER {
                     self.fail(port);
-                    return;
+                    return false;
                 }
                 let data = self.gather(bus, prdt, prdt_len, len);
                 let Some(disk) = self.ports[port].disk.as_mut() else {
                     self.fail(port);
-                    return;
+                    return false;
                 };
                 if disk.write(lba, &data).is_err() {
                     self.fail(port);
-                    return;
+                    return false;
                 }
                 data.len()
             }
@@ -559,7 +609,7 @@ impl Ahci {
             ATA_SET_FEATURES | ATA_VERIFY_EXT => 0,
             _ => {
                 self.fail(port);
-                return;
+                return false;
             }
         };
 
@@ -567,6 +617,7 @@ impl Ahci {
         // driver checks to see it got everything it asked for.
         bus.write32(header + 4, bytes as u32);
         self.ports[port].tfd = ATA_READY;
+        queued
     }
 
     fn fail(&mut self, port: usize) {
@@ -651,6 +702,11 @@ impl Ahci {
         w[63] = 0x0007; // multiword DMA modes
         w[64] = 0x0003; // PIO modes 3 and 4
         w[75] = 31; // queue depth, one less than the slots
+        // Serial ATA capabilities: native command queueing (bit 8), at
+        // 1.5, 3 and 6 Gb/s. Without it Windows sends one command, waits for
+        // its interrupt and only then sends the next — a doorbell, an
+        // interrupt and a round of register reads for every four kilobytes.
+        w[76] = 0x010E;
         w[80] = 0x01F0; // ATA-4 through ATA-8
         w[82] = 0x0040; // write cache
         w[83] = 0x5400; // 48-bit addressing supported, flush cache ext
@@ -706,7 +762,10 @@ impl Ahci {
             && self
                 .ports
                 .iter()
-                .any(|p| p.is & p.ie & (INT_D2H_REGISTER_FIS | INT_TASK_FILE_ERROR) != 0);
+                .any(|p| {
+                    p.is & p.ie & (INT_D2H_REGISTER_FIS | INT_SET_DEVICE_BITS | INT_TASK_FILE_ERROR)
+                        != 0
+                });
         if let Some(pic) = &self.pic {
             pic.borrow_mut().set_line(self.irq, asserted);
         }
@@ -847,13 +906,14 @@ impl Mmio for Ahci {
             self.port_read(port, (offset - PORT_BASE) % PORT_STRIDE)
         } else {
             match offset {
-                // Slots, ports, 64-bit addressing, and native queueing left
-                // off: a driver that sees it advertised will use it, and
-                // this does not implement it.
+                // Slots, ports, 64-bit addressing, and native command
+                // queueing — every SATA controller of this decade has it,
+                // and a driver that sees it batches its commands.
                 REG_CAP => {
                     (COMMAND_SLOTS - 1) << 8
                         | (self.ports.len().saturating_sub(1) as u32)
                         | (1 << 31) // 64-bit addressing
+                        | (1 << 30) // native command queueing
                         | (1 << 18) // AHCI mode only
                         | (0x3 << 20) // generation 3 speed
                 }
@@ -1054,6 +1114,54 @@ mod tests {
     }
 
     /// Set a port up the way a driver does, and issue one command.
+    /// Native command queueing, as a driver uses it: advertised by the
+    /// controller and the drive, two commands set active and issued with one
+    /// doorbell, and both finished by one Set Device Bits FIS that names
+    /// their tags, with the tags cleared from PxSACT and one interrupt.
+    #[test]
+    fn queued_commands_finish_together_and_say_which() {
+        let mut bus = PhysBus::new(1 << 20);
+        let mut c = controller();
+        assert_ne!(c.mmio_read(REG_CAP, 4) & (1 << 30), 0, "the controller queues");
+        let id = c.identify(0);
+        assert_ne!(u16::from_le_bytes([id[152], id[153]]) & (1 << 8), 0, "and so does the drive");
+
+        c.mmio_write(REG_GHC, 4, u64::from(GHC_AHCI_ENABLE | GHC_INTERRUPT_ENABLE));
+        c.mmio_write(port0(P_CLB), 4, 0x10000);
+        c.mmio_write(port0(P_FB), 4, 0x20000);
+        c.mmio_write(port0(P_IE), 4, u64::from(INT_SET_DEVICE_BITS));
+        c.mmio_write(port0(P_CMD), 4, u64::from(CMD_START | CMD_FIS_RECEIVE_ENABLE));
+        // Slot 3 writes sector 40 from 0x50000; slot 5 reads it to 0x60000.
+        for (slot, command, buf, table) in [
+            (3u64, ATA_WRITE_FPDMA_QUEUED, 0x50000u32, 0x30000u64),
+            (5, ATA_READ_FPDMA_QUEUED, 0x60000, 0x31000),
+        ] {
+            bus.write32(0x10000 + slot * 32, 1 << 16);
+            bus.write32(0x10008 + slot * 32, table as u32);
+            bus.write8(table, 0x27);
+            bus.write8(table + 1, 0x80);
+            bus.write8(table + 2, command);
+            bus.write8(table + 3, 1); // one sector, in the features field
+            bus.write8(table + 4, 40);
+            bus.write8(table + 12, (slot as u8) << 3); // the tag
+            bus.write32(table + 0x80, buf);
+            bus.write32(table + 0x8C, 511);
+        }
+        bus.write_bytes(0x50000, &[0xC3; 512]);
+        c.mmio_write(port0(P_SACT), 4, (1 << 3) | (1 << 5));
+        c.mmio_write(port0(P_CI), 4, (1 << 3) | (1 << 5));
+        c.service(&mut bus);
+
+        let mut back = [0u8; 512];
+        bus.read_bytes(0x60000, &mut back);
+        assert_eq!(back, [0xC3; 512], "written, then read back, in slot order");
+        assert_eq!(c.mmio_read(port0(P_CI), 4), 0);
+        assert_eq!(c.mmio_read(port0(P_SACT), 4), 0, "both tags finished");
+        assert_eq!(bus.read8(0x20058), 0xA1, "a Set Device Bits FIS");
+        assert_eq!(bus.read32(0x2005C), (1 << 3) | (1 << 5), "naming both tags");
+        assert_eq!(c.mmio_read(port0(P_IS), 4) as u32, INT_SET_DEVICE_BITS, "one cause, not a register FIS");
+    }
+
     fn issue(bus: &mut PhysBus, c: &mut Ahci, command: u8, lba: u64, count: u16, buf: u64, len: u32) {
         c.mmio_write(REG_GHC, 4, u64::from(GHC_AHCI_ENABLE | GHC_INTERRUPT_ENABLE));
         c.mmio_write(port0(P_CLB), 4, 0x10000);
