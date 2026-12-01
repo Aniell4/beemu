@@ -147,8 +147,15 @@ const TXD_STA_DD: u8 = 1 << 0; // descriptor done
 const RXD_STAT_DD: u8 = 1 << 0; // the card has written this one
 const RXD_STAT_EOP: u8 = 1 << 1; // and it is the end of the frame
 
-/// The largest frame that will be moved in one piece.
-const FRAME_MAX: usize = 16 * 1024;
+/// The most a driver may hand over as one frame: a segmentation offload's
+/// header and payload, which the card cuts into frames that fit the wire.
+/// Sixteen kilobytes truncated Windows' 64 KB sends; the rest was dropped.
+const FRAME_MAX: usize = 256 * 1024;
+
+/// A context or data descriptor's command bits for segmentation offload.
+const TXD_CMD_TSE: u8 = 1 << 2; // cut the frame into segments
+const TUCMD_IP: u8 = 1 << 1; // the network header is IPv4 (else IPv6)
+const TUCMD_TCP: u8 = 1 << 0; // the transport is TCP (else UDP)
 
 /// `MDIC` is how the driver talks to the PHY: it writes a request naming a
 /// register and an operation, then polls until the ready bit appears with the
@@ -225,10 +232,12 @@ pub struct E1000 {
     rdlen: u32,
     rdh: u32,
     rdt: u32,
-    tdba: u64,
-    tdlen: u32,
-    tdh: u32,
-    tdt: u32,
+    /// The two transmit queues. The 82574L has two, and Windows' driver
+    /// sets both up and sends on both. With only the first drained, what it
+    /// put on the second went nowhere: system services reached the network
+    /// and ping, PowerShell and the browser did not, with nothing on the wire
+    /// to say why.
+    tx: [TxQueue; 2],
 
     /// The address this card answers to.
     mac: [u8; 6],
@@ -241,17 +250,9 @@ pub struct E1000 {
     irq: u8,
     pic: Option<std::rc::Rc<std::cell::RefCell<crate::pic::Pic>>>,
 
-    /// Frames sent and received, for diagnostics.
-    /// The offload the last context descriptor set up: where each checksum is
-    /// computed from, where it is written, and where it stops. Held on the
-    /// card because that is where the driver leaves it — one context
-    /// descriptor governs the data descriptors that follow it.
-    ipcss: u8,
-    ipcso: u8,
-    ipcse: u16,
-    tucss: u8,
-    tucso: u8,
-    tucse: u16,
+    /// Registers the driver has written that the card does not model, so
+    /// each is reported once.
+    unmodelled: Vec<u64>,
     pub tx_frames: u64,
     /// Frames the card accepted and then could not put on the wire.
     pub tx_dropped: u64,
@@ -392,20 +393,12 @@ impl E1000 {
             rdlen: 0,
             rdh: 0,
             rdt: 0,
-            tdba: 0,
-            tdlen: 0,
-            tdh: 0,
-            tdt: 0,
+            tx: Default::default(),
             mac,
             tap,
             irq: 11,
             pic: None,
-            ipcss: 0,
-            ipcso: 0,
-            ipcse: 0,
-            tucss: 0,
-            tucso: 0,
-            tucse: 0,
+            unmodelled: Vec::new(),
             tx_frames: 0,
             tx_dropped: 0,
             rx_frames: 0,
@@ -436,9 +429,11 @@ impl E1000 {
     /// The state of both rings, which is what says whether a driver has set
     /// the card up and where a frame is stuck.
     pub fn ring_state(&self) -> String {
+        let [q0, q1] = &self.tx;
         format!(
-            "tctl={:#x} tdba={:#x} tdlen={} tdh={} tdt={} | rctl={:#x} rdba={:#x} rdlen={} rdh={} rdt={}",
-            self.tctl, self.tdba, self.tdlen, self.tdh, self.tdt,
+            "tctl={:#x} tdba={:#x} tdlen={} tdh={} tdt={} | q1 tdba={:#x} tdlen={} tdh={} tdt={} | rctl={:#x} rdba={:#x} rdlen={} rdh={} rdt={}",
+            self.tctl, q0.base, q0.len, q0.head, q0.tail,
+            q1.base, q1.len, q1.head, q1.tail,
             self.rctl, self.rdba, self.rdlen, self.rdh, self.rdt,
         )
     }
@@ -483,10 +478,21 @@ impl E1000 {
     /// Called when the tail register moves, which is the driver saying "there
     /// is work". Descriptors and buffers are read from guest memory directly.
     fn transmit(&mut self, bus: &mut dyn Bus) {
-        if self.tctl & TCTL_EN == 0 || self.tdlen == 0 {
+        if self.tctl & TCTL_EN == 0 {
             return;
         }
-        let count = self.tdlen / 16; // sixteen bytes per descriptor
+        for q in 0..self.tx.len() {
+            // Taken out while it is worked on, so that sending — which needs
+            // the card — can go on beside it.
+            let mut ring = std::mem::take(&mut self.tx[q]);
+            self.transmit_queue(bus, &mut ring);
+            self.tx[q] = ring;
+        }
+    }
+
+    /// Everything queued on one transmit queue.
+    fn transmit_queue(&mut self, bus: &mut dyn Bus, q: &mut TxQueue) {
+        let count = q.len / 16; // sixteen bytes per descriptor
         if count == 0 {
             return;
         }
@@ -502,11 +508,13 @@ impl E1000 {
         // interrupts a second on an idle card, and the guest spends its time
         // in the handler rather than on the frames it has already been given.
         let mut completed = false;
-        // Which checksums the descriptors of the frame in hand have asked for.
+        // Which checksums the descriptors of the frame in hand have asked for,
+        // and whether they asked for it to be cut into segments.
         let mut wanted = 0u8;
-        while self.tdh != self.tdt && guard < count * 2 {
+        let mut segmented = false;
+        while q.head != q.tail && guard < count * 2 {
             guard += 1;
-            let at = self.tdba + (self.tdh as u64) * 16;
+            let at = q.base + (q.head as u64) * 16;
             let upper = bus.read32(at + 8);
             let cmd = bus.read8(at + 11);
 
@@ -518,12 +526,15 @@ impl E1000 {
             // what reaches the wire is not what the guest sent.
             let extended = cmd & TXD_CMD_DEXT != 0;
             if extended && (upper >> 20) & 0xF == DTYP_CONTEXT {
-                self.ipcss = bus.read8(at);
-                self.ipcso = bus.read8(at + 1);
-                self.ipcse = bus.read16(at + 2);
-                self.tucss = bus.read8(at + 4);
-                self.tucso = bus.read8(at + 5);
-                self.tucse = bus.read16(at + 6);
+                q.ipcss = bus.read8(at);
+                q.ipcso = bus.read8(at + 1);
+                q.ipcse = bus.read16(at + 2);
+                q.tucss = bus.read8(at + 4);
+                q.tucso = bus.read8(at + 5);
+                q.tucse = bus.read16(at + 6);
+                q.tucmd = cmd;
+                q.hdrlen = bus.read8(at + 13);
+                q.mss = bus.read16(at + 14);
             } else {
                 // Legacy keeps its length in the low sixteen bits with the
                 // checksum offset above it; extended widens it to twenty.
@@ -534,6 +545,7 @@ impl E1000 {
                 };
                 if extended {
                     wanted |= bus.read8(at + 13);
+                    segmented |= cmd & TXD_CMD_TSE != 0;
                 }
                 let addr = read64(bus, at);
                 if len > 0 && frame.len() + len <= FRAME_MAX {
@@ -551,33 +563,33 @@ impl E1000 {
                     // right. Every peer drops them silently — which looks
                     // exactly like a network that carries pings and nothing
                     // else, because the kernel computes ICMP checksums itself.
-                    if wanted & TXD_POPTS_TXSM != 0 {
-                        insert_checksum(&mut frame, self.tucss, self.tucso, self.tucse);
-                    }
-                    if wanted & TXD_POPTS_IXSM != 0 {
-                        insert_checksum(&mut frame, self.ipcss, self.ipcso, self.ipcse);
-                    }
-                    if let Some(tap) = &self.tap {
-                        // A write that fails means the frame is gone and the
-                        // guest will never hear about it — the card reports
-                        // the descriptor done either way. Discarding the error
-                        // silently makes that indistinguishable from a network
-                        // that simply has nobody on it, so it is counted and
-                        // the first one is named.
-                        if let Err(e) = tap.send(&frame) {
-                            self.tx_dropped += 1;
-                            if self.tx_dropped == 1 {
-                                eprintln!("beemu: nic: cannot write to the wire: {e}");
-                            }
+                    let tso = Tso {
+                        ipcss: q.ipcss,
+                        ipcso: q.ipcso,
+                        tucss: q.tucss,
+                        tucso: q.tucso,
+                        hdrlen: q.hdrlen,
+                        mss: q.mss,
+                        ipv4: q.tucmd & TUCMD_IP != 0,
+                        tcp: q.tucmd & TUCMD_TCP != 0,
+                    };
+                    let pieces = if segmented && q.tucmd & TXD_CMD_TSE != 0 {
+                        tso.segment(&frame)
+                    } else {
+                        vec![std::mem::take(&mut frame)]
+                    };
+                    for mut piece in pieces {
+                        if wanted & TXD_POPTS_TXSM != 0 {
+                            insert_checksum(&mut piece, q.tucss, q.tucso, q.tucse);
                         }
+                        if wanted & TXD_POPTS_IXSM != 0 {
+                            insert_checksum(&mut piece, q.ipcss, q.ipcso, q.ipcse);
+                        }
+                        self.put_on_wire(&piece);
                     }
-                    self.tx_frames += 1;
-                    Stats::add(&self.stats.gptc, 1);
-                    Stats::add(&self.stats.tpt, 1);
-                    Stats::add64(&self.stats.gotc, frame.len() as u64);
-                    Stats::add64(&self.stats.tot, frame.len() as u64);
                     frame.clear();
                     wanted = 0;
+                    segmented = false;
                 }
             }
 
@@ -586,11 +598,33 @@ impl E1000 {
                 bus.write8(at + 12, TXD_STA_DD);
                 completed = true;
             }
-            self.tdh = (self.tdh + 1) % count;
+            q.head = (q.head + 1) % count;
         }
         if completed {
             self.raise(ICR_TXDW);
         }
+    }
+
+    /// Send one finished frame, and count it.
+    fn put_on_wire(&mut self, frame: &[u8]) {
+        if let Some(tap) = &self.tap {
+            // A write that fails means the frame is gone and the guest will
+            // never hear about it — the card reports the descriptor done
+            // either way. Discarding the error silently makes that
+            // indistinguishable from a network that simply has nobody on it,
+            // so it is counted and the first one is named.
+            if let Err(e) = tap.send(frame) {
+                self.tx_dropped += 1;
+                if self.tx_dropped == 1 {
+                    eprintln!("beemu: nic: cannot write to the wire: {e}");
+                }
+            }
+        }
+        self.tx_frames += 1;
+        Stats::add(&self.stats.gptc, 1);
+        Stats::add(&self.stats.tpt, 1);
+        Stats::add64(&self.stats.gotc, frame.len() as u64);
+        Stats::add64(&self.stats.tot, frame.len() as u64);
     }
 
     /// Offer one frame to the driver. Returns false if there is nowhere to
@@ -741,9 +775,23 @@ impl E1000 {
         self.tctl = 0;
         self.rdh = 0;
         self.rdt = 0;
-        self.tdh = 0;
-        self.tdt = 0;
+        for q in &mut self.tx {
+            q.head = 0;
+            q.tail = 0;
+        }
     }
+}
+
+/// Which transmit queue a register belongs to, and which of its registers it
+/// is (as queue 0's offset): queue 1's block sits 0x100 above queue 0's.
+fn tx_register(offset: u64) -> Option<(usize, u64)> {
+    let q = match offset {
+        0x3800..=0x381F => 0,
+        0x3900..=0x391F => 1,
+        _ => return None,
+    };
+    let reg = REG_TDBAL + (offset & 0xFF);
+    matches!(reg, REG_TDBAL | REG_TDBAH | REG_TDLEN | REG_TDH | REG_TDT).then_some((q, reg))
 }
 
 /// The card's seat on the PCI bus.
@@ -775,6 +823,117 @@ impl PciDevice for E1000Pci {
 /// pseudo-header — leaves it in the checksum field, and hands the rest over.
 /// The card sums the range it was given, that seeded field included, and
 /// writes the one's complement back over it.
+/// One transmit queue: its descriptor ring, and the offload its last context
+/// descriptor set up. Each queue has its own context, as each has its own
+/// stream of descriptors to be governed by one.
+#[derive(Default, Clone)]
+struct TxQueue {
+    base: u64,
+    len: u32,
+    head: u32,
+    tail: u32,
+    /// Where each checksum is computed from, where it goes, where it stops.
+    ipcss: u8,
+    ipcso: u8,
+    ipcse: u16,
+    tucss: u8,
+    tucso: u8,
+    tucse: u16,
+    /// Segmentation: the context's command bits (TSE, IP, TCP), the header's
+    /// length, and the most payload a segment may carry.
+    tucmd: u8,
+    hdrlen: u8,
+    mss: u16,
+}
+
+/// What segmentation offload needs from the context descriptor.
+///
+/// The driver hands the card one frame of up to 64 KB: a header, then the
+/// payload of many packets. The card cuts it, as the 82574L's datasheet
+/// describes (§7.3.6), into frames of the header and at most `mss` bytes of
+/// payload, each with its own lengths, sequence number and checksums.
+///
+/// Windows' in-box driver turns this on ("Large Send Offload"). Passed through
+/// whole, the 6 KB frames it sends were dropped by the host — larger than the
+/// link, and with an IP length of zero, which the driver leaves for the card
+/// — and every connection crawled through retransmissions: pages that never
+/// loaded, on a network where DNS answered and pings came back.
+struct Tso {
+    ipcss: u8,
+    ipcso: u8,
+    tucss: u8,
+    tucso: u8,
+    hdrlen: u8,
+    mss: u16,
+    ipv4: bool,
+    tcp: bool,
+}
+
+impl Tso {
+    /// The frames to send, headers fixed up; the checksums are finished by
+    /// the caller, as for any frame.
+    fn segment(&self, frame: &[u8]) -> Vec<Vec<u8>> {
+        let hdr = self.hdrlen as usize;
+        let mss = self.mss as usize;
+        if hdr == 0 || mss == 0 || frame.len() <= hdr {
+            return vec![frame.to_vec()];
+        }
+        let (ip, tu) = (self.ipcss as usize, self.tucss as usize);
+        if ip + 20 > hdr || tu + if self.tcp { 20 } else { 8 } > hdr {
+            return vec![frame.to_vec()];
+        }
+        let payload = &frame[hdr..];
+        let chunks: Vec<&[u8]> = payload.chunks(mss).collect();
+        let last = chunks.len() - 1;
+        let be16 = |f: &[u8], at: usize| u16::from_be_bytes([f[at], f[at + 1]]);
+        let put16 = |f: &mut [u8], at: usize, v: u16| f[at..at + 2].copy_from_slice(&v.to_be_bytes());
+        let mut out = Vec::with_capacity(chunks.len());
+        let mut offset = 0u32;
+        for (i, chunk) in chunks.into_iter().enumerate() {
+            let mut seg = Vec::with_capacity(hdr + chunk.len());
+            seg.extend_from_slice(&frame[..hdr]);
+            seg.extend_from_slice(chunk);
+            let n = chunk.len();
+            if self.ipv4 {
+                // Total length, a new identification for each, and the header
+                // checksum cleared to be computed afresh.
+                put16(&mut seg, ip + 2, (hdr - ip + n) as u16);
+                let id = be16(&seg, ip + 4).wrapping_add(i as u16);
+                put16(&mut seg, ip + 4, id);
+                put16(&mut seg, self.ipcso as usize, 0);
+            } else {
+                // IPv6: the payload length, past its forty-byte header.
+                put16(&mut seg, ip + 4, (hdr - ip - 40 + n) as u16);
+            }
+            let tlen = (hdr - tu + n) as u32;
+            if self.tcp {
+                let seq = u32::from_be_bytes(seg[tu + 4..tu + 8].try_into().unwrap());
+                seg[tu + 4..tu + 8].copy_from_slice(&seq.wrapping_add(offset).to_be_bytes());
+                // FIN and PSH belong to the end of the data, not to every
+                // piece of it.
+                if i != last {
+                    seg[tu + 13] &= !0x09;
+                }
+            } else {
+                put16(&mut seg, tu + 4, tlen as u16);
+            }
+            // The driver left the pseudo-header's sum without the length,
+            // which differs per segment; the card adds it.
+            let cso = self.tucso as usize;
+            if cso + 2 <= hdr {
+                let mut s = u32::from(be16(&seg, cso)) + tlen;
+                while s > 0xFFFF {
+                    s = (s & 0xFFFF) + (s >> 16);
+                }
+                put16(&mut seg, cso, s as u16);
+            }
+            offset += n as u32;
+            out.push(seg);
+        }
+        out
+    }
+}
+
 fn insert_checksum(frame: &mut [u8], start: u8, at: u8, end: u16) {
     let start = start as usize;
     let at = at as usize;
@@ -975,9 +1134,17 @@ impl Mmio for E1000 {
             REG_RDLEN => self.rdlen,
             REG_RDH => self.rdh,
             REG_RDT => self.rdt,
-            REG_TDLEN => self.tdlen,
-            REG_TDH => self.tdh,
-            REG_TDT => self.tdt,
+            o if tx_register(o).is_some() => {
+                let (q, reg) = tx_register(o).unwrap();
+                let q = &self.tx[q];
+                match reg {
+                    REG_TDBAL => q.base as u32,
+                    REG_TDBAH => (q.base >> 32) as u32,
+                    REG_TDLEN => q.len,
+                    REG_TDH => q.head,
+                    _ => q.tail,
+                }
+            }
             REG_GPRC => Stats::take(&self.stats.gprc),
             REG_BPRC => Stats::take(&self.stats.bprc),
             REG_MPRC => Stats::take(&self.stats.mprc),
@@ -1066,16 +1233,22 @@ impl Mmio for E1000 {
             REG_RDLEN => self.rdlen = v,
             REG_RDH => self.rdh = v,
             REG_RDT => self.rdt = v,
-            REG_TDBAL => self.tdba = (self.tdba & 0xFFFF_FFFF_0000_0000) | v as u64,
-            REG_TDBAH => self.tdba = (self.tdba & 0xFFFF_FFFF) | ((v as u64) << 32),
-            REG_TDLEN => self.tdlen = v,
-            REG_TDH => self.tdh = v,
-            REG_TDT => {
-                // The send itself needs the bus; see `kick`. Ringing the
-                // doorbell says it should happen now rather than whenever the
-                // run loop next comes round.
-                self.tdt = v;
-                DOORBELL.store(true, std::sync::atomic::Ordering::Relaxed);
+            o if tx_register(o).is_some() => {
+                let (q, reg) = tx_register(o).unwrap();
+                let q = &mut self.tx[q];
+                match reg {
+                    REG_TDBAL => q.base = (q.base & 0xFFFF_FFFF_0000_0000) | v as u64,
+                    REG_TDBAH => q.base = (q.base & 0xFFFF_FFFF) | ((v as u64) << 32),
+                    REG_TDLEN => q.len = v,
+                    REG_TDH => q.head = v,
+                    _ => {
+                        // The send itself needs the bus; see `kick`. Ringing
+                        // the doorbell says it should happen now rather than
+                        // whenever the run loop next comes round.
+                        q.tail = v;
+                        DOORBELL.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
             }
             REG_RAL0 => {
                 let b = v.to_le_bytes();
@@ -1085,7 +1258,17 @@ impl Mmio for E1000 {
                 let b = (v as u16).to_le_bytes();
                 self.mac[4..].copy_from_slice(&b);
             }
-            _ => {}
+            // Named once each. A driver that configures something the card
+            // does not model gets no complaint from the card, and the
+            // feature it set up fails somewhere far away — a second queue
+            // the driver fills and nothing drains looks like a network that
+            // works for some programs and not others.
+            other => {
+                if !self.unmodelled.contains(&other) {
+                    self.unmodelled.push(other);
+                    eprintln!("beemu: nic: register {other:#x} written ({v:#x}), not modelled");
+                }
+            }
         }
     }
 }
@@ -1372,8 +1555,101 @@ mod tests {
         c.kick(&mut bus);
 
         assert_eq!(c.tx_frames, 1, "one frame, not two");
-        assert_eq!(c.tucss, 34, "the context was remembered");
-        assert_eq!(c.tucso, 50);
+        assert_eq!(c.tx[0].tucss, 34, "the context was remembered");
+        assert_eq!(c.tx[0].tucso, 50);
+    }
+
+    /// The second transmit queue is drained like the first. Windows' driver
+    /// sends on both; with only the first serviced, ping and PowerShell never
+    /// reached the wire while the system's own services did.
+    #[test]
+    fn the_second_transmit_queue_is_sent_too() {
+        let mut bus = PhysBus::new(1 << 20);
+        let mut c = card();
+        c.mmio_write(REG_TCTL, 4, TCTL_EN as u64);
+        c.mmio_write(0x3900, 4, 0x2000); // TDBAL1
+        c.mmio_write(0x3908, 4, 16 * 8); // TDLEN1
+        bus.write32(0x2000, 0x8000);
+        bus.write32(0x2008, 60);
+        bus.write8(0x200B, TXD_CMD_EOP | TXD_CMD_RS);
+        c.mmio_write(0x3918, 4, 1); // TDT1
+        c.kick(&mut bus);
+        assert_eq!(c.tx_frames, 1, "sent from queue 1");
+        assert_eq!(c.mmio_read(0x3910, 4), 1, "its head followed its tail");
+        assert_eq!(c.mmio_read(REG_TDH, 4), 0, "and queue 0 was not touched");
+        assert_eq!(bus.read8(0x200C) & TXD_STA_DD, TXD_STA_DD, "reported done");
+    }
+
+    /// The one's-complement sum of 16-bit words, folded, not complemented.
+    fn sum16(data: &[u8], mut s: u32) -> u32 {
+        for p in data.chunks(2) {
+            s += u32::from(u16::from_be_bytes([p[0], *p.get(1).unwrap_or(&0)]));
+        }
+        while s > 0xFFFF {
+            s = (s & 0xFFFF) + (s >> 16);
+        }
+        s
+    }
+
+    /// A 64 KB send, as Windows hands it to the card, comes out as frames
+    /// that fit the wire and that a receiver would accept: each with its own
+    /// IP length and identification, the sequence number of its own first
+    /// byte, FIN and PSH only on the last, and checksums that verify.
+    #[test]
+    fn a_segmentation_offload_is_cut_into_valid_frames() {
+        const ETH: usize = 14;
+        const HDR: usize = ETH + 20 + 20;
+        let payload: Vec<u8> = (0..2500u32).map(|i| (i * 7) as u8).collect();
+        let mut f = vec![0u8; HDR];
+        f[12] = 0x08; // IPv4
+        let ip = ETH;
+        f[ip] = 0x45;
+        f[ip + 4..ip + 6].copy_from_slice(&0x1000u16.to_be_bytes()); // id
+        f[ip + 8] = 64;
+        f[ip + 9] = 6; // TCP
+        f[ip + 12..ip + 16].copy_from_slice(&[172, 20, 0, 2]);
+        f[ip + 16..ip + 20].copy_from_slice(&[93, 184, 216, 34]);
+        let tu = ip + 20;
+        f[tu + 4..tu + 8].copy_from_slice(&0xFFFF_FF00u32.to_be_bytes()); // seq, wraps
+        f[tu + 12] = 5 << 4;
+        f[tu + 13] = 0x18 | 0x01; // ACK, PSH, FIN
+        // The driver's pseudo-header sum: addresses and protocol, no length.
+        let pseudo = sum16(&f[ip + 12..ip + 20], 6);
+        f[tu + 16..tu + 18].copy_from_slice(&(pseudo as u16).to_be_bytes());
+        f.extend_from_slice(&payload);
+
+        let tso = Tso {
+            ipcss: ip as u8,
+            ipcso: (ip + 10) as u8,
+            tucss: tu as u8,
+            tucso: (tu + 16) as u8,
+            hdrlen: HDR as u8,
+            mss: 1000,
+            ipv4: true,
+            tcp: true,
+        };
+        let segs = tso.segment(&f);
+        assert_eq!(segs.len(), 3, "2500 bytes at 1000 a segment");
+        let mut seen = Vec::new();
+        for (i, mut s) in segs.into_iter().enumerate() {
+            // What the card does next for every frame: finish the checksums.
+            insert_checksum(&mut s, tu as u8, (tu + 16) as u8, 0);
+            insert_checksum(&mut s, ip as u8, (ip + 10) as u8, (ip + 19) as u16);
+            let n = s.len() - HDR;
+            assert!(s.len() <= 1514, "fits the wire");
+            assert_eq!(u16::from_be_bytes([s[ip + 2], s[ip + 3]]) as usize, 40 + n, "IP length");
+            assert_eq!(u16::from_be_bytes([s[ip + 4], s[ip + 5]]), 0x1000 + i as u16, "IP id");
+            assert_eq!(sum16(&s[ip..ip + 20], 0), 0xFFFF, "IP header checksum verifies");
+            let seq = u32::from_be_bytes(s[tu + 4..tu + 8].try_into().unwrap());
+            assert_eq!(seq, 0xFFFF_FF00u32.wrapping_add(i as u32 * 1000), "sequence number");
+            let flags = s[tu + 13];
+            assert_eq!(flags & 0x09 != 0, i == 2, "FIN and PSH on the last only");
+            // A receiver's check: pseudo-header with length, plus the segment.
+            let check = sum16(&s[tu..], sum16(&s[ip + 12..ip + 20], 6 + (20 + n) as u32));
+            assert_eq!(check, 0xFFFF, "TCP checksum verifies on segment {i}");
+            seen.extend_from_slice(&s[HDR..]);
+        }
+        assert_eq!(seen, payload, "every byte, in order, once");
     }
 
     /// The card finishes the checksum the driver started.
