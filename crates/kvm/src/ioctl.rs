@@ -103,6 +103,15 @@ pub const KVM_MSR_EXIT_REASON_FILTER: u64 = 1 << 2;
 pub const KVM_X86_SET_MSR_FILTER: u64 = iow(0xC6, std::mem::size_of::<KvmMsrFilter>());
 /// A range's bitmap governs reads.
 pub const KVM_MSR_FILTER_READ: u32 = 1 << 0;
+/// And writes.
+pub const KVM_MSR_FILTER_WRITE: u32 = 1 << 1;
+
+/// The register `KVM_XEN_HVM_CONFIG` must be given for hypercalls to be handed
+/// out at all. The kernel takes it only from the range set aside for
+/// hypervisors' own registers; this one is clear of Hyper-V's and KVM's, and
+/// the filter keeps it from the kernel, so it is an unknown register like any
+/// other to the guest.
+pub const XEN_HYPERCALL_MSR: u32 = 0x4000_0F00;
 
 /// Registers taken from the kernel and answered by the machine instead.
 /// `MSR_UNCORE_RATIO_LIMIT` and `MSR_UNCORE_PERF_STATUS`, which the same
@@ -146,6 +155,63 @@ impl Default for KvmMsrFilter {
     }
 }
 
+/// Quirks are KVM behaviours kept for old guests, on unless turned off. The
+/// capability's check answers with the mask of the ones that can be.
+pub const KVM_CAP_DISABLE_QUIRKS2: u64 = 213;
+/// Rewriting a hypercall instruction for the other vendor's (`VMMCALL` on an
+/// Intel processor) into the one this processor has, in the guest's code.
+pub const KVM_X86_QUIRK_FIX_HYPERCALL_INSN: u64 = 1 << 5;
+
+/// Xen support, used here for one thing it brings: hypercalls handed out to
+/// userspace instead of answered in the kernel. Its check answers with the
+/// configuration flags the kernel accepts.
+pub const KVM_CAP_XEN_HVM: u64 = 38;
+pub const KVM_XEN_HVM_CONFIG_INTERCEPT_HCALL: u32 = 1 << 1;
+
+/// The argument of `KVM_XEN_HVM_CONFIG`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KvmXenHvmConfig {
+    pub flags: u32,
+    /// The register whose write installs a hypercall page. Interception is
+    /// only switched on in the kernel while one is named.
+    pub msr: u32,
+    pub blob_addr_32: u64,
+    pub blob_addr_64: u64,
+    pub blob_size_32: u8,
+    pub blob_size_64: u8,
+    pub pad: [u8; 30],
+}
+pub const KVM_XEN_HVM_CONFIG: u64 = iow(0x7A, std::mem::size_of::<KvmXenHvmConfig>());
+const _: () = assert!(std::mem::size_of::<KvmXenHvmConfig>() == 56);
+
+/// The exception, interrupt and NMI state of a processor: what is being
+/// delivered to it, which is how a fault is handed to the guest from here.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct KvmVcpuEvents {
+    pub exception_injected: u8,
+    pub exception_nr: u8,
+    pub exception_has_error_code: u8,
+    pub exception_pending: u8,
+    pub exception_error_code: u32,
+    pub interrupt: [u8; 4],
+    pub nmi: [u8; 4],
+    pub sipi_vector: u32,
+    pub flags: u32,
+    pub smi: [u8; 4],
+    pub triple_fault: [u8; 1],
+    pub reserved: [u8; 26],
+    pub exception_has_payload: u8,
+    pub exception_payload: u64,
+}
+pub const KVM_GET_VCPU_EVENTS: u64 = ior(0x9F, std::mem::size_of::<KvmVcpuEvents>());
+pub const KVM_SET_VCPU_EVENTS: u64 = iow(0xA0, std::mem::size_of::<KvmVcpuEvents>());
+const _: () = assert!(std::mem::size_of::<KvmVcpuEvents>() == 64);
+/// Invalid opcode: the fault a processor outside a hypervisor raises for
+/// `VMCALL` and `VMMCALL`.
+pub const UD_VECTOR: u8 = 6;
+
 /// `kvm_run.exit_reason` values this backend handles.
 pub const KVM_EXIT_UNKNOWN: u32 = 0;
 pub const KVM_EXIT_IO: u32 = 2;
@@ -157,6 +223,9 @@ pub const KVM_EXIT_FAIL_ENTRY: u32 = 9;
 pub const KVM_EXIT_INTERNAL_ERROR: u32 = 17;
 pub const KVM_EXIT_X86_RDMSR: u32 = 29;
 pub const KVM_EXIT_X86_WRMSR: u32 = 30;
+pub const KVM_EXIT_XEN: u32 = 34;
+/// `kvm_run.xen.type` for a hypercall.
+pub const KVM_EXIT_XEN_HCALL: u32 = 1;
 
 pub const KVM_EXIT_IO_IN: u8 = 0;
 pub const KVM_EXIT_IO_OUT: u8 = 1;
@@ -375,6 +444,11 @@ pub mod run {
     pub const MSR_ERROR: usize = 0;
     pub const MSR_INDEX: usize = 12;
     pub const MSR_DATA: usize = 16;
+
+    /// `KVM_EXIT_XEN`, relative to `UNION`: the kind of exit, and for a
+    /// hypercall the privilege level it was made at.
+    pub const XEN_TYPE: usize = 0;
+    pub const XEN_HCALL_CPL: usize = 12;
 }
 
 #[cfg(test)]
@@ -401,6 +475,9 @@ mod tests {
         // the count. Encoding this as read-only had the kernel refuse it.
         assert_eq!(KVM_GET_SUPPORTED_CPUID, 0xC008_AE05);
         assert_eq!(KVM_SET_CPUID2, 0x4008_AE90);
+        assert_eq!(KVM_GET_VCPU_EVENTS, 0x8040_AE9F);
+        assert_eq!(KVM_SET_VCPU_EVENTS, 0x4040_AEA0);
+        assert_eq!(KVM_XEN_HVM_CONFIG, 0x4038_AE7A);
     }
 
     #[test]

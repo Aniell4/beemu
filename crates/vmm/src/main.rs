@@ -3336,6 +3336,11 @@ fn run_on_hardware(
     if let Err(e) = vm.route_unknown_msrs_to_userspace() {
         eprintln!("beemu: kernel will fault unknown MSR reads itself: {e}");
     }
+    // There is no hypervisor to call on real hardware, and asking for one
+    // faults. Answered, the call says what the machine is.
+    if let Err(e) = vm.fault_hypercalls() {
+        eprintln!("beemu: hypercalls will be answered by the kernel: {e}");
+    }
 
     // All of it is memory, including the video window and the ROM area.
     //

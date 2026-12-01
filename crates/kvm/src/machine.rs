@@ -195,6 +195,14 @@ impl Machine {
                     // becomes an exception the guest never expected to handle.
                     self.vcpu.complete_msr(Some(0));
                 }
+                // There is no hypervisor here to call: see
+                // `Vm::fault_hypercalls`.
+                Exit::Hypercall { cpl } => {
+                    if self.trace_mmio {
+                        eprintln!("beemu: VMCALL at CPL {cpl}, refused");
+                    }
+                    self.vcpu.refuse_hypercall()?;
+                }
                 Exit::Hlt => {
                     self.halts += 1;
                     return Ok(Stop::Halted);
@@ -440,6 +448,11 @@ pub mod processors {
                             vcpu.complete_msr(Some(msr_read(index).unwrap_or(0)))
                         }
                         Exit::Wrmsr { .. } => vcpu.complete_msr(Some(0)),
+                        Exit::Hypercall { .. } => {
+                            if let Err(e) = vcpu.refuse_hypercall() {
+                                return stop(format!("could not refuse a hypercall: {e}"), false);
+                            }
+                        }
                         // Halting is the kernel's to wait out when it has the
                         // interrupt controllers, and these two are nothing to
                         // act on: back into the guest.

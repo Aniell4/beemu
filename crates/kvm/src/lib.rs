@@ -517,11 +517,68 @@ impl Vm {
                 bitmap: &DENIED,
             };
         }
+        // The register `fault_hypercalls` has to name, taken back in both
+        // directions: written, the kernel would lay a page of hypercall
+        // stubs into guest memory, which no processor does.
+        filter.ranges[MSRS_ANSWERED_HERE.len()] = KvmMsrFilterRange {
+            flags: KVM_MSR_FILTER_READ | KVM_MSR_FILTER_WRITE,
+            nmsrs: 1,
+            base: XEN_HYPERCALL_MSR,
+            _pad: 0,
+            bitmap: &DENIED,
+        };
         // SAFETY: the request takes a pointer to this structure, whose
         // bitmap pointers outlive the call.
         let _ = unsafe {
             ioctl(self.fd.as_raw_fd(), KVM_X86_SET_MSR_FILTER, &filter as *const _ as u64)
         };
+        Ok(())
+    }
+
+    /// Make `VMCALL` and `VMMCALL` fault, as they do on a processor no
+    /// hypervisor is running under.
+    ///
+    /// Left to itself the kernel answers both. `VMCALL` from an application
+    /// returns an error code in `rax` and carries on; `VMMCALL`, the other
+    /// vendor's, has the kernel rewrite it into `VMCALL` in the guest's own
+    /// code — which for code in a read-only page surfaces as an access
+    /// violation. A program that runs either under an exception handler
+    /// learns it is in a virtual machine, and which one: VMAware reported
+    /// "KVM interception". Here the rewriting is turned off, so `VMMCALL`
+    /// raises the invalid-opcode fault it does natively, and `VMCALL` is
+    /// handed out to be refused the same way ([`Vcpu::refuse_hypercall`]).
+    ///
+    /// Each half is skipped on a kernel without it, and says so.
+    pub fn fault_hypercalls(&self) -> io::Result<()> {
+        // SAFETY: KVM_CHECK_EXTENSION takes the capability number by value.
+        let quirks = unsafe { ioctl(self.fd.as_raw_fd(), KVM_CHECK_EXTENSION, KVM_CAP_DISABLE_QUIRKS2) }?;
+        if quirks as u64 & KVM_X86_QUIRK_FIX_HYPERCALL_INSN == 0 {
+            return Err(io::Error::other("the kernel cannot stop rewriting VMMCALL"));
+        }
+        let cap = KvmEnableCap {
+            cap: KVM_CAP_DISABLE_QUIRKS2 as u32,
+            args: [KVM_X86_QUIRK_FIX_HYPERCALL_INSN, 0, 0, 0],
+            ..KvmEnableCap::default()
+        };
+        // SAFETY: the request takes a pointer to this structure.
+        unsafe { ioctl(self.fd.as_raw_fd(), KVM_ENABLE_CAP, &cap as *const _ as u64)? };
+
+        // SAFETY: as above.
+        let xen = unsafe { ioctl(self.fd.as_raw_fd(), KVM_CHECK_EXTENSION, KVM_CAP_XEN_HVM) }?;
+        if xen as u32 & KVM_XEN_HVM_CONFIG_INTERCEPT_HCALL == 0 {
+            return Err(io::Error::other("the kernel cannot hand VMCALL out"));
+        }
+        let config = KvmXenHvmConfig {
+            flags: KVM_XEN_HVM_CONFIG_INTERCEPT_HCALL,
+            msr: XEN_HYPERCALL_MSR,
+            blob_addr_32: 0,
+            blob_addr_64: 0,
+            blob_size_32: 0,
+            blob_size_64: 0,
+            pad: [0; 30],
+        };
+        // SAFETY: the request takes a pointer to this structure.
+        unsafe { ioctl(self.fd.as_raw_fd(), KVM_XEN_HVM_CONFIG, &config as *const _ as u64)? };
         Ok(())
     }
 
@@ -737,6 +794,11 @@ impl Vcpu {
                 index: self.field(u + run::MSR_INDEX),
                 data: self.field(u + run::MSR_DATA),
             },
+            KVM_EXIT_XEN if self.field::<u32>(u + run::XEN_TYPE) == KVM_EXIT_XEN_HCALL => {
+                Exit::Hypercall {
+                    cpl: self.field(u + run::XEN_HCALL_CPL),
+                }
+            }
             other => Exit::Other(other),
         }
     }
@@ -824,6 +886,45 @@ impl Vcpu {
         Ok(())
     }
 
+    /// Answer the `VMCALL` the last exit reported the way a processor with no
+    /// hypervisor under it does: an invalid-opcode fault at the instruction,
+    /// with every register as it was.
+    ///
+    /// The kernel finishes a handed-out hypercall itself on the next entry —
+    /// it puts a result in `rax` and steps past the instruction — and a fault
+    /// injected before that would be delivered after the step, pointing at
+    /// the next instruction. So the entry is made first with an immediate
+    /// exit, which completes the hypercall without running the guest, and
+    /// then the registers are put back and the fault raised. Any single-step
+    /// trap the step queued is replaced too: an instruction that faults does
+    /// not complete, and is not stepped over.
+    pub fn refuse_hypercall(&mut self) -> io::Result<()> {
+        let before = self.regs()?;
+        self.set_field::<u8>(run::IMMEDIATE_EXIT, 1);
+        // SAFETY: KVM_RUN takes no argument.
+        let entered = unsafe { ioctl(self.fd.as_raw_fd(), KVM_RUN, 0) };
+        self.set_field::<u8>(run::IMMEDIATE_EXIT, 0);
+        match entered {
+            Err(e) if e.raw_os_error() == Some(libc::EINTR) => {}
+            Ok(_) => return Err(io::Error::other("the guest ran past an immediate exit")),
+            Err(e) => return Err(e),
+        }
+        self.set_regs(&before)?;
+        let mut events = KvmVcpuEvents::default();
+        // SAFETY: the request writes into this structure.
+        unsafe { ioctl(self.fd.as_raw_fd(), KVM_GET_VCPU_EVENTS, &mut events as *mut _ as u64)? };
+        events.exception_injected = 1;
+        events.exception_pending = 0;
+        events.exception_nr = UD_VECTOR;
+        events.exception_has_error_code = 0;
+        events.exception_error_code = 0;
+        events.exception_has_payload = 0;
+        events.exception_payload = 0;
+        // SAFETY: the request reads from this structure.
+        unsafe { ioctl(self.fd.as_raw_fd(), KVM_SET_VCPU_EVENTS, &events as *const _ as u64)? };
+        Ok(())
+    }
+
     pub fn regs(&self) -> io::Result<KvmRegs> {
         let mut r = KvmRegs::default();
         // SAFETY: the request writes into this structure.
@@ -883,6 +984,9 @@ pub enum Exit {
     Rdmsr { index: u32 },
     /// The same, for a write. The data is what the guest tried to store.
     Wrmsr { index: u32, data: u64 },
+    /// The guest ran `VMCALL`, at privilege level `cpl`. Answer with
+    /// [`Vcpu::refuse_hypercall`] before re-entering.
+    Hypercall { cpl: u32 },
     /// A signal took the CPU back before the guest stopped for a reason of
     /// its own. Nothing happened; the caller may look around and re-enter.
     Interrupted,

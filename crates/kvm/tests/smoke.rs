@@ -100,6 +100,76 @@ fn a_guest_runs_on_the_real_cpu_and_exits_to_us() {
     assert_eq!(vcpu.run().expect("run"), Exit::Hlt);
 }
 
+/// Run `instruction` at 0x1003 in real mode, with an invalid-opcode handler
+/// that halts, in a VM whose hypercalls fault. Returns the address the fault
+/// said it was raised at, and `rax` and `rip` when the guest halted.
+fn hypercall_outcome(instruction: [u8; 3]) -> Option<(u16, u64, u64)> {
+    let kvm = kvm_or_skip()?;
+    let mut vm = kvm.create_vm().expect("create vm");
+    vm.fault_hypercalls().expect("hypercalls made to fault");
+    let mem = GuestMemory::new(1 << 20).expect("guest memory");
+    // SAFETY: as above.
+    unsafe {
+        vm.set_user_memory_region(0, mem.len() as u64, mem.as_ptr())
+            .expect("map memory");
+    }
+    // SAFETY: the vCPU is not running yet.
+    let m = unsafe { mem.as_mut_slice() };
+    // Vector 6, invalid opcode, at 0:0x2000; the handler only halts.
+    m[0x18..0x1C].copy_from_slice(&[0x00, 0x20, 0x00, 0x00]);
+    m[0x2000] = 0xF4;
+    // mov ax, 0x1234 ; <instruction> ; hlt
+    m[0x1000..0x1003].copy_from_slice(&[0xB8, 0x34, 0x12]);
+    m[0x1003..0x1006].copy_from_slice(&instruction);
+    m[0x1006] = 0xF4;
+
+    let mut vcpu = vm.create_vcpu(0).expect("create vcpu");
+    let mut sregs = vcpu.sregs().expect("get sregs");
+    real_mode_at(&mut sregs);
+    vcpu.set_sregs(&sregs).expect("set sregs");
+    vcpu.set_regs(&KvmRegs {
+        rip: 0x1000,
+        rsp: 0x8000,
+        rflags: 0x2,
+        ..Default::default()
+    })
+    .expect("set regs");
+
+    loop {
+        match vcpu.run().expect("run") {
+            Exit::Hypercall { .. } => vcpu.refuse_hypercall().expect("refuse"),
+            Exit::Hlt => break,
+            other => panic!("expected a fault and a halt, got {other:?}"),
+        }
+    }
+    let regs = vcpu.regs().expect("regs");
+    // A real-mode fault pushes flags, cs and ip: ip is on top.
+    // SAFETY: the vCPU has stopped.
+    let m = unsafe { mem.as_mut_slice() };
+    let ip = u16::from_le_bytes([m[0x7FFA], m[0x7FFB]]);
+    Some((ip, regs.rax, regs.rip))
+}
+
+/// `VMCALL` raises the invalid-opcode fault it raises on a processor with no
+/// hypervisor under it, at the instruction, touching nothing.
+#[test]
+fn vmcall_faults_as_on_bare_metal() {
+    let Some((ip, rax, rip)) = hypercall_outcome([0x0F, 0x01, 0xC1]) else { return };
+    assert_eq!(rip, 0x2001, "the handler ran");
+    assert_eq!(ip, 0x1003, "the fault names the instruction, not the next one");
+    assert_eq!(rax, 0x1234, "no hypercall result written");
+}
+
+/// And `VMMCALL`, the other vendor's, which the kernel would otherwise
+/// rewrite into `VMCALL` in the guest's own code.
+#[test]
+fn vmmcall_faults_and_is_not_rewritten() {
+    let Some((ip, rax, rip)) = hypercall_outcome([0x0F, 0x01, 0xD9]) else { return };
+    assert_eq!(rip, 0x2001, "the handler ran");
+    assert_eq!(ip, 0x1003);
+    assert_eq!(rax, 0x1234);
+}
+
 /// An access outside mapped RAM comes back as MMIO for us to service — which
 /// is how every emulated device will be reached.
 #[test]
