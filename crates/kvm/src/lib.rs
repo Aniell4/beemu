@@ -21,6 +21,7 @@
 
 pub mod ioctl;
 pub mod machine;
+pub mod vfio;
 
 use ioctl::*;
 use std::io;
@@ -183,6 +184,53 @@ pub struct Vm {
     slots: u32,
 }
 
+/// The routing table KVM starts with — lines 0 to 15 to both the PIC and the
+/// IOAPIC pin of the same number, 16 to 23 to the IOAPIC alone — followed by
+/// the given message-signalled routes.
+fn routing_table(msi: &[(u32, u64, u32)]) -> Vec<KvmIrqRoutingEntry> {
+    let mut t = Vec::new();
+    let pin = |gsi: u32, chip: u32, pin: u32| KvmIrqRoutingEntry {
+        gsi,
+        kind: KVM_IRQ_ROUTING_IRQCHIP,
+        u: [chip, pin, 0, 0, 0, 0, 0, 0],
+        ..Default::default()
+    };
+    for gsi in 0..24 {
+        t.push(pin(gsi, KVM_IRQCHIP_IOAPIC, gsi));
+        if gsi < 16 {
+            let chip = if gsi < 8 { KVM_IRQCHIP_PIC_MASTER } else { KVM_IRQCHIP_PIC_SLAVE };
+            t.push(pin(gsi, chip, gsi % 8));
+        }
+    }
+    for &(gsi, address, data) in msi {
+        t.push(KvmIrqRoutingEntry {
+            gsi,
+            kind: KVM_IRQ_ROUTING_MSI,
+            u: [address as u32, (address >> 32) as u32, data, 0, 0, 0, 0, 0],
+            ..Default::default()
+        });
+    }
+    t
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    /// The default routes are KVM's own, so routing an MSI changes nothing
+    /// about the legacy lines.
+    #[test]
+    fn the_table_keeps_every_legacy_line() {
+        let t = routing_table(&[(24, 0xFEE0_0000, 0x41)]);
+        assert_eq!(t.len(), 24 + 16 + 1);
+        let ioapic = |g: u32| t.iter().any(|e| e.gsi == g && e.u[0] == KVM_IRQCHIP_IOAPIC && e.u[1] == g);
+        assert!((0..24).all(ioapic), "every line to its IOAPIC pin");
+        assert!(t.iter().any(|e| e.gsi == 9 && e.u[0] == KVM_IRQCHIP_PIC_SLAVE && e.u[1] == 1));
+        let m = t.last().unwrap();
+        assert_eq!((m.gsi, m.kind, m.u[0], m.u[2]), (24, KVM_IRQ_ROUTING_MSI, 0xFEE0_0000, 0x41));
+    }
+}
+
 /// A handle that can raise interrupt lines on this machine's in-kernel
 /// controller, shareable with the device models that need to.
 ///
@@ -306,6 +354,102 @@ impl Vm {
         };
         self.slots += 1;
         Ok(slot)
+    }
+
+    /// Put host memory at `guest_phys` in a slot of its own, returning the
+    /// slot so it can be moved or removed: a passed-through device's BAR,
+    /// which the guest may place somewhere else.
+    ///
+    /// # Safety
+    /// As for [`Vm::set_user_memory_region`].
+    pub unsafe fn map_device_memory(
+        &mut self,
+        guest_phys: u64,
+        size: u64,
+        host_addr: *mut u8,
+    ) -> io::Result<u32> {
+        // SAFETY: the caller's promise, passed on.
+        unsafe { self.map_region(guest_phys, size, host_addr, 0) }
+    }
+
+    /// Move a slot made by [`Vm::map_device_memory`] to `guest_phys`, or
+    /// remove it with a size of zero.
+    ///
+    /// # Safety
+    /// As for [`Vm::set_user_memory_region`].
+    pub unsafe fn move_slot(
+        &mut self,
+        slot: u32,
+        guest_phys: u64,
+        size: u64,
+        host_addr: *mut u8,
+    ) -> io::Result<()> {
+        // A slot cannot be moved in one step: it is removed (a size of zero),
+        // then made again where it now belongs.
+        let set = |gpa: u64, len: u64| -> io::Result<()> {
+            let region = KvmUserspaceMemoryRegion {
+                slot,
+                flags: 0,
+                guest_phys_addr: gpa,
+                memory_size: len,
+                userspace_addr: host_addr as u64,
+            };
+            // SAFETY: as in `map_region`.
+            unsafe {
+                ioctl(self.fd.as_raw_fd(), KVM_SET_USER_MEMORY_REGION, &region as *const _ as u64)?
+            };
+            Ok(())
+        };
+        set(0, 0)?;
+        if size > 0 {
+            set(guest_phys, size)?;
+        }
+        Ok(())
+    }
+
+    /// Have `fd` raise `gsi` when signalled. With `resample`, the line is
+    /// level-triggered: KVM holds it until the guest acknowledges the
+    /// interrupt, then signals `resample` so the device can raise it again.
+    pub fn irqfd(&self, fd: RawFd, gsi: u32, resample: Option<RawFd>) -> io::Result<()> {
+        let irqfd = KvmIrqfd {
+            fd: fd as u32,
+            gsi,
+            flags: if resample.is_some() { KVM_IRQFD_FLAG_RESAMPLE } else { 0 },
+            resamplefd: resample.unwrap_or(0) as u32,
+            pad: [0; 16],
+        };
+        // SAFETY: the request takes a pointer to this structure.
+        unsafe { ioctl(self.fd.as_raw_fd(), KVM_IRQFD, &irqfd as *const _ as u64)? };
+        Ok(())
+    }
+
+    /// Replace the interrupt routing table with the default one — every
+    /// legacy line to its PIC and IOAPIC pins, as KVM sets it up — plus
+    /// `msi`: GSIs that deliver a message-signalled interrupt, as (gsi,
+    /// address, data).
+    ///
+    /// The whole table is replaced at once, which is why the default routes
+    /// are written out here: leaving them out would disconnect every legacy
+    /// interrupt the moment one MSI was routed.
+    pub fn set_msi_routes(&self, msi: &[(u32, u64, u32)]) -> io::Result<()> {
+        let entries = routing_table(msi);
+        let mut buf = vec![0u8; 8 + entries.len() * std::mem::size_of::<KvmIrqRoutingEntry>()];
+        buf[..4].copy_from_slice(&(entries.len() as u32).to_ne_bytes());
+        for (i, e) in entries.iter().enumerate() {
+            let at = 8 + i * std::mem::size_of::<KvmIrqRoutingEntry>();
+            // SAFETY: a plain-old-data structure copied into a byte buffer
+            // of the right size.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    e as *const _ as *const u8,
+                    std::mem::size_of::<KvmIrqRoutingEntry>(),
+                )
+            };
+            buf[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        // SAFETY: the request takes the header followed by its entries.
+        unsafe { ioctl(self.fd.as_raw_fd(), KVM_SET_GSI_ROUTING, buf.as_ptr() as u64)? };
+        Ok(())
     }
 
     /// Create the in-kernel PIC and IOAPIC.

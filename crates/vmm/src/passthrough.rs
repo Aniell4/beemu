@@ -1,0 +1,453 @@
+//! A real PCI device in the machine: the host's graphics card, through VFIO.
+//!
+//! Not an emulated GPU. The guest gets the card itself — its registers, its
+//! memory, its ROM, its interrupts — and the card's own driver. That is the
+//! only way to give a guest a GPU that is real in every respect: no model of
+//! a modern GPU exists that its vendor's driver would accept, and the work a
+//! GPU does could only run here on the processor, which is what the guest's
+//! software renderer already does.
+//!
+//! # What is done here and what the kernel does
+//!
+//! VFIO already virtualizes the card's configuration space: BAR sizing, the
+//! interrupt line, the MSI capability's registers. So configuration accesses
+//! pass through to it, and what is left here is:
+//!
+//! * **Placing the BARs** where this machine's bridge windows say they are,
+//!   and mapping the card's memory straight into the guest, so its registers
+//!   and video memory cost no exit to reach.
+//! * **The one page that cannot be mapped.** NVIDIA cards mirror their
+//!   configuration space at BAR0 + 0x88000, and the driver writes through the
+//!   mirror — its MSI setup among other things. Mapped straight through, those
+//!   writes reach the real configuration space and bypass VFIO's, and the
+//!   interrupts they set up go nowhere. That page traps, and is answered from
+//!   the virtualized space.
+//! * **Interrupts.** The card's line interrupt arrives on an eventfd that KVM
+//!   turns into the guest's line, held until the guest acknowledges it. When
+//!   the driver switches to MSI, the address and data it wrote become a KVM
+//!   route. Neither touches this process once set up.
+//! * **The ROM**, read through, which the driver posts the card from.
+//!
+//! Setting up routes and memory slots needs the virtual machine, which only
+//! the run loop holds. So the device records what it needs and the loop
+//! applies it — as the network card's doorbell records and the loop sends.
+
+use beemu_kvm::vfio::{self, Device, REGION_BAR0, REGION_CONFIG, REGION_ROM};
+use beemu_mem::{Mmio, Pio};
+use beemu_devices::pci::PciDevice;
+use std::os::fd::{AsRawFd, OwnedFd};
+
+/// Where the card's memory goes: from the bottom of the PCI hole, which
+/// nothing else of this machine uses. Its I/O registers start at `IO_BASE`.
+pub const MEMORY_BASE: u64 = 0xC000_0000;
+pub const IO_BASE: u16 = 0xB000;
+/// The GSI a message-signalled interrupt is routed to: past the IOAPIC's
+/// twenty-four pins.
+const MSI_GSI: u32 = 24;
+/// The NVIDIA configuration-space mirror in BAR0.
+const NVIDIA: u16 = 0x10DE;
+const NV_MIRROR: u64 = 0x88000;
+const NV_MIRROR_LEN: u64 = 0x1000;
+
+/// A bridge window: first and last byte.
+pub type Window = (u32, u32);
+
+/// One of the card's BARs, as placed in this machine.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bar {
+    pub index: u32,
+    pub size: u64,
+    pub io: bool,
+    pub wide: bool,
+    pub prefetchable: bool,
+    /// Where the guest sees it.
+    pub at: u64,
+}
+
+/// Lay out BARs as a board's firmware would: memory BARs largest first, each
+/// aligned to its size, prefetchable ones together below the others so each
+/// kind forms one window for the bridge; I/O BARs from `io_base`.
+pub fn place(bars: &[(u32, u64, bool, bool, bool)], mem_base: u64, io_base: u16) -> Vec<Bar> {
+    let mut out = Vec::new();
+    let mut mem = mem_base;
+    for want_pref in [true, false] {
+        let mut these: Vec<_> = bars
+            .iter()
+            .filter(|b| !b.2 && b.4 == want_pref)
+            .copied()
+            .collect();
+        these.sort_by(|a, b| b.1.cmp(&a.1));
+        for (index, size, io, wide, prefetchable) in these {
+            mem = mem.div_ceil(size) * size;
+            out.push(Bar { index, size, io, wide, prefetchable, at: mem });
+            mem += size;
+        }
+    }
+    let mut io = u64::from(io_base);
+    for &(index, size, is_io, wide, prefetchable) in bars.iter().filter(|b| b.2) {
+        io = io.div_ceil(size) * size;
+        out.push(Bar { index, size, io: is_io, wide, prefetchable, at: io });
+        io += size;
+    }
+    out.sort_by_key(|b| b.index);
+    out
+}
+
+/// What the run loop has to do for the device.
+#[derive(Debug, PartialEq)]
+pub enum Need {
+    /// Map BAR memory into the guest: host pointer, guest address, length.
+    Map(*mut u8, u64, u64),
+    /// Route the card's MSI: address and data, or none to stop.
+    Msi(Option<(u64, u32)>),
+}
+
+pub struct Passthrough {
+    dev: Device,
+    bdf: u32,
+    vendor: u16,
+    pub bars: Vec<Bar>,
+    rom: Option<(u64, u64)>,
+    msi_cap: Option<u8>,
+    msi_on: bool,
+    needs: Vec<Need>,
+    /// The line's eventfds, kept open as long as the device: trigger, and
+    /// the one KVM signals when the guest acknowledges.
+    pub intx: Option<(OwnedFd, OwnedFd)>,
+    msi_fd: Option<OwnedFd>,
+    pub line: u8,
+}
+
+impl Passthrough {
+    /// Take `name` from VFIO and place it at `bdf`, with guest memory
+    /// `memory` mapped for it and its interrupt line on `line`.
+    pub fn open(name: &str, bdf: u32, memory: &[(u64, u64, *mut u8)], line: u8) -> std::io::Result<Self> {
+        let dev = Device::open(name, memory)?;
+        let cfg32 = |dev: &Device, at: u64| -> u32 {
+            let mut b = [0u8; 4];
+            let _ = dev.read(REGION_CONFIG, at, &mut b);
+            u32::from_le_bytes(b)
+        };
+        let vendor = cfg32(&dev, 0) as u16;
+        // What each BAR is, from the BAR register's low bits; how big, from
+        // the region.
+        let mut found = Vec::new();
+        let mut i = 0;
+        while i < 6 {
+            let reg = cfg32(&dev, 0x10 + u64::from(i) * 4);
+            let size = dev.region(REGION_BAR0 + i).map_or(0, |r| r.size);
+            let io = reg & 1 != 0;
+            let wide = !io && (reg >> 1) & 3 == 2;
+            let prefetchable = !io && reg & 8 != 0;
+            if size > 0 {
+                found.push((i, size, io, wide, prefetchable));
+            }
+            i += if wide { 2 } else { 1 };
+        }
+        let bars = place(&found, MEMORY_BASE, IO_BASE);
+        let mut p = Passthrough {
+            dev,
+            bdf,
+            vendor,
+            bars,
+            rom: None,
+            msi_cap: None,
+            msi_on: false,
+            needs: Vec::new(),
+            intx: None,
+            msi_fd: None,
+            line,
+        };
+        // Program the BARs where they were placed, as firmware would.
+        for b in p.bars.clone() {
+            let reg = 0x10 + b.index as u8 * 4;
+            p.config_write(reg, b.at as u32);
+            if b.wide {
+                p.config_write(reg + 4, (b.at >> 32) as u32);
+            }
+        }
+        // The ROM after the memory BARs, when there is one.
+        if let Some(r) = p.dev.region(REGION_ROM) {
+            let end = p.bars.iter().filter(|b| !b.io).map(|b| b.at + b.size).max().unwrap_or(MEMORY_BASE);
+            let at = end.div_ceil(r.size) * r.size;
+            p.rom = Some((at, r.size));
+            p.config_write(0x30, at as u32);
+        }
+        p.config_write(0x3C, (p.config_read(0x3C) & !0xFF) | u32::from(line));
+        p.msi_cap = p.find_capability(0x05);
+        Ok(p)
+    }
+
+    fn find_capability(&self, id: u8) -> Option<u8> {
+        let mut at = (self.config_read(0x34) & 0xFC) as u8;
+        for _ in 0..48 {
+            if at == 0 {
+                return None;
+            }
+            let head = self.config_read(at);
+            if head as u8 == id {
+                return Some(at);
+            }
+            at = ((head >> 8) & 0xFC) as u8;
+        }
+        None
+    }
+
+    /// The memory the bridge in front of the card has to forward: the
+    /// prefetchable window and the other one, as (first, last).
+    pub fn windows(&self) -> (Option<Window>, Option<Window>) {
+        let span = |pref: bool, rom: bool| {
+            let mut r: Vec<(u64, u64)> =
+                self.bars.iter().filter(|b| !b.io && b.prefetchable == pref).map(|b| (b.at, b.size)).collect();
+            if rom {
+                r.extend(self.rom);
+            }
+            let first = r.iter().map(|x| x.0).min()?;
+            let last = r.iter().map(|x| x.0 + x.1).max()? - 1;
+            // A bridge window is in whole megabytes.
+            Some((first as u32 & 0xFFF0_0000, last as u32 | 0x000F_FFFF))
+        };
+        (span(true, false), span(false, true))
+    }
+
+    /// The I/O ports the bridge has to forward.
+    pub fn io_window(&self) -> Option<(u16, u16)> {
+        let io: Vec<_> = self.bars.iter().filter(|b| b.io).collect();
+        let first = io.iter().map(|b| b.at).min()? as u16;
+        let last = io.iter().map(|b| b.at + b.size).max()? as u16 - 1;
+        Some((first & 0xF000, last | 0x0FFF))
+    }
+
+    /// The traps the machine has to install: (guest address, length), for
+    /// the ROM and, on an NVIDIA card, the configuration mirror.
+    pub fn traps(&self) -> Vec<(u64, u64)> {
+        let mut t = Vec::new();
+        if let Some(b0) = self.bars.iter().find(|b| b.index == 0 && !b.io) {
+            if self.vendor == NVIDIA && b0.size > NV_MIRROR + NV_MIRROR_LEN {
+                t.push((b0.at + NV_MIRROR, NV_MIRROR_LEN));
+            }
+        }
+        t.extend(self.rom);
+        t
+    }
+
+    /// Map the card's memory BARs, all but the trapped pages, and wire its
+    /// line interrupt. Called once, by the run loop, before the guest runs.
+    pub fn start(&mut self) -> std::io::Result<()> {
+        let traps = self.traps();
+        for b in self.bars.clone().into_iter().filter(|b| !b.io) {
+            let r = self.dev.region(REGION_BAR0 + b.index).unwrap();
+            if !r.mappable() {
+                continue; // trapped whole, through `Mmio`
+            }
+            let host = self.dev.map(REGION_BAR0 + b.index)?;
+            // Split around any trapped page inside this BAR.
+            let mut from = 0u64;
+            for &(t, len) in traps.iter().filter(|(t, _)| *t >= b.at && *t < b.at + b.size) {
+                let off = t - b.at;
+                if off > from {
+                    // SAFETY: within the BAR's mapping.
+                    self.needs.push(Need::Map(unsafe { host.add(from as usize) }, b.at + from, off - from));
+                }
+                from = off + len;
+            }
+            if from < b.size {
+                // SAFETY: within the BAR's mapping.
+                self.needs.push(Need::Map(unsafe { host.add(from as usize) }, b.at + from, b.size - from));
+            }
+        }
+        if self.dev.irq_count(vfio::IRQ_INTX) > 0 {
+            let trigger = vfio::eventfd()?;
+            let resample = vfio::eventfd()?;
+            self.dev.set_irq(vfio::IRQ_INTX, trigger.as_raw_fd())?;
+            self.dev.set_intx_unmask(resample.as_raw_fd())?;
+            self.intx = Some((trigger, resample));
+        }
+        Ok(())
+    }
+
+    /// What the run loop has to do now.
+    pub fn take_needs(&mut self) -> Vec<Need> {
+        std::mem::take(&mut self.needs)
+    }
+
+    /// The MSI's eventfd, made when the driver enables it. VFIO has one kind
+    /// of interrupt on at a time, so the line goes off first.
+    pub fn msi_eventfd(&mut self) -> std::io::Result<i32> {
+        if self.msi_fd.is_none() {
+            let _ = self.dev.disable_irq(vfio::IRQ_INTX);
+            let fd = vfio::eventfd()?;
+            self.dev.set_irq(vfio::IRQ_MSI, fd.as_raw_fd())?;
+            self.msi_fd = Some(fd);
+        }
+        Ok(self.msi_fd.as_ref().unwrap().as_raw_fd())
+    }
+
+    /// Stop the MSI and go back to the line.
+    pub fn msi_off(&mut self) {
+        let _ = self.dev.disable_irq(vfio::IRQ_MSI);
+        self.msi_fd = None;
+        if let Some((t, r)) = &self.intx {
+            let _ = self.dev.set_irq(vfio::IRQ_INTX, t.as_raw_fd());
+            let _ = self.dev.set_intx_unmask(r.as_raw_fd());
+        }
+    }
+
+    pub const fn msi_gsi() -> u32 {
+        MSI_GSI
+    }
+
+    /// A configuration write the MSI capability cares about: when its enable
+    /// bit changes, the route has to.
+    fn watch_msi(&mut self, offset: u8) {
+        let Some(cap) = self.msi_cap else { return };
+        if !(cap..cap + 24).contains(&offset) {
+            return;
+        }
+        let control = self.config_read(cap) >> 16;
+        let on = control & 1 != 0;
+        if on == self.msi_on && !on {
+            return;
+        }
+        if !on {
+            self.msi_on = false;
+            self.needs.push(Need::Msi(None));
+            return;
+        }
+        let wide = control & (1 << 7) != 0;
+        let lo = u64::from(self.config_read(cap + 4));
+        let (address, data_at) = if wide {
+            (lo | u64::from(self.config_read(cap + 8)) << 32, cap + 12)
+        } else {
+            (lo, cap + 8)
+        };
+        let data = self.config_read(data_at) & 0xFFFF;
+        self.msi_on = true;
+        self.needs.push(Need::Msi(Some((address, data))));
+    }
+
+    fn cfg_read(&self, at: u64, len: usize) -> u32 {
+        let mut b = [0u8; 4];
+        let _ = self.dev.read(REGION_CONFIG, at, &mut b[..len]);
+        u32::from_le_bytes(b)
+    }
+
+    fn cfg_write(&mut self, at: u64, len: usize, v: u32) {
+        let _ = self.dev.write(REGION_CONFIG, at, &v.to_le_bytes()[..len]);
+        if at < 256 {
+            self.watch_msi(at as u8 & !3);
+        }
+    }
+}
+
+impl PciDevice for Passthrough {
+    fn config_read(&self, offset: u8) -> u32 {
+        self.cfg_read(u64::from(offset & 0xFC), 4)
+    }
+
+    fn config_write(&mut self, offset: u8, val: u32) {
+        self.cfg_write(u64::from(offset & 0xFC), 4, val);
+    }
+
+    fn bdf(&self) -> u32 {
+        self.bdf
+    }
+
+    fn name(&self) -> &str {
+        "passthrough"
+    }
+}
+
+/// The card as a function on its bus, shared with the run loop.
+pub struct PassthroughPci(pub std::rc::Rc<std::cell::RefCell<Passthrough>>);
+
+impl PciDevice for PassthroughPci {
+    fn config_read(&self, offset: u8) -> u32 {
+        self.0.borrow().config_read(offset)
+    }
+    fn config_write(&mut self, offset: u8, val: u32) {
+        self.0.borrow_mut().config_write(offset, val);
+    }
+    fn bdf(&self) -> u32 {
+        self.0.borrow().bdf
+    }
+    fn name(&self) -> &str {
+        "passthrough"
+    }
+}
+
+/// The trapped memory: the ROM, read from the card, and the NVIDIA
+/// configuration mirror, answered from the virtualized space.
+pub struct Traps(pub std::rc::Rc<std::cell::RefCell<Passthrough>>, pub u64);
+
+impl Mmio for Traps {
+    fn mmio_read(&self, offset: u64, len: u8) -> u64 {
+        let p = self.0.borrow();
+        let at = self.1 + offset;
+        if let Some((rom, size)) = p.rom {
+            if (rom..rom + size).contains(&at) {
+                let mut b = [0u8; 8];
+                let _ = p.dev.read(REGION_ROM, at - rom, &mut b[..usize::from(len)]);
+                return u64::from_le_bytes(b);
+            }
+        }
+        // The mirror: its offset is the configuration offset.
+        u64::from(p.cfg_read((at & (NV_MIRROR_LEN - 1)) & 0xFFF, usize::from(len.min(4))))
+    }
+
+    fn mmio_write(&mut self, offset: u64, len: u8, val: u64) {
+        let mut p = self.0.borrow_mut();
+        let at = self.1 + offset;
+        if p.rom.is_some_and(|(rom, size)| (rom..rom + size).contains(&at)) {
+            return; // a ROM
+        }
+        p.cfg_write(at & (NV_MIRROR_LEN - 1), usize::from(len.min(4)), val as u32);
+    }
+}
+
+/// The card's I/O BAR, read and written through.
+pub struct IoBar(pub std::rc::Rc<std::cell::RefCell<Passthrough>>, pub u32);
+
+impl Pio for IoBar {
+    fn pio_read(&mut self, port: u16, len: u8) -> u64 {
+        let mut b = [0u8; 8];
+        let _ = self.0.borrow().dev.read(REGION_BAR0 + self.1, u64::from(port), &mut b[..usize::from(len)]);
+        u64::from_le_bytes(b)
+    }
+
+    fn pio_write(&mut self, port: u16, len: u8, val: u64) {
+        let _ = self.0.borrow().dev.write(REGION_BAR0 + self.1, u64::from(port), &val.to_le_bytes()[..usize::from(len)]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The GTX 1050 Ti's BARs, as its configuration space describes them:
+    /// 16 MiB of registers, 256 MiB and 32 MiB of prefetchable 64-bit
+    /// memory, and 128 bytes of I/O.
+    #[test]
+    fn bars_are_placed_like_firmware_would() {
+        let bars = place(
+            &[
+                (0, 16 << 20, false, false, false),
+                (1, 256 << 20, false, true, true),
+                (3, 32 << 20, false, true, true),
+                (5, 128, true, false, false),
+            ],
+            MEMORY_BASE,
+            IO_BASE,
+        );
+        let at = |i| bars.iter().find(|b| b.index == i).unwrap().at;
+        assert_eq!(at(1), 0xC000_0000, "the largest first, aligned");
+        assert_eq!(at(3), 0xD000_0000, "prefetchable ones together");
+        assert_eq!(at(0), 0xD200_0000, "then the registers");
+        assert_eq!(at(5), 0xB000, "I/O from its own base");
+        for b in &bars {
+            assert_eq!(b.at % b.size, 0, "BAR {} naturally aligned", b.index);
+        }
+        // All inside the root bridge's window, below its configuration window.
+        assert!(bars.iter().filter(|b| !b.io).all(|b| b.at + b.size <= 0xE000_0000));
+    }
+}

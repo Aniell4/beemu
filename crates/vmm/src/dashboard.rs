@@ -424,7 +424,8 @@ fn config_json(c: &MachineConfig) -> String {
         })
         .collect();
     format!(
-        "{{\"name\":{},\"resolution\":{},\"engine\":{},\"memory_mib\":{},\"cpus\":{},\"firmware\":{},\"tpm\":{},\"secure_boot\":{},\"boot\":{},\"boot_exists\":{},\"disks\":[{}],\"network\":{},\"display\":{}}}",
+        "{{\"passthrough\":{},\"name\":{},\"resolution\":{},\"engine\":{},\"memory_mib\":{},\"cpus\":{},\"firmware\":{},\"tpm\":{},\"secure_boot\":{},\"boot\":{},\"boot_exists\":{},\"disks\":[{}],\"network\":{},\"display\":{}}}",
+        c.passthrough.as_ref().map_or("null".into(), |d| js(d)),
         js(&c.name),
         js(&manager::resolution_text(c.resolution)),
         js(engine_name(c.engine)),
@@ -552,7 +553,8 @@ fn host_json() -> String {
         .ok();
     let (free, total) = space(Path::new("/")).unwrap_or((0, 0));
     format!(
-        "{{\"monitor\":{},\"hostname\":{},\"kernel\":{},\"cpu\":{},\"threads\":{threads},\"load\":[{}],\"mem_total\":{mem_total},\"mem_avail\":{mem_avail},\"uptime\":{uptime:.0},\"kvm\":{},\"tap\":{},\"tap_rx\":{},\"tap_tx\":{},\"root_free\":{free},\"root_total\":{total},\"now\":{}}}",
+        "{{\"gpus\":[{}],\"monitor\":{},\"hostname\":{},\"kernel\":{},\"cpu\":{},\"threads\":{threads},\"load\":[{}],\"mem_total\":{mem_total},\"mem_avail\":{mem_avail},\"uptime\":{uptime:.0},\"kvm\":{},\"tap\":{},\"tap_rx\":{},\"tap_tx\":{},\"root_free\":{free},\"root_total\":{total},\"now\":{}}}",
+        gpus_json().join(","),
         // What a machine left on "host" gets.
         crate::uefi::monitor_mode().map_or("null".into(), |(w, h)| js(&format!("{w}x{h}"))),
         js(hostname.trim()),
@@ -565,6 +567,36 @@ fn host_json() -> String {
         net("tx_bytes").unwrap_or(0),
         now(),
     )
+}
+
+/// The host's graphics cards that are not driving its own screens: their PCI
+/// address, IDs, and which driver holds them. Only one held by vfio-pci can
+/// be given to a machine; the others are the host's until it is booted to
+/// let go of them.
+fn gpus_json() -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir("/sys/bus/pci/devices") else { return Vec::new() };
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        let read = |f: &str| std::fs::read_to_string(p.join(f)).unwrap_or_default().trim().to_string();
+        // Display controllers only, and not the one on the processor (the
+        // host's own screens): a card in a slot, on a bus of its own.
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !read("class").starts_with("0x03") || name.ends_with(":00:02.0") {
+            continue;
+        }
+        let driver = std::fs::read_link(p.join("driver"))
+            .ok()
+            .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()));
+        out.push(format!(
+            "{{\"address\":{},\"vendor\":{},\"device\":{},\"driver\":{}}}",
+            js(&name),
+            js(&read("vendor")),
+            js(&read("device")),
+            driver.as_deref().map_or("null".into(), js),
+        ));
+    }
+    out
 }
 
 /// Disc and disk images on the user's drives, to offer instead of a path to
@@ -837,6 +869,7 @@ fn save(state: &Mutex<State>, f: &HashMap<String, String>) -> Result<String, Str
     c.tpm = get("tpm") == "true";
     c.secure_boot = get("secure_boot") == "true";
     c.resolution = crate::config::parse_resolution(get("resolution"));
+    c.passthrough = Some(get("passthrough").trim().to_string()).filter(|d| !d.is_empty());
     c.display = get("display") == "true";
     c.network = match get("network") {
         "" | "none" => None,

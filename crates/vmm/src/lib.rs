@@ -12,6 +12,8 @@ pub mod manager;
 
 pub mod control;
 
+pub mod passthrough;
+
 pub mod dashboard;
 
 pub mod bios;

@@ -748,6 +748,48 @@ fn machine_command_line(args: Vec<String>) -> Vec<String> {
     std::iter::once(args[0].clone()).chain(rest).collect()
 }
 
+/// Do what a passed-through card has asked for since the last round: map
+/// its memory, route its MSI. It needs the virtual machine, which only the
+/// run loop has.
+fn serve_passthrough(
+    vm: &mut beemu_kvm::Vm,
+    p: &Rc<RefCell<beemu::passthrough::Passthrough>>,
+    msi_wired: &mut bool,
+) {
+    use beemu::passthrough::{Need, Passthrough};
+    for need in p.borrow_mut().take_needs() {
+        match need {
+            Need::Map(host, at, len) => {
+                // SAFETY: the card's own mapping, kept for as long as the
+                // device is, which is the life of the machine.
+                if let Err(e) = unsafe { vm.map_device_memory(at, len, host) } {
+                    eprintln!("beemu: passthrough: cannot map {len:#x} at {at:#x}: {e}");
+                }
+            }
+            Need::Msi(Some((address, data))) => {
+                if let Err(e) = vm.set_msi_routes(&[(Passthrough::msi_gsi(), address, data)]) {
+                    eprintln!("beemu: passthrough: cannot route the MSI: {e}");
+                    continue;
+                }
+                if !*msi_wired {
+                    match p.borrow_mut().msi_eventfd() {
+                        Ok(fd) => match vm.irqfd(fd, Passthrough::msi_gsi(), None) {
+                            Ok(()) => *msi_wired = true,
+                            Err(e) => eprintln!("beemu: passthrough: MSI irqfd: {e}"),
+                        },
+                        Err(e) => eprintln!("beemu: passthrough: MSI: {e}"),
+                    }
+                }
+                println!("beemu: passthrough: MSI to {address:#x} data {data:#x}");
+            }
+            Need::Msi(None) => {
+                p.borrow_mut().msi_off();
+                *msi_wired = false;
+            }
+        }
+    }
+}
+
 fn restart_machine(why: &str) -> ! {
     use std::os::unix::process::CommandExt;
     println!("beemu: {why} — restarting the machine");
@@ -1682,6 +1724,64 @@ fn main() {
         beemu_devices::e1000::BAR_LEN,
         nic.clone(),
     );
+
+    // A real card of the host's, handed over whole: `BEEMU_PASSTHROUGH` names
+    // it (`0000:01:00.0`). It goes in a slot of its own — the chipset's root
+    // port at 00:1B.0 — with every byte of guest RAM mapped for it, because
+    // the card reads and writes guest memory itself.
+    let passthrough = match env::var("BEEMU_PASSTHROUGH") {
+        Ok(name) if kvm_requested => {
+            let mem = guest_mem.as_ref().expect("hardware guest memory");
+            let low = (ram_size as u64).min(beemu::firmware::PCI_HOLE);
+            let mut ranges = vec![(0, low, mem.as_ptr())];
+            if ram_size as u64 > low {
+                // SAFETY: inside the guest memory mapping.
+                ranges.push((0x1_0000_0000, ram_size as u64 - low, unsafe { mem.as_ptr().add(low as usize) }));
+            }
+            // On the line the network card's slot shares; the card moves to
+            // MSI once its driver is up.
+            match beemu::passthrough::Passthrough::open(&name, 4 << 16, &ranges, 10) {
+                Ok(p) => {
+                    println!("beemu: passthrough {name}: {:?}", p.bars);
+                    let p = Rc::new(RefCell::new(p));
+                    let (pref, mem_window) = p.borrow().windows();
+                    let port = beemu_devices::pci::RootPort::new(0x1B << 11, 0xA340, 4, 17);
+                    pci_hb.borrow_mut().register(Box::new(port.with_card(
+                        Box::new(beemu::passthrough::PassthroughPci(p.clone())),
+                        beemu_devices::pci::Windows {
+                            io: p.borrow().io_window(),
+                            memory: mem_window,
+                            prefetchable: pref,
+                            vga: false,
+                        },
+                    )));
+                    for (at, len) in p.borrow().traps() {
+                        bus.register_mmio(
+                            at,
+                            len,
+                            Rc::new(RefCell::new(beemu::passthrough::Traps(p.clone(), at))),
+                        );
+                    }
+                    for b in p.borrow().bars.iter().filter(|b| b.io) {
+                        pio.register(
+                            b.at as u16,
+                            b.size as u16,
+                            Rc::new(RefCell::new(beemu::passthrough::IoBar(p.clone(), b.index))),
+                        );
+                    }
+                    Some(p)
+                }
+                // Not fatal: the same machine is started on a host booted to
+                // play games, where the card is the host's. It runs without
+                // it then, as a desktop runs with its card taken out.
+                Err(e) => {
+                    eprintln!("beemu: passthrough {name}: {e}; starting without it");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     // One region covering 0xCF8-0xCFF: the address register and the data
     // register are two halves of the same device, and the bus hands the
     // device an offset within the region.
@@ -2350,6 +2450,7 @@ fn main() {
             pci_hb.clone(),
             cpus,
             flash,
+            passthrough,
         );
         return;
     }
@@ -3157,6 +3258,7 @@ fn run_on_hardware(
     pci_hb: Rc<RefCell<PciHostBridge>>,
     cpus: u32,
     flash: Option<beemu_kvm::GuestMemory>,
+    passthrough: Option<Rc<RefCell<beemu::passthrough::Passthrough>>>,
 ) {
     use beemu_kvm::machine::{reset_vcpu, reset_vcpu_at_top, Stop};
 
@@ -3227,6 +3329,24 @@ fn run_on_hardware(
             vram.as_ptr(),
         )
         .expect("map video memory");
+    }
+
+    // A passed-through card: its memory into the guest, and its line
+    // interrupt to the guest's line, held until the guest acknowledges it.
+    let mut msi_wired = false;
+    if let Some(p) = &passthrough {
+        if let Err(e) = p.borrow_mut().start() {
+            eprintln!("beemu: passthrough: cannot start the card: {e}");
+            std::process::exit(1);
+        }
+        serve_passthrough(&mut vm, p, &mut msi_wired);
+        let pb = p.borrow();
+        if let Some((trigger, resample)) = &pb.intx {
+            use std::os::fd::AsRawFd;
+            if let Err(e) = vm.irqfd(trigger.as_raw_fd(), u32::from(pb.line), Some(resample.as_raw_fd())) {
+                eprintln!("beemu: passthrough: line irqfd: {e}");
+            }
+        }
     }
 
     // The UEFI firmware's flash part, at the top of the 32-bit space where a
@@ -4011,6 +4131,9 @@ fn run_on_hardware(
         // because the keyboard controller is the machine's and only this
         // thread may touch it.
         beemu::screen::deliver_input(&key_rx, &kbc, &usb);
+        if let Some(p) = &passthrough {
+            serve_passthrough(&mut vm, p, &mut msi_wired);
+        }
         // Send what the guest has queued and take in what has arrived. The
         // register write that queues a frame cannot do this itself: it
         // answers a register access and has no bus to read descriptors

@@ -397,11 +397,20 @@ const devices = m => {
   d.push(["usb", "USB Controller", "Intel xHCI · USB 3.0 · keyboard and mouse"]);
   d.push(["sound", "Sound Card", "Intel High Definition Audio"]);
   d.push(["display", "Display", `${c.resolution === "host" ? `${esc(data.host.monitor || "1024x768")} (this computer's monitor)` : esc(c.resolution)} · ${c.display ? "own window" : "dashboard console"}`]);
+  if (c.passthrough) {
+    const g = (data.host.gpus || []).find(x => x.address === c.passthrough);
+    d.push(["chip", "Graphics Card", `${esc(gpuName(g, c.passthrough))} · passed through${g && g.driver !== "vfio-pci" ? ` · <span class="muted">not on this boot: this computer is using it (${esc(g.driver || "no driver")})</span>` : ""}`]);
+  }
   d.push(["tpm", "Trusted Platform Module", c.tpm ? "TPM 2.0 (CRB)" : `<span class="muted">Not present</span>`]);
   d.push(["fw", "Firmware", c.firmware === "uefi" ? `beemu UEFI · Secure Boot ${c.secure_boot ? "on" : "off"}` : "beemu BIOS"]);
   d.push(["chip", "Chipset", "Intel Q370 · Coffee Lake"]);
   return d;
 };
+function gpuName(g, addr) {
+  if (!g) return addr;
+  const known = { "0x10de:0x1c82": "NVIDIA GeForce GTX 1050 Ti" };
+  return known[`${g.vendor}:${g.device}`] || `${g.vendor === "0x10de" ? "NVIDIA" : g.vendor === "0x1002" ? "AMD" : g.vendor} ${g.device} (${addr})`;
+}
 function thumbHTML(m, where) {
   if (!m.running) return `<div class="thumb"><div class="off">${ICON.vm}<div>Powered off</div></div></div>`;
   return `<div class="thumb" data-console="${esc(m.config.name)}"><canvas data-thumb="${m.running.pid}" data-where="${where}"></canvas></div>`;
@@ -633,7 +642,7 @@ document.addEventListener("fullscreenchange", () => {
 function draftOf(m) {
   const c = m.config;
   return drafts[c.name] ||= { original: c.name, name: c.name, engine: c.engine, memory_mib: c.memory_mib, cpus: c.cpus, firmware: c.firmware,
-    secure_boot: c.secure_boot, tpm: c.tpm, display: c.display, resolution: c.resolution, network: c.network || "", boot: c.boot || "",
+    secure_boot: c.secure_boot, tpm: c.tpm, display: c.display, resolution: c.resolution, passthrough: c.passthrough || "", network: c.network || "", boot: c.boot || "",
     disks: c.disks.map(d => ({ path: d.path, size_gib: d.size_gib, bus: d.bus, read_only: d.read_only })), item: "memory" };
 }
 function settingsHTML(m) {
@@ -641,6 +650,7 @@ function settingsHTML(m) {
   const items = [["memory", "mem", "Memory", fmtMem(d.memory_mib)], ["cpus", "cpu", "Processors", d.cpus],
     ["firmware", "fw", "Firmware", d.firmware === "uefi" ? "UEFI" + (d.secure_boot ? " · Secure Boot" : "") : "BIOS"],
     ["tpm", "tpm", "Trusted Platform Module", d.tpm ? "Present" : "Not present"],
+    ["gpu", "chip", "Graphics Card", d.passthrough ? gpuName((h.gpus || []).find(x => x.address === d.passthrough), d.passthrough) : "None"],
     ["disks", "disk", "Hard Disks", d.disks.length ? d.disks.map(x => x.size_gib + " GB").join(", ") : "None"],
     ["cd", "cd", "CD/DVD", d.boot ? base(d.boot) : "Empty"], ["network", "net", "Network Adapter", d.network ? "NAT" : "Disconnected"],
     ["display", "display", "Display", (d.resolution === "host" ? (h.monitor || "Monitor's") : d.resolution) + (d.display ? " · own window" : "")], ["options", "opt", "Options", esc(d.name)]];
@@ -657,6 +667,10 @@ function settingsHTML(m) {
       <div class="help">The keys are this computer's own (its platform key, and Microsoft's certificates). Off by default, as on this computer.</div></div>`,
     tpm: () => `<h2>Trusted Platform Module</h2><div class="field"><label class="row"><input type="checkbox" data-f="tpm" ${d.tpm ? "checked" : ""}> Fit a TPM 2.0</label>
       <div class="help">Backed by swtpm, with its state kept per disk under ~/.local/share/beemu/tpm. Windows 11 requires one.</div></div>`,
+    gpu: () => `<h2>Graphics Card</h2><div class="field">
+      <label class="row"><input type="radio" name="gp" value="" data-f="passthrough" ${d.passthrough ? "" : "checked"}> None — Windows draws on its processors</label>
+      ${(h.gpus || []).map(g => `<label class="row"><input type="radio" name="gp" value="${esc(g.address)}" data-f="passthrough" ${d.passthrough === g.address ? "checked" : ""}> ${esc(gpuName(g, g.address))} — <span class="${g.driver === "vfio-pci" ? "" : "muted"}">${g.driver === "vfio-pci" ? "free for machines now" : `in use by this computer (${esc(g.driver || "no driver")})`}</span></label>`).join("")}
+      <div class="help">The real card, handed to the machine whole: its own driver, its own memory, full speed. It is free when this computer was booted with its "VM Passthrough" entry; on a normal boot the computer keeps it for games and the machine starts without it. Windows keeps showing its desktop here and runs games and apps on the card.</div></div>`,
     disks: () => `<h2>Hard Disks</h2><div class="field"><div class="lbl">Disk images</div>${d.disks.map((x, i) => `<div class="disk">
         <input type="text" value="${esc(x.path)}" data-disk="${i}" data-k="path" list="imgs" placeholder="/path/to/disk.img">
         <input type="number" value="${x.size_gib}" data-disk="${i}" data-k="size_gib" title="Size in GB, used when the image is created">
@@ -707,7 +721,7 @@ function bindSettings(m) {
   $("#save").onclick = async () => {
     try {
       const r = await api("/api/save", { original: d.original, name: d.name, engine: d.engine, memory_mib: d.memory_mib, cpus: d.cpus, firmware: d.firmware,
-        secure_boot: d.secure_boot, tpm: d.tpm, display: d.display, resolution: d.resolution, network: d.network, boot: d.boot,
+        secure_boot: d.secure_boot, tpm: d.tpm, display: d.display, resolution: d.resolution, passthrough: d.passthrough, network: d.network, boot: d.boot,
         disks: d.disks.filter(x => x.path.trim()).map(x => [x.path.trim(), x.size_gib, x.bus, x.read_only ? "ro" : "rw"].join("\t")).join("\n") });
       const name = await r.text(); delete drafts[m.config.name];
       if (name !== active) { tabs = tabs.map(t => t === active ? name : t); active = name; selected = name; }

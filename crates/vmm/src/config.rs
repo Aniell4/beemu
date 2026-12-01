@@ -83,6 +83,9 @@ pub struct MachineConfig {
     /// The monitor's preferred mode, which the firmware starts the display
     /// in; `None` for the host's own monitor's.
     pub resolution: Option<(u32, u32)>,
+    /// A host PCI device handed to the guest whole (`0000:01:00.0`): the
+    /// graphics card, on a host booted to give it up.
+    pub passthrough: Option<String>,
     /// What to boot: an optical image, or nothing.
     pub boot_image: Option<PathBuf>,
     pub disks: Vec<DiskSpec>,
@@ -105,6 +108,7 @@ impl Default for MachineConfig {
             tpm: true,
             secure_boot: false,
             resolution: None,
+            passthrough: None,
             boot_image: None,
             disks: Vec::new(),
             network: Some("beemu0".into()),
@@ -151,6 +155,7 @@ impl MachineConfig {
         c.tpm = var("BEEMU_TPM").is_none_or(|v| v != "off" && v != "0");
         c.secure_boot = var("BEEMU_SECUREBOOT").is_some_and(|v| v == "on" || v == "1");
         c.resolution = var("BEEMU_RESOLUTION").and_then(|v| parse_resolution(&v));
+        c.passthrough = var("BEEMU_PASSTHROUGH").filter(|v| !v.is_empty());
         if var("BEEMU_NETWORK").is_some_and(|v| v == "none") {
             c.network = None;
         }
@@ -211,6 +216,8 @@ impl MachineConfig {
                 "--secure-boot" => self.secure_boot = it.next().as_deref() == Some("on"),
                 // `WxH`, or `host` for the host's monitor's.
                 "--resolution" => self.resolution = it.next().and_then(|v| parse_resolution(&v)),
+                // A PCI address, or `none`.
+                "--passthrough" => self.passthrough = it.next().filter(|v| v != "none"),
                 "--no-network" => self.network = None,
                 "--network" => self.network = it.next(),
                 // `--disk path[:size][:bus]`, so a whole disk is one argument
@@ -303,6 +310,10 @@ impl MachineConfig {
         match self.resolution {
             Some((w, h)) => put("BEEMU_RESOLUTION", format!("{w}x{h}")),
             None => std::env::remove_var("BEEMU_RESOLUTION"),
+        }
+        match &self.passthrough {
+            Some(d) => put("BEEMU_PASSTHROUGH", d),
+            None => std::env::remove_var("BEEMU_PASSTHROUGH"),
         }
         flag("BEEMU_HEADLESS", !self.display);
         match &self.network {

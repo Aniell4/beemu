@@ -161,6 +161,43 @@ pub const KVM_EXIT_X86_WRMSR: u32 = 30;
 pub const KVM_EXIT_IO_IN: u8 = 0;
 pub const KVM_EXIT_IO_OUT: u8 = 1;
 
+/// An eventfd that raises an interrupt when signalled, and optionally one
+/// KVM signals when the guest acknowledges it (for a level-triggered line).
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct KvmIrqfd {
+    pub fd: u32,
+    pub gsi: u32,
+    pub flags: u32,
+    pub resamplefd: u32,
+    pub pad: [u8; 16],
+}
+pub const KVM_IRQFD: u64 = iow(0x76, std::mem::size_of::<KvmIrqfd>());
+pub const KVM_IRQFD_FLAG_RESAMPLE: u32 = 1 << 1;
+
+/// One entry of the interrupt routing table: a GSI, and either an interrupt
+/// controller pin or a message-signalled interrupt it delivers to.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct KvmIrqRoutingEntry {
+    pub gsi: u32,
+    pub kind: u32,
+    pub flags: u32,
+    pub pad: u32,
+    /// For a pin: chip, pin. For an MSI: address low, address high, data.
+    pub u: [u32; 8],
+}
+pub const KVM_IRQ_ROUTING_IRQCHIP: u32 = 1;
+pub const KVM_IRQ_ROUTING_MSI: u32 = 2;
+pub const KVM_IRQCHIP_PIC_MASTER: u32 = 0;
+pub const KVM_IRQCHIP_PIC_SLAVE: u32 = 1;
+pub const KVM_IRQCHIP_IOAPIC: u32 = 2;
+/// The table's header; its entries follow it.
+pub const KVM_SET_GSI_ROUTING: u64 = iow(0x6A, 8);
+
+const _: () = assert!(std::mem::size_of::<KvmIrqfd>() == 32);
+const _: () = assert!(std::mem::size_of::<KvmIrqRoutingEntry>() == 48);
+
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 pub struct KvmUserspaceMemoryRegion {
