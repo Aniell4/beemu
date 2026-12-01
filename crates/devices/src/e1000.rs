@@ -1232,7 +1232,17 @@ impl Mmio for E1000 {
             REG_RDBAH => self.rdba = (self.rdba & 0xFFFF_FFFF) | ((v as u64) << 32),
             REG_RDLEN => self.rdlen = v,
             REG_RDH => self.rdh = v,
-            REG_RDT => self.rdt = v,
+            REG_RDT => {
+                // The driver handing back buffers is a doorbell too. A
+                // download fills the ring; frames go on arriving and wait at
+                // the interface; the driver frees buffers and says so here.
+                // Answered only when the run loop next came round on its
+                // own, that was ten to thirty-five milliseconds a time, a
+                // hundred and fifty times in a 64 MB download, and a gigabit
+                // card moved 15 MB/s.
+                self.rdt = v;
+                DOORBELL.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             o if tx_register(o).is_some() => {
                 let (q, reg) = tx_register(o).unwrap();
                 let q = &mut self.tx[q];
@@ -1562,6 +1572,14 @@ mod tests {
     /// The second transmit queue is drained like the first. Windows' driver
     /// sends on both; with only the first serviced, ping and PowerShell never
     /// reached the wire while the system's own services did.
+    #[test]
+    fn handing_back_receive_buffers_rings_the_doorbell() {
+        let mut c = card();
+        doorbell_rang(); // clear whatever an earlier test left
+        c.mmio_write(REG_RDT, 4, 7);
+        assert!(doorbell_rang(), "so waiting frames go in now");
+    }
+
     #[test]
     fn the_second_transmit_queue_is_sent_too() {
         let mut bus = PhysBus::new(1 << 20);
