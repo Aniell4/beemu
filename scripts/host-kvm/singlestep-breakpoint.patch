@@ -1,0 +1,35 @@
+KVM: x86: report a code breakpoint alongside an emulated single step
+
+When the guest single-steps an instruction KVM completes itself (CPUID,
+which always exits on VMX), KVM queues the #DB with DR6.BS alone. An
+Intel processor that single-steps onto an instruction with a hardware
+breakpoint on it reports both, BS and that breakpoint's B bit, in the
+one #DB. VMAware's TRAP check ("hypervisor interception") sets TF over
+a CPUID with DR0 on the next instruction and reads DR6 for exactly this.
+
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -8854,7 +8854,22 @@
+ 		kvm_run->exit_reason = KVM_EXIT_DEBUG;
+ 		return 0;
+ 	}
+-	kvm_queue_exception_p(vcpu, DB_VECTOR, DR6_BS);
++	/*
++	 * beemu: an Intel processor that single-steps onto an instruction
++	 * breakpoint reports both in DR6, BS and the breakpoint's B bit, in
++	 * the one #DB. An instruction KVM completes itself (CPUID) reported
++	 * BS alone, which is how a guest tells that the instruction never ran
++	 * on the processor.
++	 */
++	{
++		u32 dr6 = DR6_BS;
++
++		if (unlikely(vcpu->arch.dr7 & DR7_BP_EN_MASK) &&
++		    guest_cpuid_is_intel_compatible(vcpu))
++			dr6 |= kvm_vcpu_check_hw_bp(kvm_get_linear_rip(vcpu), 0,
++						    vcpu->arch.dr7, vcpu->arch.db);
++		kvm_queue_exception_p(vcpu, DB_VECTOR, dr6);
++	}
+ 	return 1;
+ }
+
