@@ -838,11 +838,49 @@ fn restart_machine(why: &str) -> ! {
 /// topology — twenty threads on ten cores — which a guest with four
 /// processors in its tables and four in its counts would be told by every
 /// one of those processors.
+#[cfg(test)]
+mod topology_tests {
+    use super::identify_cpu;
+    use beemu_kvm::ioctl::KvmCpuidEntry2;
+
+    fn leaf(function: u32, index: u32, eax: u32) -> KvmCpuidEntry2 {
+        KvmCpuidEntry2 { function, index, flags: 1, eax, ebx: 0, ecx: 0, edx: 0, padding: [0; 3] }
+    }
+
+    /// Twenty processors are ten cores of two threads, as the i9-10850K
+    /// whose name the guest is given: the topology leaf says two threads to
+    /// a core and twenty to the package, and the caches below the last level
+    /// are shared by a core's two threads.
+    #[test]
+    fn twenty_processors_are_ten_cores_of_two_threads() {
+        let mut leaves = vec![leaf(1, 0, 0), leaf(4, 1, 1 << 5), leaf(4, 3, 3 << 5)];
+        identify_cpu(&mut leaves, 5, 20);
+        let find = |f: u32, i: u32| leaves.iter().find(|l| l.function == f && l.index == i).unwrap();
+        let smt = find(0x0B, 0);
+        assert_eq!((smt.eax, smt.ebx, (smt.ecx >> 8) & 0xFF), (1, 2, 1), "two threads a core");
+        let core = find(0x0B, 1);
+        assert_eq!((core.ebx, (core.ecx >> 8) & 0xFF), (20, 2), "twenty in the package");
+        assert_eq!(core.edx, 5, "each knows its own identifier");
+        let l1 = find(4, 1);
+        assert_eq!((l1.eax >> 14) & 0xFFF, 1, "L1 shared by the core's two threads");
+        assert_eq!((l1.eax >> 26) + 1, 16, "cores in a 32-identifier package");
+        let l3 = find(4, 3);
+        assert_eq!((l3.eax >> 14) & 0xFFF, 31, "L3 shared by the package");
+    }
+}
+
 fn identify_cpu(leaves: &mut Vec<beemu_kvm::ioctl::KvmCpuidEntry2>, id: u8, count: u32) {
     // Identifiers are handed out in a power-of-two space, as they are on the
     // silicon, so the widths below are what a mask of an identifier needs.
     let space = count.max(1).next_power_of_two();
     let core_bits = space.trailing_zeros();
+    // Two threads to a core when there is an even number of processors, as
+    // with Hyper-Threading: identifiers 2n and 2n+1 are one core, which is
+    // how the host's own processor numbers them. A processor named i9-10850K
+    // — ten cores, twenty threads — that showed eight single-threaded cores
+    // was a mismatch detectors look for by name.
+    let threads: u32 = if count >= 2 && count.is_multiple_of(2) { 2 } else { 1 };
+    let thread_bits = threads.trailing_zeros();
     for leaf in leaves.iter_mut() {
         match leaf.function {
             // Leaf 1: the initial APIC identifier is the top byte of EBX, how
@@ -863,12 +901,13 @@ fn identify_cpu(leaves: &mut Vec<beemu_kvm::ioctl::KvmCpuidEntry2>, id: u8, coun
             }
             // Leaf 4, the caches: how many cores the package has, and how
             // many processors share each cache. The first two levels are a
-            // core's own, and with one thread to a core that is one; the
-            // last level is the package's.
+            // core's own, shared by its threads; the last level is the
+            // package's.
             4 => {
                 let level = (leaf.eax >> 5) & 0x7;
-                let sharing = if level >= 3 { space - 1 } else { 0 };
-                leaf.eax = (leaf.eax & 0x0000_3FFF) | ((space - 1) << 26) | (sharing << 14);
+                let sharing = if level >= 3 { space - 1 } else { threads - 1 };
+                let cores = (space / threads).max(1);
+                leaf.eax = (leaf.eax & 0x0000_3FFF) | ((cores - 1) << 26) | (sharing << 14);
             }
             // The brand string: the processor's name, forty-eight characters
             // across three leaves. The kernel lists these leaves as
@@ -906,8 +945,8 @@ fn identify_cpu(leaves: &mut Vec<beemu_kvm::ioctl::KvmCpuidEntry2>, id: u8, coun
     // socket.
     leaves.retain(|l| l.function != 0x0B && l.function != 0x1F);
     for (index, eax, ebx, kind) in [
-        (0, 0, 1, 1),             // threads in a core
-        (1, core_bits, count, 2), // cores in the package
+        (0, thread_bits, threads, 1), // threads in a core
+        (1, core_bits, count, 2),     // cores in the package
         (2, 0, 0, 0),             // no further level
     ] {
         leaves.push(beemu_kvm::ioctl::KvmCpuidEntry2 {
@@ -980,6 +1019,17 @@ fn walk_page_tables(bus: &beemu_mem::PhysBus, cr3: u64, virt: u64) -> Option<u64
 /// and means anything fitted later is described without this being touched.
 fn machine_description(pio: &mut PioBusImpl, tpm: bool, cpus: u32) -> beemu::acpi::Machine {
     let mut pci_irqs = Vec::new();
+    // FNV-1a over what is fitted: the same machine, the same number.
+    struct Fnv(u32);
+    impl Fnv {
+        fn add(&mut self, v: u32) {
+            for b in v.to_le_bytes() {
+                self.0 = (self.0 ^ u32::from(b)).wrapping_mul(0x0100_0193);
+            }
+        }
+    }
+    let mut signature = Fnv(0x811C_9DC5);
+    signature.add(cpus);
     for slot in 0..32u8 {
         // Every function of the slot, not only the first. The audio
         // controller is function 3 of a device whose function 0 is a bridge
@@ -995,9 +1045,12 @@ fn machine_description(pio: &mut PioBusImpl, tpm: bool, cpus: u32) -> beemu::acp
             };
 
             pio.pio_write32(PCI_CONFIG_ADDRESS, at(0x00));
-            if pio.pio_read32(PCI_CONFIG_DATA) == 0xFFFF_FFFF {
+            let id = pio.pio_read32(PCI_CONFIG_DATA);
+            if id == 0xFFFF_FFFF {
                 continue; // nothing at this function
             }
+            signature.add(u32::from(slot) << 8 | u32::from(function));
+            signature.add(id);
 
             // A bridge interrupts on behalf of the card behind it: the
             // card's pin reaches the interrupt controller as one of the
@@ -1011,6 +1064,9 @@ fn machine_description(pio: &mut PioBusImpl, tpm: bool, cpus: u32) -> beemu::acp
             let interrupt_at = if is_bridge {
                 pio.pio_write32(PCI_CONFIG_ADDRESS, at(0x18));
                 let secondary = (pio.pio_read32(PCI_CONFIG_DATA) >> 8) & 0xFF;
+                // The card in the slot is part of what the machine is.
+                pio.pio_write32(PCI_CONFIG_ADDRESS, 0x8000_0000u32 | (secondary << 16));
+                signature.add(pio.pio_read32(PCI_CONFIG_DATA));
                 0x8000_0000u32 | (secondary << 16) | 0x3C
             } else {
                 at(0x3C)
@@ -1040,6 +1096,7 @@ fn machine_description(pio: &mut PioBusImpl, tpm: bool, cpus: u32) -> beemu::acp
         pci_hole: beemu::firmware::PCI_HOLE as u32,
         pci_irqs,
         tpm,
+        hardware_signature: signature.0,
     }
 }
 

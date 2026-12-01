@@ -85,6 +85,9 @@ const CNT_SCI_EN: u16 = 1 << 0;
 /// The sleep type the DSDT gives for a full power-off. The two must match or
 /// the guest asks to be turned off and is not.
 pub const SLP_TYP_S5: u16 = 5;
+/// Hibernation: the memory is already on disk when it is asked for, so for
+/// the machine it is the same as turning off.
+pub const SLP_TYP_S4: u16 = 6;
 
 /// What the guest has asked the machine to do.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -276,7 +279,7 @@ impl Pio for AcpiPm {
                 self.pm1_cnt = v & !CNT_SLP_EN;
                 if v & CNT_SLP_EN != 0 {
                     let typ = (v >> CNT_SLP_TYP_SHIFT) & CNT_SLP_TYP_MASK;
-                    if typ == SLP_TYP_S5 {
+                    if typ == SLP_TYP_S5 || typ == SLP_TYP_S4 {
                         self.request = PowerRequest::PowerOff;
                     }
                 }

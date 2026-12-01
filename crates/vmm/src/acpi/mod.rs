@@ -129,6 +129,12 @@ pub struct Machine {
     /// about it can be probed, and a TPM the tables do not mention is one no
     /// operating system looks for.
     pub tpm: bool,
+    /// What the machine is made of, as one number: the FACS hardware
+    /// signature. An operating system resuming from hibernation compares it
+    /// with the one it hibernated under and starts afresh if they differ —
+    /// which they must when a card has been fitted or taken out since, as the
+    /// passed-through GPU is on one of the host's boots and not the other.
+    pub hardware_signature: u32,
 }
 
 /// A table under construction: a header whose length and checksum are filled
@@ -319,13 +325,14 @@ fn fadt(facs: u64, dsdt: u64) -> Vec<u8> {
 
 /// The firmware's shared scratch page. Nothing here uses it, but the FADT
 /// points at it and an operating system will write its waking vector there.
-fn facs() -> Vec<u8> {
+fn facs(hardware_signature: u32) -> Vec<u8> {
     let mut out = vec![0u8; 64];
     out[0..4].copy_from_slice(b"FACS");
     out[4..8].copy_from_slice(&64u32.to_le_bytes());
-    // A hardware signature that never changes says the machine is the same one
-    // it was, which for a resume from disk is exactly the question being asked.
-    out[8..12].copy_from_slice(&0u32.to_le_bytes());
+    // The machine's hardware signature: the same machine gives the same
+    // number, and one with a card added or removed a different one, which is
+    // exactly the question a resume from disk asks.
+    out[8..12].copy_from_slice(&hardware_signature.to_le_bytes());
     out[32..36].copy_from_slice(&1u32.to_le_bytes()); // 64-bit wake supported
     out
 }
@@ -555,6 +562,20 @@ fn dsdt(m: &Machine) -> Vec<u8> {
             int(0),
         ]),
     ));
+    // Hibernation. The operating system writes its memory to disk and asks
+    // for S4, which for the machine is turning off; the next start resumes
+    // from the disk. Every desktop offers it, and a machine offering no sleep
+    // state at all is how a guest tells it is in a virtual machine: Windows'
+    // power capabilities read all false, and detectors check exactly that.
+    body.append(name(
+        "\\_S4",
+        package(vec![
+            int(u64::from(acpi_pm::SLP_TYP_S4)),
+            int(u64::from(acpi_pm::SLP_TYP_S4)),
+            int(0),
+            int(0),
+        ]),
+    ));
 
     // Which interrupt model the guest chose. Real firmware switches its
     // routing here; there is nothing to switch, but the method has to exist —
@@ -757,7 +778,7 @@ pub fn install_at(bus: &mut dyn Bus, m: &Machine, base: u64) -> u64 {
         here
     };
 
-    let facs_at = place(bus, facs());
+    let facs_at = place(bus, facs(m.hardware_signature));
     let dsdt_at = place(bus, dsdt(m));
     let fadt_at = place(bus, fadt(facs_at, dsdt_at));
     let madt_at = place(bus, madt(m));
@@ -820,7 +841,18 @@ mod tests {
             pci_hole: 0xC000_0000,
             pci_irqs: vec![(2, [10, 11, 10, 11]), (3, [11, 10, 11, 10])],
             tpm: true,
+            hardware_signature: 0x1234_5678,
         }
+    }
+
+    /// Hibernation is offered, and the FACS carries the machine's signature
+    /// for the resume to compare against.
+    #[test]
+    fn hibernation_is_offered_and_the_signature_kept() {
+        let d = dsdt(&machine());
+        assert!(d.windows(4).any(|w| w == b"_S4_"), "an S4 package");
+        let f = facs(0x1234_5678);
+        assert_eq!(&f[8..12], &0x1234_5678u32.to_le_bytes());
     }
 
     /// Every table carries a checksum and every operating system checks it. A
