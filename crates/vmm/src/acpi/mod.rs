@@ -101,9 +101,10 @@ mod fadt_flags {
     pub const WBINVD: u32 = 1 << 0;
     /// The C1 idle state is supported on every processor.
     pub const PROC_C1: u32 = 1 << 2;
-    /// The power button is absent rather than a fixed feature.
-    pub const PWR_BUTTON: u32 = 1 << 4;
-    /// The same, for the sleep button.
+    /// The sleep button is absent rather than a fixed feature. (Bit 4 says
+    /// the same of the power button, and is clear: the power button is the
+    /// fixed one in PM1, as on every desktop board, and the machine's owner
+    /// presses it to ask the guest to shut down.)
     pub const SLP_BUTTON: u32 = 1 << 5;
     /// The power management timer is thirty-two bits, not twenty-four.
     pub const TMR_VAL_EXT: u32 = 1 << 8;
@@ -292,7 +293,6 @@ fn fadt(facs: u64, dsdt: u64) -> Vec<u8> {
     t.u32(
         fadt_flags::WBINVD
             | fadt_flags::PROC_C1
-            | fadt_flags::PWR_BUTTON
             | fadt_flags::SLP_BUTTON
             | fadt_flags::TMR_VAL_EXT
             | fadt_flags::RESET_REG_SUP,

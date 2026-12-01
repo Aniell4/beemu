@@ -722,6 +722,32 @@ fn type_key_usb(usb: &Rc<RefCell<beemu_devices::xhci::Xhci>>, k: Key) {
 /// in. Must match `DBG_SEG` in the firmware.
 const DBG: u64 = 0x9_F800;
 
+/// The machine described on the command line, made into the environment the
+/// rest of start-up reads, with only the positional arguments left.
+///
+/// A command line with no options is returned as it is: the image path alone
+/// has always been enough, and everything else came from the environment.
+fn machine_command_line(args: Vec<String>) -> Vec<String> {
+    if !args.iter().skip(1).any(|a| a.starts_with("--")) {
+        return args;
+    }
+    let mut c = beemu::config::MachineConfig::from_env();
+    // Disks named here replace the environment's rather than adding to them.
+    // A restart runs this again with the variables the first run exported,
+    // and adding would attach every disk twice.
+    if args.iter().any(|a| a == "--sata" || a == "--disk") {
+        c.disks.clear();
+    }
+    let rest = c.apply_args(args[1..].to_vec());
+    if let Some(bad) = rest.iter().find(|a| a.starts_with("--")) {
+        eprintln!("beemu: unknown option {bad}");
+        std::process::exit(2);
+    }
+    c.export_env();
+    println!("beemu: {}", c.summary());
+    std::iter::once(args[0].clone()).chain(rest).collect()
+}
+
 fn restart_machine(why: &str) -> ! {
     use std::os::unix::process::CommandExt;
     println!("beemu: {why} — restarting the machine");
@@ -1118,6 +1144,32 @@ fn main() {
         }
         return;
     }
+    // The dashboard: the same library, in a browser, with the running
+    // machines' screens and power buttons. See `dashboard`.
+    if args.iter().any(|a| a == "--dashboard") {
+        // By path, not by image: the dashboard runs for days, and a rebuild
+        // underneath it leaves its own image named "beemu (deleted)", which
+        // starts nothing. The path is the new build, which is what a machine
+        // started after a rebuild should run.
+        let exe = env::current_exe()
+            .map(|p| {
+                let s = p.to_string_lossy();
+                s.strip_suffix(" (deleted)").map(std::path::PathBuf::from).unwrap_or_else(|| p.clone())
+            })
+            .unwrap_or_else(|_| "beemu".into());
+        let port = args
+            .iter()
+            .position(|a| a == "--port")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(beemu::dashboard::DEFAULT_PORT);
+        if let Err(e) = beemu::dashboard::serve(&beemu::manager::default_library(), &exe, port) {
+            eprintln!("beemu: the dashboard could not start: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let args = machine_command_line(args);
 
     // Developer bring-up path (opt-in): boot a Linux bzImage directly through
     // our own boot-protocol loader. This does NOT hardcode Linux into the
@@ -1571,7 +1623,14 @@ fn main() {
     // card is still fitted and its driver still binds — it simply reports no
     // link, which is a machine with an unplugged cable rather than a machine
     // whose network mysteriously does not exist.
-    let tap = match beemu_devices::tap::Tap::open("beemu0") {
+    // A machine defined with no network has the card and no cable.
+    let unplugged = env::var("BEEMU_NETWORK").is_ok_and(|v| v == "none");
+    let opened = if unplugged {
+        Err(std::io::Error::other("network: none, so no interface"))
+    } else {
+        beemu_devices::tap::Tap::open("beemu0")
+    };
+    let tap = match opened {
         Ok(mut t) => {
             // This is the interface the guest sits behind, so it is the one
             // that gets an address, forwarding and translation — and a DHCP
@@ -3218,6 +3277,13 @@ fn run_on_hardware(
             gpu.borrow().mode_share(),
         )
     });
+    // The machine's controls, for a dashboard or anything else on this host
+    // that wants to see the screen, type, or press the power button. Kept
+    // alive to the end of the run: dropping it takes the controls away.
+    let (control_tx, control_rx) = std::sync::mpsc::channel();
+    let _controls = beemu::control::Controls::open(screen.clone(), key_tx.clone(), control_tx)
+        .map_err(|e| eprintln!("beemu: no control socket: {e}"))
+        .ok();
     let ui = if headless {
         None
     } else {
@@ -3367,8 +3433,9 @@ fn run_on_hardware(
     // chosen to make the measurement finish sooner stopped it finishing.
     const KEYS_IDLE_ROUNDS: u32 = 30;
     const KEYS_MAX: u32 = 3;
+    let mut sci_asserted = false;
 
-    loop {
+    'run: loop {
         if dbg && rounds.is_multiple_of(16) {
             let t = start.elapsed().as_secs_f64();
             let ex = machine.pio_exits + machine.mmio_exits;
@@ -3703,6 +3770,29 @@ fn run_on_hardware(
         if acpi_pm.borrow_mut().take_request() == beemu_devices::PowerRequest::PowerOff {
             println!("beemu: the guest asked to be powered off");
             break;
+        }
+        // The power button, from whoever is holding the machine's controls.
+        while let Ok(c) = control_rx.try_recv() {
+            match c {
+                beemu::control::Command::PowerButton => {
+                    println!("beemu: the power button was pressed");
+                    acpi_pm.borrow_mut().raise(beemu_devices::acpi_pm::STS_PWRBTN);
+                }
+                beemu::control::Command::Reset => restart_machine("the reset button was pressed"),
+                beemu::control::Command::PowerOff => {
+                    println!("beemu: switched off at the wall");
+                    break 'run;
+                }
+            }
+        }
+        // The SCI follows the fixed events: held while one is both raised
+        // and enabled, as the chipset holds it. Without this a power button
+        // press set a status bit no interrupt ever announced, and the guest
+        // never knew to shut down.
+        let sci = acpi_pm.borrow().sci_pending();
+        if sci != sci_asserted {
+            sci_asserted = sci;
+            pic.borrow_mut().set_line(beemu::acpi::SCI_IRQ, sci);
         }
         if pci_hb.borrow_mut().take_reset() {
             restart_machine("the guest reset the chipset");

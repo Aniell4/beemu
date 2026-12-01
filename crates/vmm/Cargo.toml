@@ -19,6 +19,9 @@ beemu-mem.workspace = true
 beemu-platform.workspace = true
 beemu-timing.workspace = true
 beemu-uefi.workspace = true
+# Already in the tree through the KVM crate: for the user id behind the
+# runtime directory and free space on the dashboard's disks.
+libc = "0.2"
 
 [build-dependencies]
 beemu-uefi.workspace = true

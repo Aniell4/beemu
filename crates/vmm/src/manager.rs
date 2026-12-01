@@ -25,7 +25,7 @@
 //! field, Enter launches. There is nothing to discover because there is
 //! nothing hidden: every field of a machine is on screen at once.
 
-use crate::config::{DiskBus, DiskSpec, Engine, MachineConfig};
+use crate::config::{DiskBus, DiskSpec, Engine, Firmware, MachineConfig};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -107,6 +107,16 @@ pub fn render(c: &MachineConfig) -> String {
         }
     ));
     s.push_str(&format!("memory = {}\n", c.memory_mib));
+    s.push_str(&format!("cpus = {}\n", c.cpus));
+    s.push_str(&format!(
+        "firmware = {}\n",
+        match c.firmware {
+            Firmware::Bios => "bios",
+            Firmware::Uefi => "uefi",
+        }
+    ));
+    s.push_str(&format!("tpm = {}\n", if c.tpm { "yes" } else { "no" }));
+    s.push_str(&format!("secure_boot = {}\n", if c.secure_boot { "yes" } else { "no" }));
     if let Some(b) = &c.boot_image {
         s.push_str(&format!("boot = {}\n", b.display()));
     }
@@ -165,6 +175,20 @@ pub fn parse(text: &str) -> MachineConfig {
                     c.memory_mib = v;
                 }
             }
+            "cpus" => {
+                if let Ok(v) = value.parse() {
+                    c.cpus = v;
+                }
+            }
+            "firmware" => {
+                c.firmware = if value == "uefi" {
+                    Firmware::Uefi
+                } else {
+                    Firmware::Bios
+                }
+            }
+            "tpm" => c.tpm = matches!(value, "yes" | "true" | "1" | "on"),
+            "secure_boot" => c.secure_boot = matches!(value, "yes" | "true" | "1" | "on"),
             "boot" => c.boot_image = Some(PathBuf::from(value)),
             "disk" => c.disks.push(parse_disk_line(value)),
             "network" => {
@@ -226,6 +250,20 @@ pub fn launch_command(exe: &Path, c: &MachineConfig) -> Vec<String> {
         }
         .into(),
     );
+    v.push("--cpus".into());
+    v.push(c.cpus.to_string());
+    v.push("--firmware".into());
+    v.push(
+        match c.firmware {
+            Firmware::Bios => "bios",
+            Firmware::Uefi => "uefi",
+        }
+        .into(),
+    );
+    v.push("--tpm".into());
+    v.push(if c.tpm { "on" } else { "off" }.into());
+    v.push("--secure-boot".into());
+    v.push(if c.secure_boot { "on" } else { "off" }.into());
     for d in &c.disks {
         v.push(
             match d.bus {
@@ -478,6 +516,11 @@ mod tests {
             name: "win11".into(),
             engine: Engine::Hardware,
             memory_mib: 8192,
+            // Away from every default, so a field the file forgets shows.
+            cpus: 6,
+            firmware: Firmware::Uefi,
+            tpm: false,
+            secure_boot: true,
             boot_image: Some("/iso/win.iso".into()),
             ..MachineConfig::default()
         };
@@ -565,6 +608,10 @@ mod tests {
         assert_eq!(rebuilt.disks[0].path, c.disks[0].path);
         assert_eq!(rebuilt.disks[0].size_gib, 64);
         assert_eq!(rebuilt.disks[0].bus, DiskBus::Sata);
+        assert_eq!(rebuilt.cpus, 6);
+        assert_eq!(rebuilt.firmware, Firmware::Uefi);
+        assert!(!rebuilt.tpm);
+        assert!(rebuilt.secure_boot);
         assert_eq!(rest, vec!["/iso/win.iso"], "the boot image is positional");
     }
 

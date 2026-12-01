@@ -113,3 +113,23 @@ BEEMU_HEADLESS=1 cargo run      # headless: dumps the VGA text buffer to stdout
 cargo test                      # decoder + interpreter unit tests
 cargo clippy --all-targets      # zero warnings
 ```
+
+### Machines and the dashboard
+
+A machine can be described on the command line instead of in variables:
+
+```sh
+beemu --name win --engine hardware --memory 4096 --cpus 4 --firmware uefi \
+      --tpm on --secure-boot off --sata /vm/win.img:64 --headless [disc.iso]
+```
+
+Saved machines are `key = value` files in `~/.local/share/beemu/machines/`.
+`beemu --dashboard` serves a page on `http://127.0.0.1:8642/` (`--port` to
+change it) that lists them, starts them, shows each running machine's screen
+live and takes keyboard and mouse input for it, presses its power and reset
+buttons, edits its settings, and shows what it costs the host. Machines
+started from a terminal appear there too: every running machine keeps a
+control socket in `$XDG_RUNTIME_DIR/beemu/<pid>/` (protocol in
+`crates/vmm/src/control.rs`). A machine started from the dashboard runs as its
+own process and keeps running if the dashboard stops; its output goes to
+`~/.local/share/beemu/machines/logs/`.

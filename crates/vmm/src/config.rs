@@ -57,12 +57,29 @@ pub enum DiskBus {
     Ide,
 }
 
+/// Which firmware the board starts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Firmware {
+    /// The legacy BIOS in the low megabyte.
+    #[default]
+    Bios,
+    /// beemu's own UEFI, from the flash part. Hardware engine only.
+    Uefi,
+}
+
 /// Everything about a machine.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MachineConfig {
     pub name: String,
     pub engine: Engine,
     pub memory_mib: u64,
+    /// Processors. Only the hardware engine runs more than one.
+    pub cpus: u32,
+    pub firmware: Firmware,
+    /// Whether a TPM 2.0 is fitted.
+    pub tpm: bool,
+    /// Secure Boot switched on in the firmware's settings (UEFI only).
+    pub secure_boot: bool,
     /// What to boot: an optical image, or nothing.
     pub boot_image: Option<PathBuf>,
     pub disks: Vec<DiskSpec>,
@@ -80,6 +97,10 @@ impl Default for MachineConfig {
             name: "beemu".into(),
             engine: Engine::default(),
             memory_mib: 256,
+            cpus: 4,
+            firmware: Firmware::default(),
+            tpm: true,
+            secure_boot: false,
             boot_image: None,
             disks: Vec::new(),
             network: Some("beemu0".into()),
@@ -97,31 +118,50 @@ impl MachineConfig {
     /// builds devices, they cannot be listed, printed, saved or edited, and
     /// nothing can describe two machines at once.
     pub fn from_env() -> Self {
+        Self::from_vars(|k| std::env::var(k).ok())
+    }
+
+    /// The same, from any source of variables — another process's
+    /// environment, for one, which is how the dashboard describes a machine
+    /// that was started from a terminal rather than from its library.
+    pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Self {
+        let num = |k: &str| var(k).and_then(|v| v.parse::<u64>().ok());
         let mut c = Self::default();
-        if std::env::var("BEEMU_KVM").is_ok() {
+        if var("BEEMU_KVM").is_some() {
             c.engine = Engine::Hardware;
         }
-        if let Some(mib) = env_u64("BEEMU_RAM_MB") {
+        if let Some(mib) = num("BEEMU_RAM_MB") {
             c.memory_mib = mib;
         }
-        c.display = std::env::var("BEEMU_HEADLESS").is_err();
-        c.autotype = std::env::var("BEEMU_KEYS").ok().map(|s| s.replace("\\n", "\n"));
-
-        if let Ok(path) = std::env::var("BEEMU_SATA") {
-            c.disks.push(DiskSpec {
-                path: path.into(),
-                size_gib: env_u64("BEEMU_SATA_GIB").unwrap_or(DEFAULT_DISK_GIB),
-                bus: DiskBus::Sata,
-                read_only: false,
-            });
+        c.display = var("BEEMU_HEADLESS").is_none();
+        c.autotype = var("BEEMU_KEYS").map(|s| s.replace("\\n", "\n"));
+        if let Some(name) = var("BEEMU_NAME") {
+            c.name = name;
         }
-        if let Ok(path) = std::env::var("BEEMU_DISK") {
-            c.disks.push(DiskSpec {
-                path: path.into(),
-                size_gib: env_u64("BEEMU_DISK_GIB").unwrap_or(DEFAULT_DISK_GIB),
-                bus: DiskBus::Ide,
-                read_only: false,
-            });
+        if let Some(n) = num("BEEMU_CPUS") {
+            c.cpus = n as u32;
+        }
+        if var("BEEMU_FIRMWARE").is_some_and(|v| v.eq_ignore_ascii_case("uefi")) {
+            c.firmware = Firmware::Uefi;
+        }
+        c.tpm = var("BEEMU_TPM").is_none_or(|v| v != "off" && v != "0");
+        c.secure_boot = var("BEEMU_SECUREBOOT").is_some_and(|v| v == "on" || v == "1");
+        if var("BEEMU_NETWORK").is_some_and(|v| v == "none") {
+            c.network = None;
+        }
+
+        for (bus, path, size) in [
+            (DiskBus::Sata, "BEEMU_SATA", "BEEMU_SATA_GIB"),
+            (DiskBus::Ide, "BEEMU_DISK", "BEEMU_DISK_GIB"),
+        ] {
+            if let Some(path) = var(path) {
+                c.disks.push(DiskSpec {
+                    path: path.into(),
+                    size_gib: num(size).unwrap_or(DEFAULT_DISK_GIB),
+                    bus,
+                    read_only: false,
+                });
+            }
         }
         c
     }
@@ -152,6 +192,18 @@ impl MachineConfig {
                     _ => {}
                 },
                 "--headless" => self.display = false,
+                "--cpus" => {
+                    if let Some(v) = it.next().and_then(|v| v.parse().ok()) {
+                        self.cpus = v;
+                    }
+                }
+                "--firmware" => match it.next().as_deref() {
+                    Some("uefi") => self.firmware = Firmware::Uefi,
+                    Some("bios") => self.firmware = Firmware::Bios,
+                    _ => {}
+                },
+                "--tpm" => self.tpm = it.next().as_deref() != Some("off"),
+                "--secure-boot" => self.secure_boot = it.next().as_deref() == Some("on"),
                 "--no-network" => self.network = None,
                 "--network" => self.network = it.next(),
                 // `--disk path[:size][:bus]`, so a whole disk is one argument
@@ -206,6 +258,75 @@ impl MachineConfig {
         )
     }
 
+    /// Hand this machine to the code that builds it, which still reads the
+    /// environment.
+    ///
+    /// The other half of `from_env`. Without it the command line the manager
+    /// launches with — `--name`, `--memory`, `--sata` — was parsed by nothing:
+    /// the binary took its first argument for a disk image, so a machine
+    /// started from the manager tried to boot a file called `--name`.
+    ///
+    /// Only what the machine can actually be built with is exported: one disk
+    /// per variable, as the variables have always been. Anything beyond that
+    /// is reported rather than dropped without a word.
+    pub fn export_env(&self) {
+        fn put(k: &str, v: impl AsRef<std::ffi::OsStr>) {
+            std::env::set_var(k, v);
+        }
+        fn flag(k: &str, on: bool) {
+            if on {
+                std::env::set_var(k, "1");
+            } else {
+                std::env::remove_var(k);
+            }
+        }
+        put("BEEMU_NAME", &self.name);
+        flag("BEEMU_KVM", self.engine == Engine::Hardware);
+        put("BEEMU_RAM_MB", self.memory_mib.to_string());
+        put("BEEMU_CPUS", self.cpus.to_string());
+        put(
+            "BEEMU_FIRMWARE",
+            match self.firmware {
+                Firmware::Bios => "bios",
+                Firmware::Uefi => "uefi",
+            },
+        );
+        put("BEEMU_TPM", if self.tpm { "on" } else { "off" });
+        put("BEEMU_SECUREBOOT", if self.secure_boot { "on" } else { "off" });
+        flag("BEEMU_HEADLESS", !self.display);
+        match &self.network {
+            None => put("BEEMU_NETWORK", "none"),
+            Some(n) => {
+                std::env::remove_var("BEEMU_NETWORK");
+                if n != "beemu0" {
+                    eprintln!("beemu: the network is always beemu0; {n} is not used");
+                }
+            }
+        }
+        for (bus, var, size) in [
+            (DiskBus::Sata, "BEEMU_SATA", "BEEMU_SATA_GIB"),
+            (DiskBus::Ide, "BEEMU_DISK", "BEEMU_DISK_GIB"),
+        ] {
+            let mut on = self.disks_on(bus);
+            match on.next() {
+                Some(d) => {
+                    put(var, &d.path);
+                    put(size, d.size_gib.to_string());
+                    if d.read_only {
+                        eprintln!("beemu: {} cannot be attached read-only yet", d.path.display());
+                    }
+                }
+                None => {
+                    std::env::remove_var(var);
+                    std::env::remove_var(size);
+                }
+            }
+            for d in on {
+                eprintln!("beemu: only one disk per controller; {} is not attached", d.path.display());
+            }
+        }
+    }
+
     /// The disks on one controller, in the order they were given.
     pub fn disks_on(&self, bus: DiskBus) -> impl Iterator<Item = &DiskSpec> {
         self.disks.iter().filter(move |d| d.bus == bus)
@@ -217,9 +338,6 @@ impl MachineConfig {
 /// way.
 pub const DEFAULT_DISK_GIB: u64 = 16;
 
-fn env_u64(name: &str) -> Option<u64> {
-    std::env::var(name).ok().and_then(|v| v.parse().ok())
-}
 
 /// `path`, `path:size`, or `path:size:ro`.
 fn parse_disk(spec: &str, bus: DiskBus) -> DiskSpec {
@@ -269,6 +387,35 @@ mod tests {
         assert_eq!(c.name, "test");
         assert!(!c.display);
         assert_eq!(rest, vec!["alpine.iso"], "the boot image survives");
+    }
+
+    /// What the command line says is what the machine is built from: the
+    /// arguments, exported, read back as the same machine. The manager's
+    /// launches depended on this half and nothing implemented it.
+    #[test]
+    fn the_command_line_reaches_the_environment() {
+        let mut c = MachineConfig::default();
+        let rest = c.apply_args(
+            [
+                "--name", "win", "--engine", "hardware", "--memory", "4096", "--cpus", "2",
+                "--firmware", "uefi", "--tpm", "off", "--secure-boot", "on", "--sata",
+                "/vm/w.img:64", "--no-network", "--headless", "x.iso",
+            ]
+            .map(String::from),
+        );
+        assert_eq!(rest, ["x.iso"]);
+        c.export_env();
+        let back = MachineConfig::from_env();
+        assert_eq!(back.name, "win");
+        assert_eq!(back.engine, Engine::Hardware);
+        assert_eq!(back.memory_mib, 4096);
+        assert_eq!(back.cpus, 2);
+        assert_eq!(back.firmware, Firmware::Uefi);
+        assert!(!back.tpm);
+        assert!(back.secure_boot);
+        assert_eq!(back.network, None);
+        assert!(!back.display);
+        assert_eq!(back.disks, c.disks);
     }
 
     /// A disk is one argument, and the common case is just a path.

@@ -1,0 +1,734 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="beemu-token" content="{{TOKEN}}">
+<title>beemu</title>
+<style>
+:root {
+  --bg: #eef1f4; --pane: #ffffff; --pane2: #f6f8fa; --side: #e6eaee; --line: #d5dbe1;
+  --text: #1d2730; --dim: #5c6b78; --accent: #0b6bcb; --accent2: #e3effb;
+  --ok: #2e9d4f; --warn: #c98a00; --bad: #c8362b; --title: #2b3540; --titletext: #e9eef2;
+  --shadow: 0 1px 2px rgba(0,0,0,.08), 0 2px 8px rgba(0,0,0,.05);
+  --mono: ui-monospace, "JetBrains Mono", "DejaVu Sans Mono", monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #15191d; --pane: #1d2227; --pane2: #232a30; --side: #191e22; --line: #2e363d;
+    --text: #dde4ea; --dim: #8d9ba7; --accent: #4ea1f3; --accent2: #1b3248;
+    --title: #0f1215; --titletext: #dde4ea; --shadow: 0 1px 2px rgba(0,0,0,.4);
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #15191d; --pane: #1d2227; --pane2: #232a30; --side: #191e22; --line: #2e363d;
+  --text: #dde4ea; --dim: #8d9ba7; --accent: #4ea1f3; --accent2: #1b3248;
+  --title: #0f1215; --titletext: #dde4ea; --shadow: 0 1px 2px rgba(0,0,0,.4);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { background: var(--bg); color: var(--text); font: 13px/1.4 system-ui, "Segoe UI", Cantarell, sans-serif;
+  display: grid; grid-template-rows: auto 1fr auto; overflow: hidden; }
+button { font: inherit; color: inherit; }
+svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+
+/* title bar and toolbar */
+.titlebar { background: var(--title); color: var(--titletext); display: flex; align-items: center; gap: 4px;
+  padding: 0 10px; height: 44px; border-bottom: 1px solid #000; }
+.brand { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 15px; margin-right: 14px; letter-spacing: .2px; }
+.brand .mark { width: 22px; height: 22px; border-radius: 5px; background: linear-gradient(135deg,#f5b400,#e07000);
+  display: grid; place-items: center; color: #201300; font-weight: 800; font-size: 13px; }
+.tool { background: transparent; border: 1px solid transparent; border-radius: 5px; padding: 5px 9px; color: var(--titletext);
+  display: inline-flex; align-items: center; gap: 6px; cursor: pointer; white-space: nowrap; }
+.tool:hover:not(:disabled) { background: rgba(255,255,255,.09); border-color: rgba(255,255,255,.12); }
+.tool:disabled { opacity: .38; cursor: default; }
+.tool.on svg { color: #5fd37f; } .tool.off svg { color: #ff7a6e; } .tool.soft svg { color: #f3c64d; }
+.sep { width: 1px; height: 24px; background: rgba(255,255,255,.15); margin: 0 6px; }
+.spacer { flex: 1; }
+.hostchip { font-size: 12px; opacity: .8; display: flex; gap: 12px; }
+
+/* layout */
+.main { display: grid; grid-template-columns: 250px 1fr; min-height: 0; }
+.library { background: var(--side); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+.library h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin: 12px 12px 6px; }
+.search { margin: 0 10px 8px; padding: 6px 9px; border: 1px solid var(--line); border-radius: 5px; background: var(--pane); color: var(--text); }
+.tree { overflow: auto; flex: 1; padding: 0 6px 10px; }
+.node { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 5px; cursor: pointer; user-select: none; }
+.node:hover { background: rgba(127,127,127,.12); }
+.node.sel { background: var(--accent); color: #fff; }
+.node.sel .sub { color: rgba(255,255,255,.8); }
+.node .vm { position: relative; }
+.node .badge { position: absolute; right: -4px; bottom: -3px; width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--side); background: transparent; }
+.node.sel .badge { border-color: var(--accent); }
+.badge.run { background: var(--ok); }
+.node .sub { font-size: 11px; color: var(--dim); }
+.node .label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group { display: flex; align-items: center; gap: 6px; padding: 6px 8px; color: var(--dim); font-weight: 600; }
+
+.content { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.tabs { display: flex; gap: 2px; background: var(--side); border-bottom: 1px solid var(--line); padding: 6px 8px 0; overflow-x: auto; }
+.tab { display: flex; align-items: center; gap: 7px; padding: 7px 10px; border: 1px solid transparent; border-bottom: none;
+  border-radius: 6px 6px 0 0; cursor: pointer; color: var(--dim); white-space: nowrap; }
+.tab:hover { color: var(--text); }
+.tab.sel { background: var(--pane); border-color: var(--line); color: var(--text); margin-bottom: -1px; }
+.tab .x { opacity: .5; border: none; background: none; padding: 0 2px; cursor: pointer; }
+.tab .x:hover { opacity: 1; }
+.view { flex: 1; overflow: auto; background: var(--pane); min-height: 0; }
+
+/* machine page */
+.vmhead { display: flex; align-items: center; gap: 12px; padding: 16px 22px 0; }
+.vmhead h1 { font-size: 21px; font-weight: 600; margin: 0; }
+.state { font-size: 12px; padding: 2px 9px; border-radius: 99px; background: var(--pane2); color: var(--dim); border: 1px solid var(--line); }
+.state.run { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, transparent); background: color-mix(in srgb, var(--ok) 10%, transparent); }
+.subtabs { display: flex; gap: 18px; padding: 10px 22px 0; border-bottom: 1px solid var(--line); }
+.subtab { padding: 8px 0; cursor: pointer; color: var(--dim); border-bottom: 2px solid transparent; }
+.subtab.sel { color: var(--text); border-color: var(--accent); }
+.summary { display: grid; grid-template-columns: minmax(300px, 1fr) minmax(300px, 1.1fr); gap: 22px; padding: 18px 22px 28px; }
+@media (max-width: 1100px) { .summary { grid-template-columns: 1fr; } }
+.card { background: var(--pane); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow); }
+.card h3 { margin: 0; padding: 10px 14px; font-size: 12px; text-transform: uppercase; letter-spacing: .07em; color: var(--dim); border-bottom: 1px solid var(--line); }
+.actions { display: flex; flex-direction: column; padding: 8px; }
+.action { display: flex; gap: 10px; align-items: center; padding: 8px 10px; border-radius: 6px; border: none; background: none; cursor: pointer; text-align: left; color: var(--accent); font-weight: 500; }
+.action:hover:not(:disabled) { background: var(--accent2); }
+.action:disabled { color: var(--dim); opacity: .6; cursor: default; }
+table.dev { width: 100%; border-collapse: collapse; }
+table.dev td { padding: 7px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+table.dev tr:last-child td { border-bottom: none; }
+table.dev td:first-child { width: 42%; white-space: nowrap; }
+table.dev td.k { display: flex; gap: 9px; align-items: center; }
+table.dev td.k svg { color: var(--dim); }
+table.dev .muted, .muted { color: var(--dim); }
+.mono { font-family: var(--mono); font-size: 12px; word-break: break-all; }
+.thumbwrap { padding: 12px; display: grid; place-items: center; }
+.thumb { width: 100%; aspect-ratio: 4/3; background: #000; border-radius: 6px; display: grid; place-items: center; overflow: hidden; position: relative; cursor: pointer; }
+.thumb canvas { width: 100%; height: 100%; object-fit: contain; image-rendering: auto; }
+.thumb .off { color: #7d8a95; font-size: 13px; text-align: center; }
+.thumb .play { position: absolute; inset: 0; display: grid; place-items: center; }
+.thumb .play span { background: rgba(0,0,0,.55); color: #fff; padding: 10px 16px; border-radius: 30px; display: flex; gap: 8px; align-items: center; }
+.perf { display: grid; grid-template-columns: 1fr 1fr; gap: 1px; background: var(--line); }
+.metric { background: var(--pane); padding: 10px 14px; }
+.metric .v { font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.metric .l { font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: .06em; }
+.metric canvas { width: 100%; height: 34px; display: block; margin-top: 4px; }
+.col { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+
+/* console */
+.console { display: flex; flex-direction: column; height: 100%; background: #0b0d0f; }
+.cbar { display: flex; gap: 6px; align-items: center; padding: 6px 10px; background: var(--pane2); border-bottom: 1px solid var(--line); }
+.cbtn { border: 1px solid var(--line); background: var(--pane); padding: 4px 10px; border-radius: 5px; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
+.cbtn:hover { border-color: var(--accent); }
+.cbtn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.screenarea { flex: 1; min-height: 0; overflow: hidden; position: relative; display: grid; place-items: center; }
+/* Positioned against the area itself, so the percentages are of the space
+   there is rather than of the canvas's own height: in a grid track the
+   screen sized itself and ran off the bottom, taskbar and all. */
+#screen { position: absolute; inset: 0; margin: auto; max-width: 100%; max-height: 100%; outline: none; background: #000; cursor: default; }
+#screen.grabbed { cursor: none; box-shadow: 0 0 0 2px var(--accent); }
+.screenarea.oneone { overflow: auto; display: block; }
+.screenarea.oneone #screen { position: static; max-width: none; max-height: none; }
+.hint { color: var(--dim); font-size: 12px; margin-left: auto; }
+.blank { color: #8a96a0; text-align: center; padding: 40px; }
+
+/* settings */
+.settings { display: grid; grid-template-columns: 250px 1fr; min-height: 100%; }
+.hwlist { border-right: 1px solid var(--line); background: var(--pane2); padding: 10px 0; }
+.hwitem { display: grid; grid-template-columns: 20px 1fr; gap: 2px 10px; padding: 8px 14px; cursor: pointer; align-items: center; }
+.hwitem:hover { background: rgba(127,127,127,.1); }
+.hwitem.sel { background: var(--accent); color: #fff; }
+.hwitem.sel .muted { color: rgba(255,255,255,.8); }
+.hwitem .muted { grid-column: 2; font-size: 11px; }
+.hwpane { padding: 20px 26px; max-width: 760px; }
+.hwpane h2 { margin: 0 0 14px; font-size: 16px; font-weight: 600; }
+.field { margin: 14px 0; }
+.field > label, .field > .lbl { display: block; font-weight: 600; margin-bottom: 6px; }
+.field .help { color: var(--dim); font-size: 12px; margin-top: 4px; }
+input[type=text], input[type=number], select { background: var(--pane); color: var(--text); border: 1px solid var(--line); border-radius: 5px; padding: 6px 8px; font: inherit; }
+input[type=text] { width: 100%; }
+input[type=range] { width: 100%; accent-color: var(--accent); }
+.row { display: flex; gap: 10px; align-items: center; }
+.disk { display: grid; grid-template-columns: 1fr 90px 90px 34px; gap: 8px; margin-bottom: 8px; }
+.btn { border: 1px solid var(--line); background: var(--pane); padding: 6px 14px; border-radius: 5px; cursor: pointer; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn:disabled { opacity: .5; cursor: default; }
+.savebar { display: flex; gap: 10px; align-items: center; padding: 14px 0 0; border-top: 1px solid var(--line); margin-top: 22px; }
+.note { padding: 9px 12px; background: color-mix(in srgb, var(--warn) 12%, transparent); border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent); border-radius: 6px; margin-bottom: 14px; }
+.err { color: var(--bad); }
+
+/* home */
+.home { padding: 26px 30px 40px; }
+.hero { display: flex; align-items: center; gap: 18px; margin-bottom: 24px; }
+.hero .mark { width: 54px; height: 54px; border-radius: 12px; background: linear-gradient(135deg,#f5b400,#e07000); display: grid; place-items: center; font-size: 28px; font-weight: 800; color: #201300; }
+.hero h1 { margin: 0; font-size: 26px; font-weight: 600; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 16px; }
+.tile { padding: 16px; cursor: pointer; display: flex; flex-direction: column; gap: 10px; }
+.tile:hover { border-color: var(--accent); }
+.tile .thumb { cursor: pointer; }
+.tile .t { font-weight: 600; display: flex; align-items: center; gap: 8px; }
+.tile.new { align-items: center; justify-content: center; color: var(--accent); min-height: 150px; border-style: dashed; }
+.hostgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 16px; margin-bottom: 26px; }
+.gauge { padding: 14px 16px; }
+.gauge .l { font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: .06em; }
+.gauge .v { font-size: 20px; font-weight: 600; margin: 4px 0 8px; font-variant-numeric: tabular-nums; }
+.bar { height: 6px; background: var(--pane2); border-radius: 3px; overflow: hidden; border: 1px solid var(--line); }
+.bar i { display: block; height: 100%; background: var(--accent); }
+.section-title { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin: 0 0 10px; }
+pre.log { margin: 0; padding: 14px 18px; font: 12px/1.45 var(--mono); white-space: pre-wrap; word-break: break-word; }
+
+.statusbar { display: flex; gap: 18px; align-items: center; padding: 4px 12px; font-size: 12px; color: var(--dim); background: var(--side); border-top: 1px solid var(--line); }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--dim); margin-right: 5px; }
+.dot.ok { background: var(--ok); }
+.toast { position: fixed; right: 16px; bottom: 34px; background: var(--title); color: var(--titletext); padding: 10px 14px; border-radius: 7px; box-shadow: 0 4px 18px rgba(0,0,0,.3); max-width: 420px; opacity: 0; transform: translateY(8px); transition: .2s; pointer-events: none; }
+.toast.show { opacity: 1; transform: none; }
+@media (max-width: 760px) { .main { grid-template-columns: 1fr; } .library { display: none; } .hostchip { display: none; } .tool span { display: none; } }
+</style>
+</head>
+<body>
+<header class="titlebar">
+  <div class="brand"><div class="mark">b</div>beemu</div>
+  <button class="tool on" id="t-start" title="Power on"><svg viewBox="0 0 24 24"><path d="M7 4l13 8-13 8z" fill="currentColor"/></svg><span>Power On</span></button>
+  <button class="tool soft" id="t-shutdown" title="Press the power button: the guest shuts itself down"><svg viewBox="0 0 24 24"><path d="M12 3v8"/><path d="M6.3 6.8a8 8 0 1 0 11.4 0"/></svg><span>Shut Down</span></button>
+  <button class="tool soft" id="t-reset" title="Press the reset button"><svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 3v6h6"/></svg><span>Reset</span></button>
+  <button class="tool off" id="t-off" title="Cut the power without asking the guest"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1" fill="currentColor"/></svg><span>Power Off</span></button>
+  <div class="sep"></div>
+  <button class="tool" id="t-console" title="Open the console"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg><span>Console</span></button>
+  <button class="tool" id="t-settings" title="Machine settings"><svg viewBox="0 0 24 24"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg><span>Settings</span></button>
+  <button class="tool" id="t-new" title="Create a new machine"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span>New Machine</span></button>
+  <div class="spacer"></div>
+  <div class="hostchip" id="hostchip"></div>
+  <button class="tool" id="t-theme" title="Light or dark"><svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+</header>
+<div class="main">
+  <aside class="library">
+    <h2>Library</h2>
+    <input class="search" id="search" placeholder="Search machines" aria-label="Search machines">
+    <div class="tree" id="tree"></div>
+  </aside>
+  <section class="content">
+    <nav class="tabs" id="tabs"></nav>
+    <div class="view" id="view"></div>
+  </section>
+</div>
+<footer class="statusbar" id="status"></footer>
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+const TOKEN = document.querySelector('meta[name="beemu-token"]').content;
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const ICON = {
+  vm: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>',
+  host: '<svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="7" rx="1.5"/><rect x="4" y="14" width="16" height="7" rx="1.5"/><path d="M8 6.5h.01M8 17.5h.01"/></svg>',
+  home: '<svg viewBox="0 0 24 24"><path d="M3 11l9-7 9 7"/><path d="M5 10v10h14V10"/></svg>',
+  mem: '<svg viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="10" rx="1"/><path d="M7 7v10M11 7v10M15 7v10M3 20h18"/></svg>',
+  cpu: '<svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>',
+  disk: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 15h.01M11 15h6"/></svg>',
+  cd: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/></svg>',
+  net: '<svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="5" rx="1"/><rect x="3" y="16" width="6" height="5" rx="1"/><rect x="15" y="16" width="6" height="5" rx="1"/><path d="M12 8v4M6 16v-2h12v2"/></svg>',
+  usb: '<svg viewBox="0 0 24 24"><path d="M12 2v15M12 2l-2 3h4zM12 13l-5-3V7M12 15l5-3V9"/><circle cx="12" cy="19" r="2.5"/></svg>',
+  sound: '<svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M17 8a5 5 0 0 1 0 8"/></svg>',
+  display: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>',
+  tpm: '<svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>',
+  fw: '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9z"/></svg>',
+  chip: '<svg viewBox="0 0 24 24"><path d="M4 7h16v10H4zM8 7V4M16 7V4M8 20v-3M16 20v-3"/></svg>',
+  play: '<svg viewBox="0 0 24 24"><path d="M7 4l13 8-13 8z" fill="currentColor"/></svg>',
+  edit: '<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg>',
+  trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>',
+  x: '<svg viewBox="0 0 24 24" style="width:12px;height:12px"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+  plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
+  opt: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2"/></svg>',
+};
+
+// ------------------------------------------------------------------ state
+let data = { host: {}, machines: [] };
+let selected = null;           // machine name chosen in the library
+let tabs = [];                 // open machine tabs, by name
+let active = "home";           // "home" or a machine name
+const sub = {};                // per machine: summary | console | settings | log
+const hist = {};               // per machine: arrays for the sparklines
+let lastTap = null;
+let drafts = {};               // settings being edited, per machine
+let media = [];
+
+async function api(path, body) {
+  const opts = { headers: { "X-Beemu-Token": TOKEN } };
+  if (body !== undefined) {
+    opts.method = "POST";
+    opts.headers["Content-Type"] = "application/x-www-form-urlencoded";
+    opts.body = new URLSearchParams(body).toString();
+  }
+  const r = await fetch(path, opts);
+  if (!r.ok) throw new Error(await r.text());
+  return r;
+}
+function toast(msg, bad) {
+  const t = $("#toast"); t.textContent = msg; t.style.background = bad ? "var(--bad)" : "";
+  t.classList.add("show"); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove("show"), 3500);
+}
+const byName = n => data.machines.find(m => m.config.name === n);
+const fmtBytes = (b, d = 1) => { if (!b) return "0 B"; const u = ["B","KB","MB","GB","TB"]; const i = Math.min(4, Math.floor(Math.log(b) / Math.log(1024))); return (b / 1024 ** i).toFixed(i ? d : 0) + " " + u[i]; };
+const fmtMem = mib => mib >= 1024 ? (mib / 1024).toFixed(mib % 1024 ? 1 : 0) + " GB" : mib + " MB";
+const fmtDur = s => { s = Math.max(0, s|0); const d = s / 86400 | 0, h = s / 3600 % 24 | 0, m = s / 60 % 60 | 0; return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : m ? `${m}m ${s % 60}s` : `${s}s`; };
+const base = p => String(p || "").split("/").pop();
+
+async function refresh() {
+  try {
+    const r = await api("/api/state");
+    data = await r.json();
+  } catch (e) { $("#status").innerHTML = `<span class="err">dashboard unreachable: ${esc(e.message)}</span>`; return; }
+  const h = data.host;
+  let tapRate = 0;
+  if (lastTap && h.now > lastTap.now) tapRate = ((h.tap_rx + h.tap_tx) - lastTap.v) / (h.now - lastTap.now);
+  lastTap = { now: h.now, v: h.tap_rx + h.tap_tx };
+  for (const m of data.machines) {
+    const k = m.config.name, r = m.running;
+    const H = hist[k] ??= { cpu: [], mem: [], disk: [], net: [] };
+    const push = (a, v) => { a.push(v); if (a.length > 60) a.shift(); };
+    // Of the machine's own processors, as a machine's monitor shows it: four
+    // busy processors are 100%, not 400%.
+    push(H.cpu, r ? Math.min(100, r.cpu / m.config.cpus) : 0); push(H.mem, r ? r.rss : 0);
+    push(H.disk, r ? r.read_bps + r.write_bps : 0); push(H.net, r && m.config.network ? tapRate : 0);
+  }
+  if (selected && !byName(selected)) selected = null;
+  tabs = tabs.filter(byName);
+  if (active !== "home" && !byName(active)) active = "home";
+  render(false);
+}
+
+// ------------------------------------------------------------------ render
+function render(full = true) {
+  renderTree(); renderTabs(); renderToolbar(); renderStatus();
+  // The address says what is open, so a machine's console can be bookmarked.
+  const want = active === "home" ? location.pathname : `#${encodeURIComponent(active)}/${sub[active] || "summary"}`;
+  if ((location.hash || location.pathname) !== want) history.replaceState(null, "", want);
+  const v = $("#view");
+  if (active === "home") { if (full || !v.dataset.home) { v.innerHTML = homeHTML(); v.dataset.home = 1; } else updateHome(); return; }
+  delete v.dataset.home;
+  const m = byName(active); const s = sub[active] ||= "summary";
+  if (full || v.dataset.for !== active || v.dataset.sub !== s) {
+    v.dataset.for = active; v.dataset.sub = s;
+    v.innerHTML = machineHTML(m, s);
+    if (s === "console") startConsole(m); else stopConsole();
+    if (s === "settings") bindSettings(m);
+    if (s === "log") loadLog(m);
+  } else updateMachine(m, s);
+}
+
+function renderTree() {
+  const q = $("#search").value.toLowerCase();
+  const items = data.machines.filter(m => m.config.name.toLowerCase().includes(q));
+  const lib = items.filter(m => m.file), ext = items.filter(m => !m.file);
+  const node = m => `<div class="node ${selected === m.config.name ? "sel" : ""}" data-name="${esc(m.config.name)}">
+      <span class="vm">${ICON.vm}<i class="badge ${m.running ? "run" : ""}"></i></span>
+      <span class="label">${esc(m.config.name)}<div class="sub">${m.running ? "Running · " + fmtDur(m.running.uptime) : "Powered off"}</div></span></div>`;
+  $("#tree").innerHTML = `<div class="group">${ICON.host} ${esc(data.host.hostname || "This computer")}</div>` +
+    (lib.map(node).join("") || `<div class="muted" style="padding:6px 10px">No machines yet.</div>`) +
+    (ext.length ? `<div class="group" style="margin-top:8px">Started elsewhere</div>` + ext.map(node).join("") : "");
+}
+function renderTabs() {
+  const t = name => `<div class="tab ${active === name ? "sel" : ""}" data-tab="${esc(name)}">${ICON.vm}${esc(name)}<button class="x" data-close="${esc(name)}" title="Close tab">${ICON.x}</button></div>`;
+  $("#tabs").innerHTML = `<div class="tab ${active === "home" ? "sel" : ""}" data-tab="home">${ICON.home}Home</div>` + tabs.map(t).join("");
+}
+function target() { const n = active !== "home" ? active : selected; return n ? byName(n) : null; }
+function renderToolbar() {
+  const m = target(), run = !!m?.running;
+  $("#t-start").disabled = !m || run || !m.file;
+  $("#t-shutdown").disabled = !run; $("#t-reset").disabled = !run; $("#t-off").disabled = !run;
+  $("#t-console").disabled = !m; $("#t-settings").disabled = !m || !m.file;
+  const h = data.host;
+  if (h.mem_total) $("#hostchip").innerHTML = `<span>load ${esc(h.load?.[0])}</span><span>${fmtBytes(h.mem_avail)} free of ${fmtBytes(h.mem_total, 0)}</span>`;
+}
+function renderStatus() {
+  const h = data.host, n = data.machines.filter(m => m.running).length;
+  $("#status").innerHTML = `<span><span class="dot ${h.kvm ? "ok" : ""}"></span>KVM ${h.kvm ? "available" : "unavailable"}</span>
+    <span>${n} of ${data.machines.length} machine${data.machines.length === 1 ? "" : "s"} running</span>
+    <span><span class="dot ${h.tap === "up" ? "ok" : ""}"></span>beemu0 ${h.tap ? esc(h.tap) : "not created"}${h.tap ? ` · ↓${fmtBytes(h.tap_rx)} ↑${fmtBytes(h.tap_tx)}` : ""}</span>
+    <span style="margin-left:auto">${esc(h.cpu)} · ${h.threads} threads · ${esc(h.kernel)}</span>`;
+}
+
+// ------------------------------------------------------------------ home
+function homeHTML() {
+  const h = data.host, memUsed = h.mem_total - h.mem_avail, rootUsed = h.root_total - h.root_free;
+  const pct = (a, b) => b ? Math.round(a / b * 100) : 0;
+  const tiles = data.machines.map(m => `<div class="card tile" data-open="${esc(m.config.name)}">
+      <div class="t">${ICON.vm}${esc(m.config.name)}<span class="state ${m.running ? "run" : ""}" style="margin-left:auto">${m.running ? "Running" : "Off"}</span></div>
+      ${thumbHTML(m, "h")}
+      <div class="muted">${fmtMem(m.config.memory_mib)} · ${m.config.cpus} CPU · ${m.config.firmware.toUpperCase()}${m.config.tpm ? " · TPM" : ""}</div></div>`).join("");
+  return `<div class="home">
+    <div class="hero"><div class="mark">b</div><div><h1>beemu</h1><div class="muted">${esc(h.hostname)} · ${esc(h.cpu)}</div></div></div>
+    <div class="section-title">This computer</div>
+    <div class="hostgrid">
+      <div class="card gauge"><div class="l">Processor load</div><div class="v" id="g-load">${esc(h.load?.[0])}</div><div class="bar"><i id="g-loadbar" style="width:${Math.min(100, pct(+h.load?.[0], h.threads))}%"></i></div><div class="muted" style="margin-top:6px">${h.threads} threads · 5 min ${esc(h.load?.[1])}</div></div>
+      <div class="card gauge"><div class="l">Memory</div><div class="v" id="g-mem">${fmtBytes(memUsed)} used</div><div class="bar"><i id="g-membar" style="width:${pct(memUsed, h.mem_total)}%"></i></div><div class="muted" style="margin-top:6px">${fmtBytes(h.mem_avail)} available of ${fmtBytes(h.mem_total, 0)}</div></div>
+      <div class="card gauge"><div class="l">System disk</div><div class="v">${fmtBytes(h.root_free)} free</div><div class="bar"><i style="width:${pct(rootUsed, h.root_total)}%"></i></div><div class="muted" style="margin-top:6px">of ${fmtBytes(h.root_total, 0)}</div></div>
+      <div class="card gauge"><div class="l">Virtualization</div><div class="v">${h.kvm ? "KVM ready" : "No KVM"}</div><div class="muted">Network beemu0: ${esc(h.tap || "created on first start")}</div><div class="muted">Up ${fmtDur(h.uptime)}</div></div>
+    </div>
+    <div class="section-title">Machines</div>
+    <div class="tiles">${tiles}<div class="card tile new" id="home-new">${ICON.plus}<b>Create a New Machine</b></div></div>
+  </div>`;
+}
+function updateHome() {
+  const h = data.host;
+  const el = $("#g-load"); if (!el || $$tiles() !== data.machines.length) { $("#view").innerHTML = homeHTML(); return; }
+  el.textContent = h.load?.[0]; $("#g-mem").textContent = fmtBytes(h.mem_total - h.mem_avail) + " used";
+  $("#g-loadbar").style.width = Math.min(100, Math.round(+h.load[0] / h.threads * 100)) + "%";
+  $("#g-membar").style.width = Math.round((h.mem_total - h.mem_avail) / h.mem_total * 100) + "%";
+  for (const m of data.machines) {
+    const tile = document.querySelector(`.tile[data-open="${CSS.escape(m.config.name)}"]`);
+    if (!tile) continue;
+    const st = tile.querySelector(".state"); st.textContent = m.running ? "Running" : "Off"; st.classList.toggle("run", !!m.running);
+    const th = tile.querySelector(".thumb");
+    if (!!m.running !== !!th.querySelector("canvas")) th.outerHTML = thumbHTML(m, "h");
+  }
+}
+const $$tiles = () => document.querySelectorAll(".tile[data-open]").length;
+
+// ------------------------------------------------------------------ machine
+const devices = m => {
+  const c = m.config, d = [];
+  d.push(["mem", "Memory", fmtMem(c.memory_mib)]);
+  d.push(["cpu", "Processors", `${c.cpus} · ${esc(data.host.cpu || "host model")}`]);
+  c.disks.forEach((k, i) => d.push(["disk", `Hard Disk ${c.disks.length > 1 ? i + 1 : ""} (SATA)`,
+    `${k.size_gib} GB${k.exists ? ` · ${fmtBytes(k.used)} on disk` : ` · <span class="err">missing</span>`}<div class="mono muted">${esc(k.path)}</div>`]));
+  d.push(["cd", "CD/DVD (SATA)", c.boot ? `${esc(base(c.boot))}${c.boot_exists ? "" : ` · <span class="err">missing</span>`}` : `<span class="muted">Empty</span>`]);
+  d.push(["net", "Network Adapter", c.network ? "Intel 82574L · NAT on beemu0" : `<span class="muted">Disconnected</span>`]);
+  d.push(["usb", "USB Controller", "Intel xHCI · USB 3.0 · keyboard and mouse"]);
+  d.push(["sound", "Sound Card", "Intel High Definition Audio"]);
+  d.push(["display", "Display", `VESA/GOP framebuffer · ${c.display ? "own window" : "dashboard console"}`]);
+  d.push(["tpm", "Trusted Platform Module", c.tpm ? "TPM 2.0 (CRB)" : `<span class="muted">Not present</span>`]);
+  d.push(["fw", "Firmware", c.firmware === "uefi" ? `beemu UEFI · Secure Boot ${c.secure_boot ? "on" : "off"}` : "beemu BIOS"]);
+  d.push(["chip", "Chipset", "Intel Q370 · Coffee Lake"]);
+  return d;
+};
+function thumbHTML(m, where) {
+  if (!m.running) return `<div class="thumb"><div class="off">${ICON.vm}<div>Powered off</div></div></div>`;
+  return `<div class="thumb" data-console="${esc(m.config.name)}"><canvas data-thumb="${m.running.pid}" data-where="${where}"></canvas></div>`;
+}
+function machineHTML(m, s) {
+  const c = m.config, r = m.running;
+  const head = `<div class="vmhead"><h1>${esc(c.name)}</h1><span class="state ${r ? "run" : ""}" id="vm-state">${r ? "Running" : "Powered off"}</span>
+    ${m.file ? "" : `<span class="state">started outside the library</span>`}</div>
+    <div class="subtabs">${["summary","console","settings","log"].map(x => `<div class="subtab ${s === x ? "sel" : ""}" data-sub="${x}">${x[0].toUpperCase() + x.slice(1)}</div>`).join("")}</div>`;
+  if (s === "console") return `<div class="console">
+      <div class="cbar">
+        <button class="cbtn" id="c-cad" title="Send Ctrl+Alt+Delete">Ctrl+Alt+Del</button>
+        <button class="cbtn" id="c-fit" title="Scale to fit or show at actual size">Fit</button>
+        <button class="cbtn" id="c-shot" title="Save a screenshot">Screenshot</button>
+        <span class="hint" id="c-hint">Click the screen to type into the machine · Ctrl+Alt releases</span>
+      </div>
+      <div class="screenarea" id="screenarea">${r ? `<canvas id="screen" tabindex="0"></canvas>` : `<div class="blank">${ICON.vm}<p>This machine is powered off.</p>${m.file ? `<button class="btn primary" data-act="start">Power on</button>` : ""}</div>`}</div></div>`;
+  if (s === "settings") return head + settingsHTML(m);
+  if (s === "log") return head + `<pre class="log" id="log">Loading…</pre>`;
+  return head + `<div class="summary">
+    <div class="col">
+      <div class="card"><div class="actions">
+        <button class="action" data-act="start" ${r || !m.file ? "disabled" : ""}>${ICON.play} Power on this machine</button>
+        <button class="action" data-sub="console">${ICON.display} Open the console</button>
+        <button class="action" data-sub="settings" ${m.file ? "" : "disabled"}>${ICON.edit} Edit machine settings</button>
+        <button class="action" data-act="delete" ${r || !m.file ? "disabled" : ""} style="color:var(--bad)">${ICON.trash} Remove from library</button>
+      </div></div>
+      <div class="card"><h3>Devices</h3><table class="dev">${devices(m).map(([i, k, v]) => `<tr><td class="k">${ICON[i]}${k}</td><td>${v}</td></tr>`).join("")}</table></div>
+    </div>
+    <div class="col">
+      <div class="card"><div class="thumbwrap">${thumbHTML(m, "s")}</div></div>
+      <div class="card"><h3>Performance</h3><div class="perf" id="perf">${perfHTML(m)}</div></div>
+      <div class="card"><h3>Machine details</h3><table class="dev" id="details">${detailsHTML(m)}</table></div>
+    </div></div>`;
+}
+function perfHTML(m) {
+  const r = m.running || {};
+  return [["cpu", `Processor (${m.config.cpus})`, r.pid ? Math.min(100, r.cpu / m.config.cpus).toFixed(0) + "%" : "—"], ["mem", "Memory in use", r.pid ? fmtBytes(r.rss) : "—"],
+          ["disk", "Disk", r.pid ? fmtBytes(r.read_bps + r.write_bps) + "/s" : "—"], ["net", "Network (beemu0)", r.pid && m.config.network ? fmtBytes(hist[m.config.name]?.net.at(-1) || 0) + "/s" : "—"]]
+    .map(([k, l, v]) => `<div class="metric"><div class="l">${l}</div><div class="v">${v}</div><canvas data-spark="${k}"></canvas></div>`).join("");
+}
+function detailsHTML(m) {
+  const c = m.config, r = m.running;
+  const rows = [["State", r ? `Running for ${fmtDur(r.uptime)}` : "Powered off"],
+    ["Process", r ? `${r.pid} · ${r.threads} threads` : "—"],
+    ["Engine", c.engine === "hardware" ? "Hardware (KVM)" : esc(c.engine)],
+    ["Disk written", r ? fmtBytes(r.write_total) + " this run" : "—"],
+    ["Configuration", m.file ? `<span class="mono">${esc(m.file)}</span>` : "Environment of the running process"],
+    ["Log", m.log ? `<span class="mono">${esc(m.log)}</span>` : "—"]];
+  return rows.map(([k, v]) => `<tr><td class="muted">${k}</td><td>${v}</td></tr>`).join("");
+}
+function updateMachine(m, s) {
+  const st = $("#vm-state"); if (st) { st.textContent = m.running ? "Running" : "Powered off"; st.classList.toggle("run", !!m.running); }
+  if (s === "summary") {
+    const th = $(".thumbwrap"); const wantCanvas = !!m.running;
+    if (th && wantCanvas !== !!th.querySelector("canvas")) { $("#view").innerHTML = machineHTML(m, s); }
+    const p = $("#perf"); if (p) p.innerHTML = perfHTML(m);
+    const d = $("#details"); if (d) d.innerHTML = detailsHTML(m);
+    $$(".action[data-act=start]").forEach(b => b.disabled = !!m.running || !m.file);
+    $$(".action[data-act=delete]").forEach(b => b.disabled = !!m.running || !m.file);
+    drawSparks(m);
+  }
+  if (s === "console") { const has = !!$("#screen"); if (has !== !!m.running) { $("#view").innerHTML = machineHTML(m, s); m.running ? startConsole(m) : stopConsole(); } }
+  if (s === "log") loadLog(m);
+}
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+function drawSparks(m) {
+  const H = hist[m.config.name]; if (!H) return;
+  for (const cv of $$("canvas[data-spark]")) {
+    const a = H[cv.dataset.spark], w = cv.clientWidth, h = cv.clientHeight; if (!w) continue;
+    cv.width = w * devicePixelRatio; cv.height = h * devicePixelRatio;
+    const g = cv.getContext("2d"); g.scale(devicePixelRatio, devicePixelRatio);
+    const max = cv.dataset.spark === "cpu" ? Math.max(100, ...a) : Math.max(1, ...a) * 1.15;
+    const col = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim();
+    g.beginPath(); a.forEach((v, i) => { const x = w - (a.length - 1 - i) * (w / 59), y = h - v / max * (h - 2) - 1; i ? g.lineTo(x, y) : g.moveTo(x, y); });
+    g.strokeStyle = col; g.lineWidth = 1.5; g.stroke();
+    g.lineTo(w, h); g.lineTo(w - (a.length - 1) * (w / 59), h); g.closePath(); g.globalAlpha = .12; g.fillStyle = col; g.fill();
+  }
+}
+
+// ------------------------------------------------------------------ thumbnails
+async function drawThumbs() {
+  for (const cv of $$("canvas[data-thumb]")) {
+    try { await drawScreen(cv, +cv.dataset.thumb, cv.dataset.where === "s" ? 2 : 4); } catch {}
+  }
+}
+setInterval(drawThumbs, 2500);
+
+// ------------------------------------------------------------------ screens
+const VGA = [0x000000,0x0000AA,0x00AA00,0x00AAAA,0xAA0000,0xAA00AA,0xAA5500,0xAAAAAA,0x555555,0x5555FF,0x55FF55,0x55FFFF,0xFF5555,0xFF55FF,0xFFFF55,0xFFFFFF].map(v => "#" + v.toString(16).padStart(6, "0"));
+const CP437 = Array.from(" ☺☻♥♦♣♠•◘○◙♂♀♪♫☼►◄↕‼¶§▬↨↑↓→←∟↔▲▼ !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~⌂ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ ");
+async function drawScreen(cv, pid, scale = 1) {
+  const r = await api(`/api/screen?pid=${pid}&scale=${scale}`);
+  const buf = await r.arrayBuffer(); const hd = new DataView(buf);
+  const kind = hd.getUint32(0, true), w = hd.getUint32(4, true), h = hd.getUint32(8, true), cur = hd.getUint32(12, true);
+  const g = cv.getContext("2d");
+  if (kind === 1) {
+    if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+    if (w && h) g.putImageData(new ImageData(new Uint8ClampedArray(buf, 16, w * h * 4), w, h), 0, 0);
+  } else {
+    const cw = 9, ch = 16; if (cv.width !== 80 * cw) { cv.width = 80 * cw; cv.height = 25 * ch; }
+    const cells = new Uint8Array(buf, 16);
+    g.font = `${ch - 2}px "DejaVu Sans Mono", ui-monospace, monospace`; g.textBaseline = "top";
+    for (let row = 0; row < 25; row++) for (let col = 0; col < 80; col++) {
+      const i = (row * 80 + col) * 2, chr = cells[i], at = cells[i + 1];
+      g.fillStyle = VGA[(at >> 4) & 7]; g.fillRect(col * cw, row * ch, cw, ch);
+      if (chr && chr !== 32) { g.fillStyle = VGA[at & 15]; g.fillText(CP437[chr] || " ", col * cw, row * ch + 1, cw); }
+    }
+    if (cur !== 0xFFFFFFFF && (Date.now() / 500 | 0) % 2) { g.fillStyle = "#ccc"; g.fillRect((cur & 0xFFFF) * cw, (cur >>> 16) * ch + ch - 3, cw, 2); }
+  }
+}
+
+// ------------------------------------------------------------------ console
+let consoleRun = null;
+function stopConsole() { if (consoleRun) consoleRun.stop = true; consoleRun = null; releaseInput(); }
+function startConsole(m) {
+  stopConsole(); if (!m.running) return;
+  const run = consoleRun = { stop: false, pid: m.running.pid };
+  const cv = $("#screen");
+  (async function loop() {
+    while (!run.stop) {
+      const t = performance.now();
+      try { await drawScreen(cv, run.pid); } catch (e) { await new Promise(r => setTimeout(r, 800)); }
+      await new Promise(r => setTimeout(r, Math.max(0, 66 - (performance.now() - t))));
+    }
+  })();
+  bindConsoleInput(cv, run);
+}
+
+// KeyboardEvent.code -> [set-1 make code, extended, HID usage, modifier bit]
+const KEYS = {};
+"KeyA:1e:04 KeyB:30:05 KeyC:2e:06 KeyD:20:07 KeyE:12:08 KeyF:21:09 KeyG:22:0a KeyH:23:0b KeyI:17:0c KeyJ:24:0d KeyK:25:0e KeyL:26:0f KeyM:32:10 KeyN:31:11 KeyO:18:12 KeyP:19:13 KeyQ:10:14 KeyR:13:15 KeyS:1f:16 KeyT:14:17 KeyU:16:18 KeyV:2f:19 KeyW:11:1a KeyX:2d:1b KeyY:15:1c KeyZ:2c:1d Digit1:02:1e Digit2:03:1f Digit3:04:20 Digit4:05:21 Digit5:06:22 Digit6:07:23 Digit7:08:24 Digit8:09:25 Digit9:0a:26 Digit0:0b:27 Enter:1c:28 Escape:01:29 Backspace:0e:2a Tab:0f:2b Space:39:2c Minus:0c:2d Equal:0d:2e BracketLeft:1a:2f BracketRight:1b:30 Backslash:2b:31 Semicolon:27:33 Quote:28:34 Backquote:29:35 Comma:33:36 Period:34:37 Slash:35:38 CapsLock:3a:39 F1:3b:3a F2:3c:3b F3:3d:3c F4:3e:3d F5:3f:3e F6:40:3f F7:41:40 F8:42:41 F9:43:42 F10:44:43 F11:57:44 F12:58:45 PrintScreen:e037:46 ScrollLock:46:47 Insert:e052:49 Home:e047:4a PageUp:e049:4b Delete:e053:4c End:e04f:4d PageDown:e051:4e ArrowRight:e04d:4f ArrowLeft:e04b:50 ArrowDown:e050:51 ArrowUp:e048:52 NumLock:45:53 NumpadDivide:e035:54 NumpadMultiply:37:55 NumpadSubtract:4a:56 NumpadAdd:4e:57 NumpadEnter:e01c:58 Numpad1:4f:59 Numpad2:50:5a Numpad3:51:5b Numpad4:4b:5c Numpad5:4c:5d Numpad6:4d:5e Numpad7:47:5f Numpad8:48:60 Numpad9:49:61 Numpad0:52:62 NumpadDecimal:53:63 IntlBackslash:56:64 ContextMenu:e05d:65 ControlLeft:1d:m01 ShiftLeft:2a:m02 AltLeft:38:m04 MetaLeft:e05b:m08 ControlRight:e01d:m10 ShiftRight:36:m20 AltRight:e038:m40 MetaRight:e05c:m80"
+  .split(" ").forEach(e => { const [code, sc, u] = e.split(":"); const ext = sc.length === 4; KEYS[code] = [parseInt(sc.slice(-2), 16), ext, u[0] === "m" ? 0 : parseInt(u, 16), u[0] === "m" ? parseInt(u.slice(1), 16) : 0]; });
+
+let input = null;  // { pid, held: Set<usage>, mods, queue, sending }
+function send(lines) {
+  if (!input) return;
+  input.queue.push(...lines);
+  if (input.sending) return;
+  input.sending = true;
+  (async () => {
+    while (input && input.queue.length) {
+      const batch = input.queue.splice(0, 64);
+      try { await api("/api/control", { pid: input.pid, cmd: batch.join("\n") }); } catch (e) { toast(e.message, true); break; }
+    }
+    if (input) input.sending = false;
+  })();
+}
+function keyLines(k, down) {
+  const [sc, ext, usage, mod] = k;
+  const bytes = (ext ? "e0 " : "") + (sc | (down ? 0 : 0x80)).toString(16);
+  if (mod) input.mods = down ? input.mods | mod : input.mods & ~mod;
+  else if (down) input.held.add(usage); else input.held.delete(usage);
+  return ["sc " + bytes, "kbd " + input.mods + " " + [...input.held].slice(0, 6).join(" ")];
+}
+function releaseInput() {
+  if (!input) return;
+  const lines = [];
+  for (const u of input.held) { const e = Object.values(KEYS).find(k => k[2] === u); if (e) lines.push(...keyLines(e, false)); }
+  for (const e of Object.values(KEYS)) if (e[3] && input.mods & e[3]) lines.push(...keyLines(e, false));
+  if (lines.length) send(lines);
+  if (document.pointerLockElement) document.exitPointerLock();
+  $("#screen")?.classList.remove("grabbed");
+  const hint = $("#c-hint"); if (hint) hint.textContent = "Click the screen to type into the machine · Ctrl+Alt releases";
+}
+function bindConsoleInput(cv, run) {
+  input = { pid: run.pid, held: new Set(), mods: 0, queue: [], sending: false, buttons: 0, dx: 0, dy: 0 };
+  const grab = () => { cv.focus(); cv.classList.add("grabbed"); cv.requestPointerLock?.(); $("#c-hint").textContent = "Typing into the machine · press Ctrl+Alt to release"; };
+  cv.addEventListener("mousedown", e => { if (!cv.classList.contains("grabbed")) { grab(); e.preventDefault(); return; } input.buttons |= [1, 4, 2][e.button] || 0; send(["buttons " + input.buttons]); e.preventDefault(); });
+  cv.addEventListener("mouseup", e => { if (!cv.classList.contains("grabbed")) return; input.buttons &= ~([1, 4, 2][e.button] || 0); send(["buttons " + input.buttons]); });
+  cv.addEventListener("contextmenu", e => e.preventDefault());
+  cv.addEventListener("wheel", e => { if (!cv.classList.contains("grabbed")) return; send(["wheel " + (e.deltaY < 0 ? 1 : -1)]); e.preventDefault(); }, { passive: false });
+  cv.addEventListener("mousemove", e => { if (document.pointerLockElement !== cv) return; input.dx += e.movementX; input.dy += e.movementY; });
+  const flushMove = () => { if (!input || run.stop) return; if (input.dx || input.dy) { send([`move ${Math.round(input.dx)} ${Math.round(input.dy)}`]); input.dx = input.dy = 0; } requestAnimationFrame(flushMove); };
+  requestAnimationFrame(flushMove);
+  cv.addEventListener("keydown", e => {
+    if (!cv.classList.contains("grabbed")) return;
+    e.preventDefault();
+    if (e.ctrlKey && e.altKey && (e.code.startsWith("Control") || e.code.startsWith("Alt"))) { releaseInput(); cv.blur(); return; }
+    const k = KEYS[e.code]; if (!k || e.repeat && k[3]) return;
+    send(keyLines(k, true));
+  });
+  cv.addEventListener("keyup", e => { if (!cv.classList.contains("grabbed")) return; e.preventDefault(); const k = KEYS[e.code]; if (k) send(keyLines(k, false)); });
+  cv.addEventListener("blur", () => releaseInput());
+  document.addEventListener("pointerlockchange", () => { if (!document.pointerLockElement && cv.classList.contains("grabbed")) { releaseInput(); cv.blur(); } });
+}
+
+// ------------------------------------------------------------------ settings
+function draftOf(m) {
+  const c = m.config;
+  return drafts[c.name] ||= { original: c.name, name: c.name, engine: c.engine, memory_mib: c.memory_mib, cpus: c.cpus, firmware: c.firmware,
+    secure_boot: c.secure_boot, tpm: c.tpm, display: c.display, network: c.network || "", boot: c.boot || "",
+    disks: c.disks.map(d => ({ path: d.path, size_gib: d.size_gib, bus: d.bus, read_only: d.read_only })), item: "memory" };
+}
+function settingsHTML(m) {
+  const d = draftOf(m), h = data.host;
+  const items = [["memory", "mem", "Memory", fmtMem(d.memory_mib)], ["cpus", "cpu", "Processors", d.cpus],
+    ["firmware", "fw", "Firmware", d.firmware === "uefi" ? "UEFI" + (d.secure_boot ? " · Secure Boot" : "") : "BIOS"],
+    ["tpm", "tpm", "Trusted Platform Module", d.tpm ? "Present" : "Not present"],
+    ["disks", "disk", "Hard Disks", d.disks.length ? d.disks.map(x => x.size_gib + " GB").join(", ") : "None"],
+    ["cd", "cd", "CD/DVD", d.boot ? base(d.boot) : "Empty"], ["network", "net", "Network Adapter", d.network ? "NAT" : "Disconnected"],
+    ["display", "display", "Display", d.display ? "Own window" : "Dashboard console"], ["options", "opt", "Options", esc(d.name)]];
+  const pane = {
+    memory: () => { const max = Math.max(1024, Math.floor(h.mem_total / 1048576 / 1024) * 1024);
+      return `<h2>Memory</h2><div class="field"><div class="row"><input type="range" min="256" max="${max}" step="256" value="${d.memory_mib}" data-f="memory_mib" style="flex:1"><input type="number" min="64" max="${max}" value="${d.memory_mib}" data-f="memory_mib" style="width:100px"> MB</div>
+      <div class="help">This host has ${fmtBytes(h.mem_total, 0)}, ${fmtBytes(h.mem_avail)} of it available now. Windows 10 and 11 want at least 4 GB.</div></div>`; },
+    cpus: () => `<h2>Processors</h2><div class="field"><label>Number of processors</label><select data-f="cpus">${Array.from({ length: Math.min(64, h.threads || 8) }, (_, i) => i + 1).map(n => `<option ${n == d.cpus ? "selected" : ""}>${n}</option>`).join("")}</select>
+      <div class="help">Each is a core of the host's ${esc(h.cpu)}. The host has ${h.threads} threads.</div></div>`,
+    firmware: () => `<h2>Firmware</h2><div class="field"><div class="lbl">Firmware type</div>
+      <label class="row"><input type="radio" name="fw" value="uefi" data-f="firmware" ${d.firmware === "uefi" ? "checked" : ""}> UEFI — beemu's own, from flash. Needs the hardware engine.</label>
+      <label class="row"><input type="radio" name="fw" value="bios" data-f="firmware" ${d.firmware === "bios" ? "checked" : ""}> BIOS — legacy boot from the master boot record.</label></div>
+      <div class="field"><label class="row"><input type="checkbox" data-f="secure_boot" ${d.secure_boot ? "checked" : ""} ${d.firmware === "uefi" ? "" : "disabled"}> Enforce Secure Boot</label>
+      <div class="help">The keys are this computer's own (its platform key, and Microsoft's certificates). Off by default, as on this computer.</div></div>`,
+    tpm: () => `<h2>Trusted Platform Module</h2><div class="field"><label class="row"><input type="checkbox" data-f="tpm" ${d.tpm ? "checked" : ""}> Fit a TPM 2.0</label>
+      <div class="help">Backed by swtpm, with its state kept per disk under ~/.local/share/beemu/tpm. Windows 11 requires one.</div></div>`,
+    disks: () => `<h2>Hard Disks</h2><div class="field"><div class="lbl">Disk images</div>${d.disks.map((x, i) => `<div class="disk">
+        <input type="text" value="${esc(x.path)}" data-disk="${i}" data-k="path" list="imgs" placeholder="/path/to/disk.img">
+        <input type="number" value="${x.size_gib}" data-disk="${i}" data-k="size_gib" title="Size in GB, used when the image is created">
+        <select data-disk="${i}" data-k="bus"><option value="sata" ${x.bus === "sata" ? "selected" : ""}>Port 0</option><option value="ide" ${x.bus === "ide" ? "selected" : ""}>Port 1</option></select>
+        <button class="btn" data-rmdisk="${i}" title="Detach (the image is kept)">${ICON.x}</button></div>`).join("")}
+      <button class="btn" id="adddisk">${ICON.plus} Add a disk</button>
+      <div class="help">Raw images. A missing one is created sparse at the size given. Detaching never deletes an image.</div></div>`,
+    cd: () => `<h2>CD/DVD</h2><div class="field"><label>Disc image (ISO)</label><input type="text" value="${esc(d.boot)}" data-f="boot" list="isos" placeholder="Empty">
+      <div class="help">Leave empty for no disc. The firmware tries the disc before the disk.</div></div>`,
+    network: () => `<h2>Network Adapter</h2><div class="field"><label class="row"><input type="checkbox" data-f="network" ${d.network ? "checked" : ""}> Connected</label>
+      <div class="help">An Intel 82574L behind beemu0, with NAT and DHCP from this computer. Disconnected, the card is fitted with no cable.</div></div>`,
+    display: () => `<h2>Display</h2><div class="field">
+      <label class="row"><input type="radio" name="dp" value="0" data-f="display" ${d.display ? "" : "checked"}> In the dashboard's console</label>
+      <label class="row"><input type="radio" name="dp" value="1" data-f="display" ${d.display ? "checked" : ""}> In a window of its own, as well</label></div>`,
+    options: () => `<h2>Options</h2><div class="field"><label>Machine name</label><input type="text" value="${esc(d.name)}" data-f="name"></div>
+      <div class="field"><label>Execution engine</label><select data-f="engine">${["hardware", "jit", "interpreter"].map(e => `<option value="${e}" ${d.engine === e ? "selected" : ""}>${e === "hardware" ? "Hardware (KVM)" : e === "jit" ? "Block translator" : "Interpreter"}</option>`).join("")}</select>
+      <div class="help">Hardware runs the guest on this processor through KVM; the others emulate it, slowly.</div></div>`,
+  };
+  return `<div class="settings"><div class="hwlist">${items.map(([k, i, t, v]) => `<div class="hwitem ${d.item === k ? "sel" : ""}" data-item="${k}">${ICON[i]}<b>${t}</b><span class="muted">${v}</span></div>`).join("")}</div>
+    <div class="hwpane">${m.running ? `<div class="note">This machine is running. Power it off to change its hardware.</div>` : ""}${pane[d.item]()}
+    <datalist id="isos">${media.filter(x => /\.iso$/i.test(x.path)).map(x => `<option value="${esc(x.path)}">${fmtBytes(x.size)}</option>`).join("")}</datalist>
+    <datalist id="imgs">${media.filter(x => !/\.iso$/i.test(x.path)).map(x => `<option value="${esc(x.path)}">${fmtBytes(x.size)}</option>`).join("")}</datalist>
+    <div class="savebar"><button class="btn primary" id="save" ${m.running ? "disabled" : ""}>Save</button><button class="btn" id="revert">Revert</button><span id="saveerr" class="err"></span></div></div></div>`;
+}
+function bindSettings(m) {
+  const d = draftOf(m), redraw = () => { $("#view").innerHTML = machineHTML(m, "settings"); bindSettings(m); };
+  for (const el of $$("[data-f]")) el.addEventListener(el.type === "range" || el.type === "text" || el.type === "number" ? "input" : "change", () => {
+    const f = el.dataset.f;
+    if (el.type === "checkbox") d[f] = f === "network" ? (el.checked ? "beemu0" : "") : el.checked;
+    else if (f === "display") d[f] = el.value === "1";
+    else if (f === "memory_mib" || f === "cpus") d[f] = +el.value;
+    else d[f] = el.value;
+    if (f === "memory_mib") $$("[data-f=memory_mib]").forEach(x => x !== el && (x.value = el.value));
+    if (f === "firmware" && d.firmware === "bios") d.secure_boot = false;
+    if (el.type === "radio" || el.type === "checkbox" || el.tagName === "SELECT") redraw();
+    else $$(".hwitem.sel .muted").forEach(x => x.textContent = f === "memory_mib" ? fmtMem(d.memory_mib) : f === "boot" ? (d.boot ? base(d.boot) : "Empty") : x.textContent);
+  });
+  for (const el of $$("[data-disk]")) el.addEventListener("change", () => { const x = d.disks[+el.dataset.disk]; x[el.dataset.k] = el.dataset.k === "size_gib" ? +el.value : el.value; });
+  for (const el of $$("[data-rmdisk]")) el.onclick = () => { d.disks.splice(+el.dataset.rmdisk, 1); redraw(); };
+  const add = $("#adddisk"); if (add) add.onclick = () => { d.disks.push({ path: "", size_gib: 64, bus: d.disks.some(x => x.bus === "sata") ? "ide" : "sata", read_only: false }); redraw(); };
+  for (const el of $$("[data-item]")) el.onclick = () => { d.item = el.dataset.item; redraw(); };
+  $("#revert").onclick = () => { delete drafts[m.config.name]; redraw(); };
+  $("#save").onclick = async () => {
+    try {
+      const r = await api("/api/save", { original: d.original, name: d.name, engine: d.engine, memory_mib: d.memory_mib, cpus: d.cpus, firmware: d.firmware,
+        secure_boot: d.secure_boot, tpm: d.tpm, display: d.display, network: d.network, boot: d.boot,
+        disks: d.disks.filter(x => x.path.trim()).map(x => [x.path.trim(), x.size_gib, x.bus, x.read_only ? "ro" : "rw"].join("\t")).join("\n") });
+      const name = await r.text(); delete drafts[m.config.name];
+      if (name !== active) { tabs = tabs.map(t => t === active ? name : t); active = name; selected = name; }
+      toast("Saved " + name); await refresh(); render();
+    } catch (e) { $("#saveerr").textContent = e.message; }
+  };
+}
+
+// ------------------------------------------------------------------ log
+async function loadLog(m) {
+  try { const r = await api("/api/log?name=" + encodeURIComponent(m.config.name)); const el = $("#log"); if (!el) return;
+    const atEnd = el.parentElement.scrollTop + el.parentElement.clientHeight >= el.parentElement.scrollHeight - 30;
+    el.textContent = await r.text(); if (atEnd) el.parentElement.scrollTop = el.parentElement.scrollHeight; } catch {}
+}
+
+// ------------------------------------------------------------------ actions
+async function act(what, m) {
+  m ||= target(); if (!m) return;
+  const name = m.config.name, pid = m.running?.pid;
+  try {
+    if (what === "start") { await api("/api/start", { name }); toast(`Starting ${name}…`); }
+    if (what === "shutdown") { await api("/api/control", { pid, cmd: "power" }); toast(`Pressed ${name}'s power button`); }
+    if (what === "reset") { if (!confirmIn(`Reset ${name}? Anything unsaved in the guest is lost.`)) return; await api("/api/control", { pid, cmd: "reset" }); toast(`Reset ${name}`); }
+    if (what === "off") { if (!confirmIn(`Power off ${name}? This is pulling the plug; the guest is not asked.`)) return; await api("/api/control", { pid, cmd: "off" }); toast(`Powered off ${name}`); }
+    if (what === "delete") { if (!confirmIn(`Remove ${name} from the library? Its disk images are kept.`)) return; await api("/api/delete", { name }); tabs = tabs.filter(t => t !== name); active = "home"; toast(`Removed ${name}`); }
+  } catch (e) { toast(e.message, true); }
+  setTimeout(refresh, 400); setTimeout(refresh, 1500);
+}
+// The page's own confirmation, not window.confirm: a modal dialog stops the page's timers and its screens.
+function confirmIn(msg) { return confirmIn.armed === msg ? (confirmIn.armed = null, true) : (confirmIn.armed = msg, toast(msg + " Click again to confirm."), false); }
+function open(name, s) { if (!tabs.includes(name)) tabs.push(name); active = name; selected = name; if (s) sub[name] = s; render(); }
+
+document.addEventListener("click", e => {
+  const t = e.target.closest("[data-name],[data-tab],[data-close],[data-sub],[data-act],[data-open],[data-console],#home-new");
+  if (!t) return;
+  if (t.dataset.close !== undefined) { e.stopPropagation(); const n = t.dataset.close; tabs = tabs.filter(x => x !== n); if (active === n) active = tabs.at(-1) || "home"; render(); return; }
+  if (t.dataset.name !== undefined) { selected = t.dataset.name; open(t.dataset.name); return; }
+  if (t.dataset.tab !== undefined) { active = t.dataset.tab; render(); return; }
+  if (t.dataset.console !== undefined) { open(t.dataset.console, "console"); return; }
+  if (t.dataset.open !== undefined) { open(t.dataset.open); return; }
+  if (t.dataset.sub !== undefined) { sub[active] = t.dataset.sub; if (t.dataset.sub === "settings" && !media.length) loadMedia(); render(); return; }
+  if (t.dataset.act !== undefined) { act(t.dataset.act); return; }
+  if (t.id === "home-new") newMachine();
+});
+document.addEventListener("click", e => {
+  if (e.target.closest("#c-cad")) { const cad = ["ControlLeft", "AltLeft", "Delete"].map(c => KEYS[c]); send([...cad.flatMap(k => keyLines(k, true)), ...cad.reverse().flatMap(k => keyLines(k, false))]); toast("Sent Ctrl+Alt+Del"); }
+  if (e.target.closest("#c-fit")) { const a = $("#screenarea"); a.classList.toggle("oneone"); e.target.closest("#c-fit").textContent = a.classList.contains("oneone") ? "Actual size" : "Fit"; }
+  if (e.target.closest("#c-shot")) { const cv = $("#screen"); if (cv) { const a = document.createElement("a"); a.download = `${active}-${new Date().toISOString().replace(/[:.]/g, "-")}.png`; a.href = cv.toDataURL("image/png"); a.click(); } }
+});
+async function newMachine() { try { const r = await api("/api/new", {}); const n = await r.text(); await refresh(); sub[n] = "settings"; drafts[n] = null; delete drafts[n]; loadMedia(); open(n, "settings"); } catch (e) { toast(e.message, true); } }
+async function loadMedia() { try { media = await (await api("/api/media")).json(); if (sub[active] === "settings") render(); } catch {} }
+$("#t-start").onclick = () => act("start"); $("#t-shutdown").onclick = () => act("shutdown"); $("#t-reset").onclick = () => act("reset"); $("#t-off").onclick = () => act("off");
+$("#t-console").onclick = () => { const m = target(); if (m) open(m.config.name, "console"); };
+$("#t-settings").onclick = () => { const m = target(); if (m) { loadMedia(); open(m.config.name, "settings"); } };
+$("#t-new").onclick = newMachine;
+$("#search").oninput = renderTree;
+$("#t-theme").onclick = () => { const r = document.documentElement, dark = r.dataset.theme ? r.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+  r.dataset.theme = dark ? "light" : "dark"; try { localStorage.setItem("beemu-theme", r.dataset.theme); } catch {} };
+try { const t = localStorage.getItem("beemu-theme"); if (t) document.documentElement.dataset.theme = t; } catch {}
+
+// What the address asks for, taken before the first refresh renders and
+// rewrites it.
+{
+  const [n, s] = location.hash.slice(1).split("/").map(decodeURIComponent);
+  if (n) { tabs = [n]; active = selected = n; sub[n] = ["summary", "console", "settings", "log"].includes(s) ? s : "summary"; if (s === "settings") loadMedia(); }
+}
+refresh().then(() => { render(); drawThumbs(); });
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>

@@ -10,6 +10,10 @@ pub mod audio;
 /// Machines as files, and the window that lists and launches them.
 pub mod manager;
 
+pub mod control;
+
+pub mod dashboard;
+
 pub mod bios;
 
 /// The guest's firmware: real 16-bit x86 code the guest executes, and the

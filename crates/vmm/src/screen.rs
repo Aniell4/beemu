@@ -29,6 +29,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
+/// One frame of what the display is showing.
+pub enum Frame {
+    /// A graphics mode: `height` rows of `stride` bytes, `bpp` bits a pixel.
+    Graphics {
+        width: u32,
+        height: u32,
+        bpp: u16,
+        stride: u32,
+        pixels: Vec<u8>,
+    },
+    /// Text: eighty by twenty-five character and attribute pairs, and where
+    /// the cursor is within them.
+    Text {
+        cells: Vec<u8>,
+        /// Row and column, or nothing when the cursor is off.
+        cursor: Option<(usize, usize)>,
+    },
+}
+
 /// What the drawing thread may see of the machine.
 pub struct Screen {
     /// Host address of the guest's video memory.
@@ -97,6 +116,29 @@ impl Screen {
         // SAFETY: within the mapping, which outlives both threads; see the
         // `Send` justification above for the race with the guest drawing.
         Some(unsafe { std::slice::from_raw_parts(self.vram.add(offset), len) })
+    }
+
+    /// What the adapter is showing, copied out: a graphics mode's visible
+    /// pixels as they are in video memory, or the text page it is scanning.
+    pub fn frame(&self) -> Frame {
+        if let Some(m) = self.mode.get() {
+            if let Some(px) = self.pixels(&m) {
+                return Frame::Graphics {
+                    width: m.width,
+                    height: m.height,
+                    bpp: m.bpp,
+                    stride: m.stride,
+                    pixels: px.to_vec(),
+                };
+            }
+        }
+        let all = self.snapshot();
+        let page = VGA_TEXT_COLS * VGA_TEXT_ROWS * 2;
+        let start = (self.crtc.display_start() * 2).min(all.len().saturating_sub(page));
+        Frame::Text {
+            cells: all[start..start + page].to_vec(),
+            cursor: self.crtc.cursor(),
+        }
     }
 
     /// A copy of the visible text, taken as one pass over guest memory.
