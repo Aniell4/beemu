@@ -248,6 +248,8 @@ pub struct Xhci {
     erstsz: u32,
     erstba: u64,
     erdp: u64,
+    /// Events waiting for room on a full event ring, oldest first.
+    held_events: std::collections::VecDeque<Trb>,
 
     command: ConsumerRing,
     events: EventRing,
@@ -314,6 +316,7 @@ impl Xhci {
             erstsz: 0,
             erstba: 0,
             erdp: 0,
+            held_events: std::collections::VecDeque::new(),
             command: ConsumerRing::new(0, true),
             events: EventRing::default(),
             command_running: false,
@@ -380,6 +383,7 @@ impl Xhci {
         self.erstsz = 0;
         self.erstba = 0;
         self.erdp = 0;
+        self.held_events.clear();
         self.iman = 0;
         self.interrupt_pending = false;
         self.pending.clear();
@@ -396,11 +400,32 @@ impl Xhci {
     }
 
     /// Post an event and, if the driver is listening, raise the line.
+    ///
+    /// Not over events the driver has yet to read. A full ring holds further
+    /// events here until the driver has caught up, as the controller does.
+    /// Written regardless, a producer that laps a slow guest overwrites
+    /// completions it has not read, and a driver waiting on one of those
+    /// waits for ever with the endpoint's transfer still outstanding.
     fn raise_event(&mut self, bus: &mut dyn Bus, event: Trb) {
-        let Some(_at) = self.events.push(bus, event) else {
-            trace(|| format!("event{} DROPPED: no ring", event.kind()));
+        if !self.held_events.is_empty() || self.events.is_full(bus) {
+            self.held_events.push_back(event);
+            trace(|| format!("event{} held: the ring is full", event.kind()));
+            // Make sure the driver is told to read what is there.
+            self.signal_event();
             return;
-        };
+        }
+        self.post_event(bus, event);
+    }
+
+    /// Hand over events held for a full ring, as far as there is room.
+    fn release_held_events(&mut self, bus: &mut dyn Bus) {
+        while !self.events.is_full(bus) {
+            let Some(event) = self.held_events.pop_front() else { break };
+            self.post_event(bus, event);
+        }
+    }
+
+    fn signal_event(&mut self) {
         self.usbsts |= STS_EVENT_INTERRUPT;
         self.iman |= 1; // interrupt pending
         if self.usbcmd & CMD_INTE != 0 && self.iman & 2 != 0 && !self.interrupt_pending {
@@ -409,6 +434,14 @@ impl Xhci {
                 p.borrow_mut().raise(self.irq);
             }
         }
+    }
+
+    fn post_event(&mut self, bus: &mut dyn Bus, event: Trb) {
+        let Some(_at) = self.events.push(bus, event) else {
+            trace(|| format!("event{} DROPPED: no ring", event.kind()));
+            return;
+        };
+        self.signal_event();
     }
 
     fn command_completion(&mut self, bus: &mut dyn Bus, at: u64, code: u8, slot: u8) {
@@ -1096,7 +1129,7 @@ impl Xhci {
     /// two happen because the outside world did something, and nothing would
     /// otherwise bring the machine round to look.
     pub fn wants_service(&self) -> bool {
-        if !self.pending.is_empty() {
+        if !self.pending.is_empty() || !self.held_events.is_empty() {
             return true;
         }
         if !self.running() {
@@ -1108,6 +1141,11 @@ impl Xhci {
     /// Act on the doorbells rung since the last call, and deliver anything the
     /// devices have to say.
     pub fn service(&mut self, bus: &mut dyn Bus) {
+        // Room the driver has made since: what was held goes first, so the
+        // events stay in the order they happened.
+        if !self.held_events.is_empty() {
+            self.release_held_events(bus);
+        }
         if !self.pending.is_empty() {
             for (slot, target) in std::mem::take(&mut self.pending) {
                 self.doorbell(bus, slot, target);

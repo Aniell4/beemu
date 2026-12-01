@@ -237,10 +237,19 @@ impl HidDevice {
             return;
         }
         // Bound the backlog. A guest that stops draining the endpoint must not
-        // make this grow without limit, and stale input is worth less than
-        // recent input anyway.
-        const MAX_PENDING: usize = 64;
-        if self.pending.len() >= MAX_PENDING {
+        // make this grow without limit, and stale movement is worth less than
+        // recent movement anyway.
+        //
+        // Not so for keys. A keystroke dropped is a character lost, and a
+        // release dropped is a key held down for ever. A guest that drains
+        // the endpoint more slowly than keys arrive — a busy one, given a
+        // pasted command — would lose the oldest of them at sixty-four. The
+        // keyboard keeps a far deeper queue: late keys, not lost ones.
+        let max_pending = match self.kind {
+            Kind::Keyboard => 4096,
+            Kind::Mouse => 64,
+        };
+        if self.pending.len() >= max_pending {
             self.pending.pop_front();
         }
         self.last.clone_from(&r);
@@ -795,6 +804,18 @@ mod tests {
             m.push_mouse(0, (i % 100) + 1, 0, 0);
         }
         assert!(m.pending.len() <= 64, "bounded, got {}", m.pending.len());
+    }
+
+    /// A slow guest gets every keystroke late rather than losing some: a
+    /// pasted command's worth of presses and releases all stay queued.
+    #[test]
+    fn keystrokes_are_not_dropped_when_the_guest_is_slow() {
+        let mut k = HidDevice::new(Kind::Keyboard);
+        for i in 0..300u32 {
+            k.push_keyboard(0, &[4 + (i % 26) as u8]);
+            k.push_keyboard(0, &[]);
+        }
+        assert_eq!(k.pending.len(), 600, "every press and every release");
     }
 
     /// An unsupported request is refused rather than answered with something

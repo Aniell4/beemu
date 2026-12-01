@@ -291,6 +291,26 @@ impl EventRing {
         (base & !0x3F, size)
     }
 
+    /// Whether the ring has no room: the slot after the one that would be
+    /// written is where software has read up to. One slot always stays
+    /// empty, so that a full ring and an empty one are told apart.
+    pub fn is_full(&self, bus: &dyn Bus) -> bool {
+        if self.segments == 0 || self.table == 0 || self.dequeue == 0 {
+            return false;
+        }
+        let (base, size) = self.segment_at(bus, self.segment);
+        if size == 0 {
+            return false;
+        }
+        let next = if self.index + 1 < size {
+            base + u64::from(self.index + 1) * TRB_SIZE
+        } else {
+            let after = if self.segment + 1 < self.segments { self.segment + 1 } else { 0 };
+            self.segment_at(bus, after).0
+        };
+        next == self.dequeue
+    }
+
     /// Post an event, and say where it landed.
     ///
     /// Returns `None` when the ring has no table yet, which is what it looks
@@ -395,6 +415,29 @@ mod tests {
 
     /// The producer fills a segment, moves to the next, and inverts its cycle
     /// only after the last one.
+    #[test]
+    fn a_full_event_ring_says_so_until_software_reads() {
+        let mut bus = PhysBus::new(1 << 20);
+        // One segment of four entries, read up to its start.
+        bus.write32(0x7000, 0x8000);
+        bus.write32(0x7008, 4);
+        let mut ring = EventRing {
+            table: 0x7000,
+            segments: 1,
+            cycle: true,
+            dequeue: 0x8000,
+            ..Default::default()
+        };
+        let ev = Trb::default();
+        for _ in 0..3 {
+            assert!(!ring.is_full(&bus));
+            ring.push(&mut bus, ev);
+        }
+        assert!(ring.is_full(&bus), "three of four: the last stays empty");
+        ring.dequeue = 0x8010; // software has read one
+        assert!(!ring.is_full(&bus), "room again");
+    }
+
     #[test]
     fn the_event_ring_wraps_segments_then_flips_the_cycle() {
         let mut bus = PhysBus::new(1 << 20);
