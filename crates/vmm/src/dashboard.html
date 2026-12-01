@@ -124,6 +124,8 @@ table.dev .muted, .muted { color: var(--dim); }
    screen sized itself and ran off the bottom, taskbar and all. */
 #screen { position: absolute; inset: 0; margin: auto; max-width: 100%; max-height: 100%; outline: none; background: #000; cursor: default; }
 #screen.grabbed { cursor: none; box-shadow: 0 0 0 2px var(--accent); }
+.screenarea:fullscreen { background: #000; }
+.screenarea:fullscreen #screen.grabbed { box-shadow: none; }
 .screenarea.oneone { overflow: auto; display: block; }
 .screenarea.oneone #screen { position: static; max-width: none; max-height: none; }
 .hint { color: var(--dim); font-size: 12px; margin-left: auto; }
@@ -414,6 +416,7 @@ function machineHTML(m, s) {
         <button class="cbtn" id="c-cad" title="Send Ctrl+Alt+Delete">Ctrl+Alt+Del</button>
         <button class="cbtn" id="c-fit" title="Scale to fit or show at actual size">Fit</button>
         <button class="cbtn" id="c-shot" title="Save a screenshot">Screenshot</button>
+        <button class="cbtn" id="c-full" title="Full screen (or double-click the screen) · Ctrl+Alt leaves">Full screen</button>
         <span class="hint" id="c-hint">Click the screen to type into the machine · Ctrl+Alt releases</span>
       </div>
       <div class="screenarea" id="screenarea">${r ? `<canvas id="screen" tabindex="0"></canvas>` : `<div class="blank">${ICON.vm}<p>This machine is powered off.</p>${m.file ? `<button class="btn primary" data-act="start">Power on</button>` : ""}</div>`}</div></div>`;
@@ -562,6 +565,7 @@ function releaseInput() {
   for (const e of Object.values(KEYS)) if (e[3] && input.mods & e[3]) lines.push(...keyLines(e, false));
   if (lines.length) send(lines);
   if (document.pointerLockElement) document.exitPointerLock();
+  if (document.fullscreenElement) document.exitFullscreen();
   $("#screen")?.classList.remove("grabbed");
   const hint = $("#c-hint"); if (hint) hint.textContent = "Click the screen to type into the machine · Ctrl+Alt releases";
 }
@@ -571,6 +575,7 @@ function bindConsoleInput(cv, run) {
   cv.addEventListener("mousedown", e => { if (!cv.classList.contains("grabbed")) { grab(); e.preventDefault(); return; } input.buttons |= [1, 4, 2][e.button] || 0; send(["buttons " + input.buttons]); e.preventDefault(); });
   cv.addEventListener("mouseup", e => { if (!cv.classList.contains("grabbed")) return; input.buttons &= ~([1, 4, 2][e.button] || 0); send(["buttons " + input.buttons]); });
   cv.addEventListener("contextmenu", e => e.preventDefault());
+  cv.addEventListener("dblclick", () => fullscreen());
   cv.addEventListener("wheel", e => { if (!cv.classList.contains("grabbed")) return; send(["wheel " + (e.deltaY < 0 ? 1 : -1)]); e.preventDefault(); }, { passive: false });
   cv.addEventListener("mousemove", e => { if (document.pointerLockElement !== cv) return; input.dx += e.movementX; input.dy += e.movementY; });
   const flushMove = () => { if (!input || run.stop) return; if (input.dx || input.dy) { send([`move ${Math.round(input.dx)} ${Math.round(input.dy)}`]); input.dx = input.dy = 0; } requestAnimationFrame(flushMove); };
@@ -586,6 +591,23 @@ function bindConsoleInput(cv, run) {
   cv.addEventListener("blur", () => releaseInput());
   document.addEventListener("pointerlockchange", () => { if (!document.pointerLockElement && cv.classList.contains("grabbed")) { releaseInput(); cv.blur(); } });
 }
+
+// The screen alone on the monitor, with the keyboard and pointer the
+// machine's. Keyboard lock (Chrome) lets Escape and the system shortcuts reach
+// the guest instead of the browser; Ctrl+Alt leaves, as it releases.
+async function fullscreen() {
+  const area = $("#screenarea"), cv = $("#screen");
+  if (!area || !cv) return;
+  try { await area.requestFullscreen({ navigationUI: "hide" }); } catch (e) { toast("Full screen was refused: " + e.message, true); return; }
+  try { await navigator.keyboard?.lock(); } catch {}
+  cv.focus(); cv.classList.add("grabbed"); cv.requestPointerLock?.();
+  $("#c-hint").textContent = "Full screen · press Ctrl+Alt to leave";
+}
+document.addEventListener("fullscreenchange", () => {
+  if (document.fullscreenElement) return;
+  try { navigator.keyboard?.unlock(); } catch {}
+  if ($("#screen")?.classList.contains("grabbed")) releaseInput();
+});
 
 // ------------------------------------------------------------------ settings
 function draftOf(m) {
@@ -708,6 +730,7 @@ document.addEventListener("click", e => {
 document.addEventListener("click", e => {
   if (e.target.closest("#c-cad")) { const cad = ["ControlLeft", "AltLeft", "Delete"].map(c => KEYS[c]); send([...cad.flatMap(k => keyLines(k, true)), ...cad.reverse().flatMap(k => keyLines(k, false))]); toast("Sent Ctrl+Alt+Del"); }
   if (e.target.closest("#c-fit")) { const a = $("#screenarea"); a.classList.toggle("oneone"); e.target.closest("#c-fit").textContent = a.classList.contains("oneone") ? "Actual size" : "Fit"; }
+  if (e.target.closest("#c-full")) fullscreen();
   if (e.target.closest("#c-shot")) { const cv = $("#screen"); if (cv) { const a = document.createElement("a"); a.download = `${active}-${new Date().toISOString().replace(/[:.]/g, "-")}.png`; a.href = cv.toDataURL("image/png"); a.click(); } }
 });
 async function newMachine() { try { const r = await api("/api/new", {}); const n = await r.text(); await refresh(); sub[n] = "settings"; drafts[n] = null; delete drafts[n]; loadMedia(); open(n, "settings"); } catch (e) { toast(e.message, true); } }
