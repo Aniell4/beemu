@@ -139,7 +139,11 @@ fn serve(
             }
             other => match request(other) {
                 Ok(Request::Command(c)) => send(commands, c),
-                Ok(Request::Input(evs)) => evs.into_iter().try_for_each(|e| send(input, e)),
+                Ok(Request::Input(evs)) => {
+                    let r = evs.into_iter().try_for_each(|e| send(input, e));
+                    screen.input_queued();
+                    r
+                }
                 Err(e) => Err(e),
             },
         };

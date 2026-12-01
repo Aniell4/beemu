@@ -674,7 +674,8 @@ function settingsHTML(m) {
       <div class="help">The monitor the machine's display is attached to. The firmware starts in its resolution, and Windows without a display driver keeps it — so this is the size of the desktop. Takes effect at the next power on.</div></div>
       <div class="field"><div class="lbl">Where it is shown</div>
       <label class="row"><input type="radio" name="dp" value="0" data-f="display" ${d.display ? "" : "checked"}> In the dashboard's console</label>
-      <label class="row"><input type="radio" name="dp" value="1" data-f="display" ${d.display ? "checked" : ""}> In a window of its own, as well</label></div>`,
+      <label class="row"><input type="radio" name="dp" value="1" data-f="display" ${d.display ? "checked" : ""}> In a window of its own, opened at power on</label>
+      <div class="help">The window is native and full speed; Ctrl+Alt+Enter fills the screen. Closing it only hides it — the machine keeps running, and Open window brings it back.</div></div>`,
     options: () => `<h2>Options</h2><div class="field"><label>Machine name</label><input type="text" value="${esc(d.name)}" data-f="name"></div>
       <div class="field"><label>Execution engine</label><select data-f="engine">${["hardware", "jit", "interpreter"].map(e => `<option value="${e}" ${d.engine === e ? "selected" : ""}>${e === "hardware" ? "Hardware (KVM)" : e === "jit" ? "Block translator" : "Interpreter"}</option>`).join("")}</select>
       <div class="help">Hardware runs the guest on this processor through KVM; the others emulate it, slowly.</div></div>`,

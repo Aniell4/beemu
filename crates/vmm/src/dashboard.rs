@@ -640,7 +640,14 @@ fn start(state: &Mutex<State>, name: &str) -> Result<String, String> {
     std::fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
     let log_path = logs.join(format!("{}.log", stem(name)));
     let log = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
-    let argv = manager::launch_command(&st.exe, &m.config);
+    // A machine meant to be seen in a window gets one, but not the kind it
+    // would open itself: that window owns the machine, and closing it cuts
+    // the power under a running Windows. Started without one, and given one
+    // through its controls once it is up, closing the window only hides it.
+    let windowed = m.config.display;
+    let mut config = m.config.clone();
+    config.display = false;
+    let argv = manager::launch_command(&st.exe, &config);
     let mut cmd = std::process::Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .stdin(std::process::Stdio::null())
@@ -659,6 +666,18 @@ fn start(state: &Mutex<State>, name: &str) -> Result<String, String> {
     cmd.process_group(0);
     let child = cmd.spawn().map_err(|e| format!("could not start: {e}"))?;
     let pid = child.id();
+    if windowed {
+        std::thread::spawn(move || {
+            // Its controls appear within a second or two of starting.
+            for _ in 0..100 {
+                std::thread::sleep(Duration::from_millis(100));
+                if control(pid, "window").is_ok() {
+                    return;
+                }
+            }
+            eprintln!("beemu: dashboard: machine {pid} never opened its controls");
+        });
+    }
     st.children.push(child);
     st.launched.insert(name.to_string(), log_path);
     Ok(pid.to_string())

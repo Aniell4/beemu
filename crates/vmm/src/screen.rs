@@ -71,6 +71,9 @@ pub struct Screen {
     pub quit: AtomicBool,
     /// Whether the window's thread exists (shown or hidden).
     window_thread: AtomicBool,
+    /// Pulls the machine's processor out of the guest so input is delivered
+    /// now. Set once the processor's thread is known.
+    waker: std::sync::OnceLock<beemu_kvm::VcpuWaker>,
     /// Whether the window is wanted on screen.
     want_window: AtomicBool,
 }
@@ -102,6 +105,7 @@ impl Screen {
             quit: AtomicBool::new(false),
             window_thread: AtomicBool::new(false),
             want_window: AtomicBool::new(false),
+            waker: std::sync::OnceLock::new(),
         }
     }
 
@@ -122,6 +126,23 @@ impl Screen {
         // SAFETY: within the mapping, which outlives both threads; see the
         // `Send` justification above for the race with the guest drawing.
         Some(unsafe { std::slice::from_raw_parts(self.vram.add(offset), len) })
+    }
+
+    /// Say which thread runs the processor that delivers input.
+    pub fn set_waker(&self, w: beemu_kvm::VcpuWaker) {
+        let _ = self.waker.set(w);
+    }
+
+    /// Input has been queued: have the machine deliver it now.
+    ///
+    /// Without this it waited for the machine's loop to come round on its
+    /// own, which a busy guest leaves to the periodic wakeup — a tenth of a
+    /// second. Every movement of the mouse arrived up to that late, and the
+    /// pointer dragged behind the hand like a machine on a slow link.
+    pub fn input_queued(&self) {
+        if let Some(w) = self.waker.get() {
+            w.wake();
+        }
     }
 
     /// What the adapter is showing, copied out: a graphics mode's visible
@@ -202,6 +223,7 @@ fn run_window(
     // from the published atomics rather than shared with the machine.
     let mut vga = beemu_gpu::VgaText::new();
     let mut visible = true;
+    let mut sent = false;
 
     while !screen.quit.load(Ordering::Relaxed) {
         // Hidden, until someone asks for the window again. Nothing is drawn
@@ -235,8 +257,12 @@ fn run_window(
                     if keys.send(other).is_err() {
                         return; // the machine has stopped
                     }
+                    sent = true;
                 }
             }
+        }
+        if std::mem::take(&mut sent) {
+            screen.input_queued();
         }
 
         // Which of the two the adapter is doing is the guest's choice, and it

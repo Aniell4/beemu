@@ -3381,6 +3381,9 @@ fn run_on_hardware(
     // devices arrives here and is answered in the loop below.
     let (to_machine, from_processors) = std::sync::mpsc::channel();
     let this_thread = beemu_kvm::VcpuWaker::for_current_thread();
+    // Input from the window and the controls wakes this thread, as frames
+    // from the wire do, rather than waiting for the periodic wakeup.
+    screen.set_waker(this_thread);
     for (i, v) in others.into_iter().enumerate() {
         if let Err(e) =
             beemu_kvm::machine::processors::start(i as u32 + 1, v, to_machine.clone(), this_thread)
