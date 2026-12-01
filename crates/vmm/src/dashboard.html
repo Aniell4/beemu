@@ -413,6 +413,7 @@ function machineHTML(m, s) {
     <div class="subtabs">${["summary","console","settings","log"].map(x => `<div class="subtab ${s === x ? "sel" : ""}" data-sub="${x}">${x[0].toUpperCase() + x.slice(1)}</div>`).join("")}</div>`;
   if (s === "console") return `<div class="console">
       <div class="cbar">
+        <button class="cbtn" data-act="window" title="Open the machine's own window: drawn straight from its video memory, at full speed">Open window</button>
         <button class="cbtn" id="c-cad" title="Send Ctrl+Alt+Delete">Ctrl+Alt+Del</button>
         <button class="cbtn" id="c-fit" title="Scale to fit or show at actual size">Fit</button>
         <button class="cbtn" id="c-shot" title="Save a screenshot">Screenshot</button>
@@ -426,7 +427,8 @@ function machineHTML(m, s) {
     <div class="col">
       <div class="card"><div class="actions">
         <button class="action" data-act="start" ${r || !m.file ? "disabled" : ""}>${ICON.play} Power on this machine</button>
-        <button class="action" data-sub="console">${ICON.display} Open the console</button>
+        <button class="action" data-act="window" ${r ? "" : "disabled"}>${ICON.display} Open in a window <span class="muted" style="font-weight:400">· native, full speed</span></button>
+        <button class="action" data-sub="console">${ICON.vm} Open the console here</button>
         <button class="action" data-sub="settings" ${m.file ? "" : "disabled"}>${ICON.edit} Edit machine settings</button>
         <button class="action" data-act="delete" ${r || !m.file ? "disabled" : ""} style="color:var(--bad)">${ICON.trash} Remove from library</button>
       </div></div>
@@ -462,6 +464,7 @@ function updateMachine(m, s) {
     const p = $("#perf"); if (p) p.innerHTML = perfHTML(m);
     const d = $("#details"); if (d) d.innerHTML = detailsHTML(m);
     $$(".action[data-act=start]").forEach(b => b.disabled = !!m.running || !m.file);
+    $$(".action[data-act=window]").forEach(b => b.disabled = !m.running);
     $$(".action[data-act=delete]").forEach(b => b.disabled = !!m.running || !m.file);
     drawSparks(m);
   }
@@ -704,6 +707,7 @@ async function act(what, m) {
   const name = m.config.name, pid = m.running?.pid;
   try {
     if (what === "start") { await api("/api/start", { name }); toast(`Starting ${name}…`); }
+    if (what === "window") { await api("/api/control", { pid, cmd: "window" }); toast(`Opened ${name} in a window. Closing it leaves the machine running.`); return; }
     if (what === "shutdown") { await api("/api/control", { pid, cmd: "power" }); toast(`Pressed ${name}'s power button`); }
     if (what === "reset") { if (!confirmIn(`Reset ${name}? Anything unsaved in the guest is lost.`)) return; await api("/api/control", { pid, cmd: "reset" }); toast(`Reset ${name}`); }
     if (what === "off") { if (!confirmIn(`Power off ${name}? This is pulling the plug; the guest is not asked.`)) return; await api("/api/control", { pid, cmd: "off" }); toast(`Powered off ${name}`); }

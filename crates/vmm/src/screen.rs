@@ -69,6 +69,10 @@ pub struct Screen {
     pub mode: Arc<beemu_gpu::vbe::ModeShare>,
     /// Set when the window is closed, so the machine stops.
     pub quit: AtomicBool,
+    /// Whether the window's thread exists (shown or hidden).
+    window_thread: AtomicBool,
+    /// Whether the window is wanted on screen.
+    want_window: AtomicBool,
 }
 
 // SAFETY: `fb` points into a mapping that outlives both threads and is never
@@ -96,6 +100,8 @@ impl Screen {
             vram_len,
             mode,
             quit: AtomicBool::new(false),
+            window_thread: AtomicBool::new(false),
+            want_window: AtomicBool::new(false),
         }
     }
 
@@ -152,11 +158,32 @@ impl Screen {
 
 /// Run the window until it is closed, drawing at `frame_interval`.
 ///
-/// Returns when the user closes it; the machine watches [`Screen::quit`].
+/// Returns when the user closes it. A window that `owns_machine` stops the
+/// machine as it goes — the machine watches [`Screen::quit`] — which is what
+/// closing the only view of a machine started with a window means. One
+/// opened later, from the dashboard, is a view onto a machine that was
+/// running without it, and closing it just closes it.
 pub fn run(
     screen: Arc<Screen>,
     keys: Sender<beemu_host_ui::InputEvent>,
     frame_interval: std::time::Duration,
+    owns_machine: bool,
+) {
+    screen.want_window.store(true, Ordering::Release);
+    // One window for the life of the process. Asked for again, the one there
+    // is is shown again (see `Display::hide`); two at once would each take
+    // every keystroke.
+    if screen.window_thread.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    run_window(&screen, keys, frame_interval, owns_machine);
+}
+
+fn run_window(
+    screen: &Screen,
+    keys: Sender<beemu_host_ui::InputEvent>,
+    frame_interval: std::time::Duration,
+    owns_machine: bool,
 ) {
     use beemu_host_ui::{Display, InputEvent};
 
@@ -164,6 +191,9 @@ pub fn run(
         Ok(d) => d,
         Err(e) => {
             eprintln!("beemu: no window ({e}); running without a display");
+            // So a later ask can try again, rather than finding a window
+            // thread that is not there.
+            screen.window_thread.store(false, Ordering::Release);
             return;
         }
     };
@@ -171,15 +201,32 @@ pub fn run(
     // A device of its own to hold the CRTC state the renderer wants, filled
     // from the published atomics rather than shared with the machine.
     let mut vga = beemu_gpu::VgaText::new();
+    let mut visible = true;
 
     while !screen.quit.load(Ordering::Relaxed) {
+        // Hidden, until someone asks for the window again. Nothing is drawn
+        // and no input taken meanwhile: the guest's screen costs nothing.
+        if !visible {
+            if screen.want_window.load(Ordering::Acquire) {
+                display.show();
+                visible = true;
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
+        }
         let frame_start = std::time::Instant::now();
 
         for ev in display.poll_events() {
             match ev {
-                InputEvent::Quit => {
+                InputEvent::Quit if owns_machine => {
                     screen.quit.store(true, Ordering::Relaxed);
                     return;
+                }
+                InputEvent::Quit => {
+                    display.hide();
+                    screen.want_window.store(false, Ordering::Release);
+                    visible = false;
                 }
                 // Every other kind is input, and the devices that take it
                 // belong to the thread running the machine. Hand it over

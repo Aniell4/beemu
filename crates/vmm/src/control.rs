@@ -14,6 +14,7 @@
 //! | `power`                  | presses the power button               |
 //! | `reset`                  | presses the reset button               |
 //! | `off`                    | switches the machine off at the wall   |
+//! | `window`                 | opens a native window onto the screen  |
 //! | `kbd <mods> <usage>...`  | the USB keyboard's state, as a report  |
 //! | `sc <byte>...`           | bytes from the PS/2 keyboard, in hex   |
 //! | `move <dx> <dy>`         | moves the mouse                        |
@@ -71,6 +72,7 @@ impl Controls {
         screen: Arc<Screen>,
         input: Sender<InputEvent>,
         commands: Sender<Command>,
+        frame_interval: std::time::Duration,
     ) -> io::Result<Self> {
         use std::os::unix::fs::PermissionsExt;
         let base = runtime_dir();
@@ -90,7 +92,7 @@ impl Controls {
             .spawn(move || {
                 for conn in listener.incoming().flatten() {
                     let (s, i, c) = (screen.clone(), input.clone(), commands.clone());
-                    std::thread::spawn(move || serve(conn, &s, &i, &c));
+                    std::thread::spawn(move || serve(conn, s, &i, &c, frame_interval));
                 }
             })?;
         Ok(Self { dir })
@@ -103,7 +105,13 @@ impl Drop for Controls {
     }
 }
 
-fn serve(conn: UnixStream, screen: &Screen, input: &Sender<InputEvent>, commands: &Sender<Command>) {
+fn serve(
+    conn: UnixStream,
+    screen: Arc<Screen>,
+    input: &Sender<InputEvent>,
+    commands: &Sender<Command>,
+    frame_interval: std::time::Duration,
+) {
     let Ok(mut out) = conn.try_clone() else { return };
     let reader = BufReader::new(conn);
     for line in reader.lines() {
@@ -114,6 +122,19 @@ fn serve(conn: UnixStream, screen: &Screen, input: &Sender<InputEvent>, commands
                     return;
                 }
                 continue;
+            }
+            // A native window onto the running machine: the same one a
+            // machine started with a display has, drawing straight from video
+            // memory. The browser's console copies every frame through HTTP
+            // and is a long way behind it. Closing it leaves the machine
+            // running; asking again while one is open does nothing.
+            "window" => {
+                let (s, i) = (screen.clone(), input.clone());
+                std::thread::Builder::new()
+                    .name("window".into())
+                    .spawn(move || crate::screen::run(s, i, frame_interval, false))
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
             }
             other => match request(other) {
                 Ok(Request::Command(c)) => send(commands, c),

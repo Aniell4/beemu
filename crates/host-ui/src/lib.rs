@@ -373,6 +373,30 @@ impl Display {
         out
     }
 
+    /// Take the window off the screen without destroying it.
+    ///
+    /// The SDL context is leaked for a `'static` lifetime (see `new`), so a
+    /// window cannot be dropped and made again: dropping it left a frozen
+    /// window on the screen that nothing drew or closed, and a second
+    /// `sdl2::init` in the same process is refused. A window that comes and
+    /// goes is the same window, hidden and shown.
+    pub fn hide(&mut self) {
+        self.canvas.window_mut().hide();
+        // Hand the request to the window system now; nothing else will pump
+        // events while it is hidden.
+        self.event_pump.pump_events();
+    }
+
+    /// Put a hidden window back, in front, and draw it in full next frame.
+    pub fn show(&mut self) {
+        let w = self.canvas.window_mut();
+        w.show();
+        w.raise();
+        self.first = true;
+        self.last_cells.clear();
+        self.event_pump.pump_events();
+    }
+
     /// Drop graphics-mode state, so the next text frame is drawn afresh into a
     /// window back at the text mode's size.
     pub fn leave_graphics(&mut self) {

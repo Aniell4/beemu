@@ -3281,7 +3281,7 @@ fn run_on_hardware(
     // that wants to see the screen, type, or press the power button. Kept
     // alive to the end of the run: dropping it takes the controls away.
     let (control_tx, control_rx) = std::sync::mpsc::channel();
-    let _controls = beemu::control::Controls::open(screen.clone(), key_tx.clone(), control_tx)
+    let _controls = beemu::control::Controls::open(screen.clone(), key_tx.clone(), control_tx, FRAME_INTERVAL)
         .map_err(|e| eprintln!("beemu: no control socket: {e}"))
         .ok();
     let ui = if headless {
@@ -3289,7 +3289,7 @@ fn run_on_hardware(
     } else {
         let s = screen.clone();
         Some(std::thread::spawn(move || {
-            beemu::screen::run(s, key_tx, FRAME_INTERVAL);
+            beemu::screen::run(s, key_tx, FRAME_INTERVAL, true);
         }))
     };
 
