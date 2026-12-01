@@ -453,7 +453,7 @@ fn mcfg() -> Vec<u8> {
 /// publishes and the only one that carries the log. Without them an
 /// operating system has a TPM whose PCRs it can read and no record of how
 /// they came to hold what they hold.
-fn tpm2(log_at: u64) -> Vec<u8> {
+fn tpm2((log_at, log_len): (u64, u64)) -> Vec<u8> {
     use beemu_devices::tpm::CONTROL_AREA;
     let mut t = Table::new(b"TPM2", 4);
     t.u16(0); // a client platform
@@ -461,15 +461,26 @@ fn tpm2(log_at: u64) -> Vec<u8> {
     t.u64(CONTROL_AREA);
     t.u32(7); // started through the command response buffer itself
     t.bytes(&[0; 12]); // no parameters for that method
-    t.u32(TPM_LOG_LEN as u32);
+    t.u32(log_len as u32);
     t.u64(log_at);
     t.build()
 }
 
-/// Where the TPM's log goes for tables installed at `base`: right after
-/// them.
+/// Where the TPM's log goes for tables installed at `base`, and how long it
+/// may be: right after them below the ROM for a BIOS, or the firmware's own
+/// area in the UEFI tables block, whose length the firmware writes to.
+pub fn tpm_log(base: u64) -> (u64, u64) {
+    use beemu_uefi::layout;
+    if base == TABLES_BASE {
+        (TPM_LOG_BASE, TPM_LOG_LEN)
+    } else {
+        (base + layout::TPM_LOG_OFFSET, layout::TPM_LOG_LEN)
+    }
+}
+
+/// Where the TPM's log goes for tables installed at `base`.
 pub fn tpm_log_at(base: u64) -> u64 {
-    base + TABLES_LEN
+    tpm_log(base).0
 }
 
 /// The TPM, as the device an operating system binds its driver to.
@@ -787,7 +798,7 @@ pub fn install_at(bus: &mut dyn Bus, m: &Machine, base: u64) -> u64 {
     let mcfg_at = place(bus, mcfg());
     let mut others = vec![fadt_at, madt_at, hpet_at, mcfg_at];
     if m.tpm {
-        others.push(place(bus, tpm2(tpm_log_at(base))));
+        others.push(place(bus, tpm2(tpm_log(base))));
     }
 
     // Both roots, because guests differ about which they read and a machine
@@ -866,7 +877,7 @@ mod tests {
             ("APIC", madt(&m)),
             ("HPET", hpet()),
             ("DSDT", dsdt(&m)),
-            ("TPM2", tpm2(TPM_LOG_BASE)),
+            ("TPM2", tpm2(tpm_log(TABLES_BASE))),
             ("MCFG", mcfg()),
         ] {
             assert_eq!(
@@ -885,7 +896,7 @@ mod tests {
     /// TPM itself in the namespace, where drivers look for it.
     #[test]
     fn the_tpm_is_described_where_drivers_look() {
-        let t = tpm2(tpm_log_at(TABLES_BASE));
+        let t = tpm2(tpm_log(TABLES_BASE));
         assert_eq!(t.len(), 76, "revision four, with the log fields");
         assert_eq!(t[8], 4);
         let u64_at = |o: usize| u64::from_le_bytes(t[o..o + 8].try_into().unwrap());
@@ -893,6 +904,16 @@ mod tests {
         assert_eq!(u32::from_le_bytes(t[48..52].try_into().unwrap()), 7, "CRB");
         assert_eq!(u32::from_le_bytes(t[64..68].try_into().unwrap()) as u64, TPM_LOG_LEN);
         assert_eq!(u64_at(68), TPM_LOG_BASE);
+
+        // UEFI tables say the firmware's own area, and all of its length:
+        // a reader stops at the stated length, not at the last event.
+        let base = beemu_uefi::layout::tables_base(3 << 30);
+        let t = tpm2(tpm_log(base));
+        let lasa = u64::from_le_bytes(t[68..76].try_into().unwrap());
+        assert_eq!(lasa, base + beemu_uefi::layout::TPM_LOG_OFFSET);
+        let laml = u32::from_le_bytes(t[64..68].try_into().unwrap()) as u64;
+        assert_eq!(laml, beemu_uefi::layout::TPM_LOG_LEN);
+        assert!(laml >= 0x1_0000, "room for Secure Boot's databases in PCR 7");
 
         let d = dsdt(&machine());
         assert!(d.windows(9).any(|w| w == b"MSFT0101\0"), "the TPM 2.0 identifier");

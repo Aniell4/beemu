@@ -111,7 +111,28 @@ pub fn response_code(response: &[u8]) -> u32 {
 pub struct Identity {
     /// Property number and value, for the properties answered here.
     pub properties: Vec<(u32, u32)>,
+    /// The algorithms the TPM says it implements, with their attributes, in
+    /// order.
+    pub algorithms: Vec<(u16, u32)>,
 }
+
+/// What the firmware TPM of an Intel 400/500-series board implements, as one
+/// answers TPM2_GetCapability(TPM_CAP_ALGS) — read from the host's own:
+/// thirty algorithms, among them SM3 and SM4 but not Camellia, 3DES or
+/// SHA-512.
+///
+/// The software TPM behind this one implements more, and its list as it
+/// stands is the default of the library it is built on. Detectors keep that
+/// list and compare: a TPM that answers with exactly it is a software TPM,
+/// which on a desktop means a virtual machine.
+const INTEL_PTT_ALGORITHMS: [(u16, u32); 30] = [
+    (0x0001, 0x9), (0x0004, 0x4), (0x0005, 0x104), (0x0006, 0x2), (0x0007, 0x404),
+    (0x0008, 0x30C), (0x000A, 0x6), (0x000B, 0x4), (0x000C, 0x4), (0x0012, 0x4),
+    (0x0013, 0x2), (0x0014, 0x101), (0x0015, 0x201), (0x0016, 0x101), (0x0017, 0x201),
+    (0x0018, 0x501), (0x0019, 0x401), (0x001A, 0x101), (0x001B, 0x501), (0x001C, 0x101),
+    (0x0020, 0x404), (0x0022, 0x404), (0x0023, 0x9), (0x0025, 0x8), (0x003F, 0x102),
+    (0x0040, 0x202), (0x0041, 0x202), (0x0042, 0x202), (0x0043, 0x202), (0x0044, 0x202),
+];
 
 /// The properties an identity covers: the specification revision and date,
 /// the manufacturer, the four vendor strings, the vendor's TPM type and the
@@ -137,6 +158,7 @@ impl Identity {
                 (0x10B, 0x0258_0007), // firmware 600.7
                 (0x10C, 0),
             ],
+            algorithms: INTEL_PTT_ALGORITHMS.to_vec(),
         }
     }
 
@@ -173,7 +195,10 @@ impl Identity {
         let intel = properties
             .iter()
             .any(|&(p, v)| p == 0x105 && v == u32::from_be_bytes(*b"INTC"));
-        (intel && properties.len() == IDENTITY_PROPERTIES.count()).then_some(Self { properties })
+        (intel && properties.len() == IDENTITY_PROPERTIES.count()).then_some(Self {
+            properties,
+            algorithms: INTEL_PTT_ALGORITHMS.to_vec(),
+        })
     }
 
     fn value(&self, property: u32) -> Option<u32> {
@@ -217,9 +242,36 @@ fn capability_properties(response: &[u8]) -> impl Iterator<Item = (u32, u32)> + 
 
 /// Give the answer to a question about the TPM's maker in the board's TPM's
 /// words. Everything else passes through untouched.
-pub fn disguise(command: &[u8], response: &mut [u8], identity: &Identity) {
+pub fn disguise(command: &[u8], response: &mut Vec<u8>, identity: &Identity) {
+    if u32_at(command, 6) != Some(0x17A) {
+        return;
+    }
+    let at = parameters_at(command);
+    // GetCapability, asking which algorithms: the board's TPM's list,
+    // answered whole, as the board's TPM would page through it.
+    if u32_at(command, at) == Some(0) && response_code(response) == 0 {
+        let first = u32_at(command, at + 4).unwrap_or(0);
+        let count = u32_at(command, at + 8).unwrap_or(0) as usize;
+        let from: Vec<_> = identity.algorithms.iter().filter(|(a, _)| u32::from(*a) >= first).collect();
+        let shown = &from[..from.len().min(count)];
+        let mut r = Vec::with_capacity(19 + shown.len() * 6);
+        r.extend_from_slice(&0x8001u16.to_be_bytes());
+        r.extend_from_slice(&0u32.to_be_bytes()); // size, below
+        r.extend_from_slice(&0u32.to_be_bytes()); // success
+        r.push(u8::from(shown.len() < from.len())); // moreData
+        r.extend_from_slice(&0u32.to_be_bytes()); // TPM_CAP_ALGS
+        r.extend_from_slice(&(shown.len() as u32).to_be_bytes());
+        for (alg, attributes) in shown {
+            r.extend_from_slice(&alg.to_be_bytes());
+            r.extend_from_slice(&attributes.to_be_bytes());
+        }
+        let size = r.len() as u32;
+        r[2..6].copy_from_slice(&size.to_be_bytes());
+        *response = r;
+        return;
+    }
     // GetCapability, asking for TPM properties.
-    if u32_at(command, 6) != Some(0x17A) || u32_at(command, parameters_at(command)) != Some(6) {
+    if u32_at(command, at) != Some(6) {
         return;
     }
     let slots: Vec<(usize, u32)> = property_slots(response)
@@ -600,6 +652,40 @@ mod tests {
         let mut t = Tpm::new(None, Identity::intel_ptt());
         let r = run(&mut t, &get_capability());
         assert_eq!(response_code(&r), RC_FAILURE);
+    }
+
+    /// Asked which algorithms it implements, the TPM answers with the board's
+    /// TPM's list — not the software TPM's default, which detectors know —
+    /// and pages through it as asked.
+    #[test]
+    fn the_algorithms_are_the_boards() {
+        let id = Identity::intel_ptt();
+        let ask = |first: u32, count: u32| {
+            let mut c = Vec::new();
+            c.extend_from_slice(&0x8001u16.to_be_bytes());
+            c.extend_from_slice(&22u32.to_be_bytes());
+            c.extend_from_slice(&0x17Au32.to_be_bytes());
+            c.extend_from_slice(&0u32.to_be_bytes()); // TPM_CAP_ALGS
+            c.extend_from_slice(&first.to_be_bytes());
+            c.extend_from_slice(&count.to_be_bytes());
+            let mut r = SoftwareTpm.execute(&c).unwrap();
+            disguise(&c, &mut r, &id);
+            r
+        };
+        let all = ask(1, 127);
+        assert_eq!(response_code(&all), 0);
+        assert_eq!(u32_at(&all, 2), Some(all.len() as u32), "the size says how long");
+        assert_eq!(all[10], 0, "no more to come");
+        assert_eq!(u32_at(&all, 15), Some(30), "thirty algorithms");
+        let algs: Vec<u16> = (0..30).map(|i| u16::from_be_bytes([all[19 + i * 6], all[20 + i * 6]])).collect();
+        assert!(algs.contains(&0x0012), "SM3, as Intel's has");
+        assert!(!algs.contains(&0x0026), "no Camellia, as Intel's has not");
+        assert!(!algs.contains(&0x000D), "no SHA-512");
+        // In pages, as a driver may ask.
+        let page = ask(0x0014, 3);
+        assert_eq!(page[10], 1, "more after these");
+        assert_eq!(u32_at(&page, 15), Some(3));
+        assert_eq!(u16::from_be_bytes([page[19], page[20]]), 0x0014);
     }
 
     /// Anything not asking about the maker is left exactly as it came.

@@ -81,9 +81,15 @@ pub const fn tables_base(low_ram: u64) -> u64 {
 pub const ACPI_KEPT_LEN: u64 = 0x1000;
 pub const ACPI_LEN: u64 = 0x8000;
 pub const TPM_LOG_OFFSET: u64 = 0x8000;
-pub const TPM_LOG_LEN: u64 = 0x8000;
-pub const SMBIOS_OFFSET: u64 = 0x1_0000;
-pub const SMBIOS_LEN: u64 = 0x2_0000;
+/// 64 KiB, EDK2's least and so what boards ship. Secure Boot's databases
+/// are measured whole into PCR 7, and dbx alone grows past 20 KiB as Windows
+/// Update revokes things. At 32 KiB the dbx event did not fit: the PCR was
+/// extended and the event left out, so PCR 7 no longer replayed from the
+/// log — which is how a detector (VMAware) told the TPM for a virtual one.
+pub const TPM_LOG_LEN: u64 = 0x1_0000;
+/// SMBIOS takes a few KiB of this.
+pub const SMBIOS_OFFSET: u64 = 0x1_8000;
+pub const SMBIOS_LEN: u64 = 0x1_8000;
 /// The TCG2 final events table: the measurements made after an operating
 /// system's loader took the log, which it reads once it owns the machine.
 pub const FINAL_EVENTS_OFFSET: u64 = 0x3_0000;

@@ -149,6 +149,10 @@ pub fn measure_digest(pcr: u32, kind: u32, digest: &[u8; 32], data: &[u8]) {
         s.log_len = log.len;
         s.log_last = log.last;
     } else {
+        // Extended but not logged: this PCR no longer replays from the log,
+        // which is what an attestation check finds. Said, so it is not found
+        // that way.
+        log!("tpm: the log is full; PCR {pcr} event of {} bytes not logged", entry.len());
         s.truncated = true;
     }
     if s.handed_over {
@@ -360,6 +364,10 @@ unsafe extern "efiapi" fn get_event_log(
     if !truncated.is_null() {
         *truncated = s.truncated as u8;
     }
+    if !s.handed_over {
+        log!("tpm: log handed over, {} of {} bytes{}", s.log_len, TPM_LOG_LEN,
+            if s.truncated { ", truncated" } else { "" });
+    }
     s.handed_over = true;
     SUCCESS
 }
@@ -394,6 +402,14 @@ unsafe extern "efiapi" fn hash_log_extend_event(
     }
     let event_data = core::slice::from_raw_parts(event.add(4 + header), size - 4 - header);
     let bytes = core::slice::from_raw_parts(data as *const u8, len as usize);
+    // Who measured what: a loader's own measurements are half of the log an
+    // operating system replays, and a PCR that does not replay to its value
+    // is found by reading these against the log.
+    log!(
+        "tpm: HashLogExtendEvent PCR {pcr} type {kind:#x} flags {flags:#x}, {len} bytes, {} bytes of event{}",
+        event_data.len(),
+        if st().handed_over { ", after the log was read" } else { "" }
+    );
     let digest = if flags & PE_COFF_IMAGE != 0 {
         match pe::parse(bytes).ok().and_then(|i| i.authenticode(bytes)) {
             Some(d) => d,
