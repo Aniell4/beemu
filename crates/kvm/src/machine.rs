@@ -74,6 +74,16 @@ impl MsrState {
         if (0x4B56_4D00..=0x4B56_4DFF).contains(&index) || index == 0x4000_0F00 {
             return None;
         }
+        // MPERF and APERF count: at the rated clock and at the actual clock
+        // while the core runs. Both are answered from the timestamp counter,
+        // so they advance between reads and their ratio is one — the rated
+        // speed. They were "live", but the host's are root-only and the
+        // fallback was zero: Windows 11 divided zero by zero and Task
+        // Manager showed the processor running at 0.00 GHz.
+        if index == 0xE7 || index == 0xE8 {
+            // SAFETY: RDTSC has no preconditions.
+            return Some(unsafe { core::arch::x86_64::_rdtsc() });
+        }
         if let Some(v) = self.shadow.get(&index) {
             return Some(*v);
         }
@@ -87,6 +97,11 @@ impl MsrState {
     }
 
     fn write(&mut self, index: u32, value: u64) -> bool {
+        // The counters are writable on the processor. A write is accepted
+        // and not kept: what software uses is the difference between reads.
+        if index == 0xE7 || index == 0xE8 {
+            return true;
+        }
         if is_shadow(index) {
             // LBR_TOS names an entry in the 32-entry stack. The processor
             // masks the index; storing an unmasked one would let software
@@ -116,8 +131,6 @@ fn is_live(index: u32) -> bool {
         0x17 | 0x35
             | 0xCE
             | 0xE2
-            | 0xE7
-            | 0xE8
             | 0xFE
             | 0x10A
             | 0x123
@@ -213,7 +226,6 @@ fn seed(index: u32) -> Option<u64> {
         0x199 => 0x2400,
         0x1AA => 0x0040_1CC0,
         0xE2 => 0x7400_0000,
-        0xE7 | 0xE8 => 0,
         // HWP capabilities and the request the firmware leaves programmed.
         // A leaf 6 that advertises hardware P-states above a zero capability
         // register is a processor that cannot pick any state.
@@ -819,6 +831,18 @@ mod tests {
         assert_eq!(ratio_in("Intel(R) Xeon(R) CPU @ 2.2GHz"), 22);
         assert_eq!(ratio_in("AMD Ryzen 7 5800X 8-Core Processor"), 32, "none stated");
         assert_eq!(ratio_in(""), 32);
+    }
+
+    /// Windows takes the clock speed from how far APERF moved against MPERF.
+    /// Two zeroes made it 0.00 GHz.
+    #[test]
+    fn the_performance_counters_count() {
+        let mut msrs = MsrState::new();
+        let (m0, a0) = (msrs.read(0xE7).unwrap(), msrs.read(0xE8).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let (m1, a1) = (msrs.read(0xE7).unwrap(), msrs.read(0xE8).unwrap());
+        assert!(m1 > m0 && a1 > a0, "both advance");
+        assert!(msrs.write(0xE7, 0), "the counters are writable");
     }
 
     /// The paravirtual registers exist in the kernel even with no
