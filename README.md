@@ -38,7 +38,20 @@ See `docs/` for the full plan:
 
 ## Status
 
-Phase 3 — long mode / 64-bit: **in progress**. beemu supports full x86-64
+**Windows 10 runs under KVM, on beemu's own UEFI firmware, to the desktop and
+in daily use**: online through the emulated Intel 82574L, with sound, USB
+keyboard and an absolute USB pointer, a TPM 2.0 with measured boot, and
+hibernation. The host's graphics card can be given to it (see *Graphics card
+passthrough*). The detector [VMAware](https://github.com/kernelwernel/VMAware)
+2.8.2 finds 2 of its 84 checks and concludes "Running on bare metal"; see
+*Detection* for the two that remain.
+
+The software interpreter, the original engine, boots Linux; that milestone is
+below.
+
+### The interpreter
+
+Phase 3 — long mode / 64-bit. beemu supports full x86-64
 long mode: REX prefixes, 64-bit GPRs (RAX-R15), four-level paging (PML4→PDP→
 PD→PT with 4KB/2MB/1GB pages), RIP-relative addressing, SYSCALL/SYSRET,
 SWAPGS, SSE2, the x87 FPU, LAPIC, IOAPIC and HPET.
@@ -75,10 +88,16 @@ variables at the top of `crates/vmm/src/main.rs` (`BEEMU_TRACE`,
 `BEEMU_PROGRESS`, `BEEMU_DUMP`, `BEEMU_WATCH`, `BEEMU_SYSLOG`, `BEEMU_IDEDBG`,
 `BEEMU_KEYS`) for the tooling used to find the bugs along the way.
 
+### Under KVM
+
 Under KVM the machine has `BEEMU_CPUS` processors (four by default, capped at
-the host's count), presented as that many cores with Hyper-Threading off —
-which a board's firmware can set up on real hardware. A processor that is
-idle halts inside the kernel and costs the host nothing.
+the host's count). The processor the guest finds is the host's, so an even
+count is presented as cores of two threads each, as Hyper-Threading has them,
+numbered the way the host's own processor numbers them; an odd count is
+single-threaded cores. A processor that is idle halts inside the kernel and
+costs the host nothing. `VMCALL` and `VMMCALL` raise the invalid-opcode fault
+they raise on a processor with no hypervisor underneath, rather than being
+answered.
 
 The machine has a TPM 2.0 (the chipset's firmware TPM, behind its CRB
 interface) whose cryptography is done by `swtpm`, which needs to be installed
@@ -123,6 +142,12 @@ beemu --name win --engine hardware --memory 4096 --cpus 4 --firmware uefi \
       --tpm on --secure-boot off --sata /vm/win.img:64 --headless [disc.iso]
 ```
 
+`--resolution WxH` sets the mode the firmware starts the display in; `host`
+(the default) is the host monitor's, as a board starts in its monitor's
+preferred mode. `--network beemu0` (the only interface used) or
+`--no-network`. `--passthrough 0000:01:00.0` gives the machine that host PCI
+device; `none` gives it none.
+
 Saved machines are `key = value` files in `~/.local/share/beemu/machines/`.
 `beemu --dashboard` serves a page on `http://127.0.0.1:8642/` (`--port` to
 change it) that lists them, starts them, shows each running machine's screen
@@ -133,3 +158,41 @@ control socket in `$XDG_RUNTIME_DIR/beemu/<pid>/` (protocol in
 `crates/vmm/src/control.rs`). A machine started from the dashboard runs as its
 own process and keeps running if the dashboard stops; its output goes to
 `~/.local/share/beemu/machines/logs/`.
+
+A machine with a display opens its own native window when it powers on, and
+the dashboard can open one for any running machine. The pointer is absolute,
+so the guest's cursor is where the host's is; Ctrl+Alt+Enter toggles full
+screen.
+
+### Graphics card passthrough
+
+A machine's `passthrough` setting gives it a host PCI device through VFIO: in
+practice the graphics card, which the guest then drives with the vendor's own
+driver (NVIDIA's, for a GeForce). It sits behind a chipset root port at
+00:1B.0, on bus 04, with all of guest memory mapped for its DMA and its
+interrupts delivered by the kernel. The device must be bound to `vfio-pci` on
+the host before the machine starts, which means booting the host so that its
+own driver never takes it. The beemu window still shows the emulated display,
+not the card's outputs.
+
+### Detection
+
+What VMAware 2.8.2 still finds, and why:
+
+- **Virtual GPU.** It asks whether the primary display supports gamma ramps;
+  the emulated display runs Windows' Basic Display driver, which does not.
+  With a monitor on a passed-through card, the card would be primary.
+- **Timing.** It times `CPUID` against a fence sequence, using a counting
+  thread on another processor as its clock. On Intel processors `CPUID`
+  always leaves the guest under VT-x, and the round trip alone costs more
+  than the check allows (measured: 25.8 times the reference, against a limit
+  of 2.75). Its clock is not the TSC, so adjusting the guest's TSC does not
+  hide it. Every hypervisor on Intel hardware is found by this check.
+
+One check passes only with a patched host KVM: an Intel processor that
+single-steps onto a hardware breakpoint reports both causes in DR6, and KVM,
+which completes `CPUID` itself, reported only the single step.
+`scripts/host-kvm/build.sh` rebuilds the running Ubuntu kernel's KVM modules
+from Ubuntu's own source with that change, and installs them for that kernel
+only. After a kernel update, run it again (`--load` reloads KVM when no
+machine is running; `--remove` returns to the stock modules).

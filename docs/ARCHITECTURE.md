@@ -41,17 +41,23 @@ beemu/
   crates/
     cpu/          decoder + interpreter + regs + MMU + MSRs/CPUID tables
     cpu-jit/      (later) cranelift software JIT
-    cpu-vmx/      (later) VT-x/KVM backend
+    kvm/          the KVM backend: /dev/kvm ioctls, processors, VFIO passthrough
     mem/          guest phys memory + MMIO dispatch + DMA
-    devices/      Device trait + PIC/IOAPIC/LAPIC/PIT/HPET/UART/KBC/RTC/...
-    platform/     chipset wiring + MachineProfile + table gen (SMBIOS/ACPI/MPTable)
+    devices/      PIC/IOAPIC/LAPIC/PIT/HPET/UART/KBC/RTC, AHCI, xHCI+HID, e1000, HDA, TPM
+    platform/     chipset wiring + MachineProfile
     gpu/          GPU device + GpuBackend trait (framebuffer impl)
     gpu-vulkan/   (later) 3D translation backend
     timing/       virtual clock + TSC/CPI model
-    firmware/     BIOS/UEFI loading (+ optional custom minimal BIOS stub)
-    host-ui/      SDL/winit frontend
-    vmm/          the binary that wires it all together
+    uefi/         beemu's own UEFI firmware (built for x86_64-unknown-none)
+    host-ui/      SDL frontend: the machine's window and the manager
+    vmm/          the binary: BIOS, ACPI/SMBIOS generation, dashboard, wiring
 ```
+
+`cpu-jit` and `gpu-vulkan` do not exist yet. The KVM backend arrived before
+the JIT and is what Windows runs on; it does not go through the
+`CpuBackend` trait or the differential harness, which remain the
+interpreter's. `scripts/host-kvm/` patches the host's own KVM where a guest
+can observe it.
 
 Start small: a couple of crates, split as boundaries harden. The accel + GPU seams being separate crates *forces* clean interfaces.
 

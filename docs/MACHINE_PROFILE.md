@@ -91,13 +91,16 @@ There is no IDE controller. Every drive is on the SATA controller: the boot
 disk on port 0, the optical drive on port 1, and the firmware boots from
 either through AHCI.
 
-| 01:00.0 | dGPU (future, optional) | e.g. 10DE:xxxx | optional NVIDIA for "has dGPU" realism |
+| 00:1B.0 | Chipset root port (8086:A340) | bridge to bus 04, fitted when a host device is passed through |
+| 04:00.0 | The host's device, through VFIO | in use: the host's GeForce GTX 1050 Ti |
 
 > Class codes, revision IDs, subsystem IDs, and capability lists all populated to match a real `lspci -nnvv` dump.
 
 ## Network (consumed by `devices`)
 
-- Emulate an Intel I219-V (or I210) NIC with the real 8086:15D3 device ID.
+- **Implemented:** an Intel 82574L (8086:10D3) behind a root port, which
+  Windows and Linux both have in-box drivers for: both transmit queues and
+  TCP segmentation offload, descriptor rings in guest memory.
 - MAC OUI = Intel's real OUI (first 3 octets a real Intel range) to pass OUI-based detection.
 - EEPROM/flash contents modeled so the guest driver finds plausible NVM data.
 
@@ -115,16 +118,20 @@ board has it:
 - CRB interface at 0xFED40000 (locality 0), `INTF_ID` 0x00084311, vendor
   8086 device A13A; ACPI `\_SB.TPM` with `_HID` "MSFT0101" and a `_DSM`
   offering Physical Presence 1.3 (no operations) and memory clear.
-- TPM2 ACPI table revision 4 with a 32 KiB event log at 0xE8000.
+- TPM2 ACPI table revision 4, carrying the event log: 32 KiB at 0xE8000
+  under the BIOS, and 64 KiB (EDK2's least) in the UEFI firmware's tables
+  block. Secure Boot's databases are measured whole into PCR 7, and at 32 KiB
+  the dbx event did not fit, so PCR 7 no longer replayed from the log.
 - Only the SHA-256 PCR bank allocated.
 - Fixed properties: manufacturer "INTC", vendor string "TGL", spec 1.38
   (2019), firmware 600.7 — the host's own TPM's when it can be read.
 - Before the guest runs, PCR 0 gets the firmware's version and image, and
   PCRs 0–7 a separator each, all logged.
 
-The cryptography is `swtpm` (libtpms). What still tells: the algorithm and
-bank lists are libtpms's (SHA-512, Camellia, and no SM3), there is no EK
-certificate (Intel's are issued by Intel and cannot be made here), and under
+The cryptography is `swtpm` (libtpms). Its answer to `TPM_CAP_ALGS` is
+replaced by an Intel PTT's algorithm list, as its fixed properties are. What
+still tells: there is no EK certificate (Intel's are issued by Intel and
+cannot be made here), and under
 legacy BIOS Windows reads no event log — it takes the log from the firmware's
 TCG BIOS service, which this firmware does not provide, and Microsoft supports
 TPM 2.0 measured boot under UEFI only.
@@ -140,3 +147,9 @@ TPM 2.0 measured boot under UEFI only.
 - TSC advances by **retired-instruction count × modeled CPI + memory-access latency**, calibrated so the apparent frequency is 3.2 GHz.
 - Cache hierarchy modeled enough for plausible Flush+Reload timing patterns.
 - APIC-timer / HPET / PIT frequencies derived from the same virtual clock so all timing is internally consistent (a major anti-detection lever).
+
+Under KVM none of this applies: the guest runs on the host's processor and
+clocks. What remains measurable there is the cost of instructions that leave
+the guest. On Intel, `CPUID` always does, and a guest timing it against a
+counting thread on another processor finds a round trip no setting can
+shorten enough (see the README's *Detection*).

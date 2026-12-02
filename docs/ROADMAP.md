@@ -42,11 +42,15 @@ Deterministic CPI-based TSC advance calibrated to profile CPU; APIC/HPET/PIT con
 
 **Milestone:** timing-based detections (CPUID-cycle, RDTSC-delta analysis) return bare-metal-like values. Documented residual limits.
 
+**Status (KVM):** this phase is the interpreter's. Under KVM the guest runs on the host's clocks, and a `CPUID` timing check against a counter thread on another processor cannot be passed on Intel hardware (README, *Detection*). Everything else VMAware 2.8.2 checks for passes except the virtual GPU check.
+
 ## Phase 6 — Windows prep (big lift)
 
 Fuller ACPI DSDT (`_SB`/`_OSC`/`_PRW`), MCFG/ECAM, AHCI, fuller PCI tree, VGA+VBE+VBIOS, **UEFI** (Windows 10/11 want it), xHCI USB (PS/2-only is itself a fingerprint).
 
 **Milestone:** Windows installer reaches the partition screen, then boots to desktop. Second big win.
+
+**Status:** reached under KVM. Windows 10 installs and runs on beemu's own UEFI firmware, with AHCI (NCQ), xHCI keyboard and pointer, the 82574L network card, HD Audio, a TPM with measured boot, and the host's graphics card through VFIO.
 
 ## Phase 7 — GPU 3D (the seam we left open)
 
