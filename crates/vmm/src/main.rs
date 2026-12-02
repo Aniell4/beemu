@@ -869,6 +869,26 @@ mod topology_tests {
     }
 }
 
+/// Processor feature bits the kernel clears from CPUID although the
+/// instruction still runs: MONITOR/MWAIT (ECX 3), Enhanced SpeedStep (7),
+/// thermal monitor 2 (8), silicon debug (11), xTPR (14), ACPI (EDX 22),
+/// thermal monitor (EDX 29), pending break enable (EDX 31).
+const MONITOR_BIT: u32 = 1 << 3;
+const EST_BIT: u32 = 1 << 7;
+const TM2_BIT: u32 = 1 << 8;
+const SDBG_BIT: u32 = 1 << 11;
+const XTPR_BIT: u32 = 1 << 14;
+const ACPI_BIT: u32 = 1 << 22;
+const TM_BIT: u32 = 1 << 29;
+const PBE_BIT: u32 = 1 << 31;
+
+/// Whether the processor's own leaves are copied over the kernel's. Off is
+/// the pre-change behaviour and is useful when a boot regresses.
+const HOST_LEAVES: bool = true;
+/// The power-management leaf. Kept separate: it changes which power registers
+/// the guest programs, and is the first suspect for a boot regression.
+const HOST_POWER_LEAF: bool = true;
+
 fn identify_cpu(leaves: &mut Vec<beemu_kvm::ioctl::KvmCpuidEntry2>, id: u8, count: u32) {
     // Identifiers are handed out in a power-of-two space, as they are on the
     // silicon, so the widths below are what a mask of an identifier needs.
@@ -883,15 +903,38 @@ fn identify_cpu(leaves: &mut Vec<beemu_kvm::ioctl::KvmCpuidEntry2>, id: u8, coun
     let thread_bits = threads.trailing_zeros();
     for leaf in leaves.iter_mut() {
         match leaf.function {
+            // Leaf 0: the maximum basic leaf and the vendor. The vendor is
+            // the host's already; the maximum has to cover the frequency
+            // leaves added below, which a kernel with no use for them may not
+            // list at all.
+            0 => {
+                if HOST_LEAVES {
+                    let host = core::arch::x86_64::__cpuid(0);
+                    leaf.eax = host.eax.max(0x16);
+                }
+            }
             // Leaf 1: the initial APIC identifier is the top byte of EBX, how
             // many identifiers the package has the byte below it, and ECX bit
             // 31 says "you are under a hypervisor". Real hardware never sets
             // that bit, and this machine does not either — the whole point of
             // these devices being real ones is that nothing a guest can ask
             // says otherwise.
+            //
+            // Several feature bits are the processor's but the kernel clears
+            // them from what it is willing to run (MONITOR is the pointed
+            // one: it masks the bit while still executing the instruction).
+            // A guest reading a tenth-generation processor's leaves and
+            // finding its monitor feature gone has found a hypervisor, so the
+            // bits that do not depend on a kernel model are copied from the
+            // host.
             1 => {
+                let host = core::arch::x86_64::__cpuid(1);
                 leaf.ebx = (leaf.ebx & 0x0000_FFFF) | (u32::from(id) << 24) | (space << 16);
                 leaf.ecx &= !(1 << 31);
+                if HOST_LEAVES {
+                    leaf.ecx |= host.ecx & (MONITOR_BIT | EST_BIT | TM2_BIT | SDBG_BIT | XTPR_BIT);
+                    leaf.edx |= host.edx & (ACPI_BIT | TM_BIT | PBE_BIT);
+                }
                 // "More than one logical processor in the package."
                 if count > 1 {
                     leaf.edx |= 1 << 28;
@@ -908,6 +951,43 @@ fn identify_cpu(leaves: &mut Vec<beemu_kvm::ioctl::KvmCpuidEntry2>, id: u8, coun
                 let sharing = if level >= 3 { space - 1 } else { threads - 1 };
                 let cores = (space / threads).max(1);
                 leaf.eax = (leaf.eax & 0x0000_3FFF) | ((cores - 1) << 26) | (sharing << 14);
+            }
+            // Leaf 6, power management: the kernel leaves it at ARAT alone
+            // and zeros the rest, while the processor carries the digital
+            // thermal sensor, turbo and hardware P-state bits here. Windows
+            // and the hypervisor read it to decide which power registers to
+            // program.
+            6 if HOST_LEAVES && HOST_POWER_LEAF => {
+                let host = core::arch::x86_64::__cpuid(leaf.function);
+                leaf.eax = host.eax;
+                leaf.ebx = host.ebx;
+                leaf.ecx = host.ecx & 0x9; // coordination feedback and energy bias
+                leaf.edx = 0;
+            }
+            // Extended features: EAX is the processor's, EDX keeps the
+            // kernel's support with the AMD-only aliases removed. A
+            // tenth-generation Intel part does not advertise 3DNow.
+            0x8000_0001 if HOST_LEAVES => {
+                let host = core::arch::x86_64::__cpuid(0x8000_0001);
+                leaf.eax = host.eax;
+                leaf.edx &= !((1 << 22) | (1 << 30) | (1 << 31));
+            }
+            // Address sizes: the physical address width flag byte reads zero
+            // on these parts, and the rest is the host's.
+            0x8000_0008 if HOST_LEAVES => {
+                let host = core::arch::x86_64::__cpuid(0x8000_0008);
+                leaf.eax &= !0x00FF_0000;
+                leaf.ebx &= host.ebx;
+            }
+            // Frequency leaves: the kernel lists them and leaves them zero.
+            // A brand string that says 3.60GHz above a base frequency of
+            // 0 MHz is a contradiction in two adjacent leaves.
+            0x15 | 0x16 if HOST_LEAVES => {
+                let host = core::arch::x86_64::__cpuid(leaf.function);
+                leaf.eax = host.eax;
+                leaf.ebx = host.ebx;
+                leaf.ecx = host.ecx;
+                leaf.edx = host.edx;
             }
             // The brand string: the processor's name, forty-eight characters
             // across three leaves. The kernel lists these leaves as
@@ -926,6 +1006,27 @@ fn identify_cpu(leaves: &mut Vec<beemu_kvm::ioctl::KvmCpuidEntry2>, id: u8, coun
             _ => {}
         }
     }
+    // The frequency leaves are wanted even where the kernel does not list
+    // them: a leaf added out of order is rejected by the kernel, so the
+    // leaves are put in order at the end.
+    if HOST_LEAVES {
+        for function in [0x15, 0x16] {
+            if !leaves.iter().any(|l| l.function == function) {
+                let host = core::arch::x86_64::__cpuid(function);
+                leaves.push(beemu_kvm::ioctl::KvmCpuidEntry2 {
+                    function,
+                    index: 0,
+                    flags: 0,
+                    eax: host.eax,
+                    ebx: host.ebx,
+                    ecx: host.ecx,
+                    edx: host.edx,
+                    padding: [0; 3],
+                });
+            }
+        }
+    }
+
     // The paravirtual range, 0x4000_0000 up: the kernel offers its guests a
     // name and a menu of shortcuts there. Real hardware has nothing at those
     // leaves, so neither does this machine. Linux loses its paravirtual
@@ -959,6 +1060,107 @@ fn identify_cpu(leaves: &mut Vec<beemu_kvm::ioctl::KvmCpuidEntry2>, id: u8, coun
             edx: u32::from(id),
             padding: [0; 3],
         });
+    }
+    leaves.sort_unstable_by_key(|l| (l.function, l.index));
+}
+
+#[cfg(test)]
+mod host_leaf_tests {
+    use super::*;
+    use beemu_kvm::ioctl::KvmCpuidEntry2;
+
+    fn entry(function: u32, index: u32, eax: u32, ebx: u32, ecx: u32, edx: u32) -> KvmCpuidEntry2 {
+        KvmCpuidEntry2 {
+            function,
+            index,
+            flags: 0,
+            eax,
+            ebx,
+            ecx,
+            edx,
+            padding: [0; 3],
+        }
+    }
+
+    fn sample() -> Vec<KvmCpuidEntry2> {
+        vec![
+            entry(0, 0, 0x16, 0x756E6547, 0x6C65746E, 0x49656E69),
+            // Hypervisor bit set and VMX set, as the kernel hands them out.
+            entry(1, 0, 0x0009_06A5, 0, (1 << 31) | (1 << 5), 0),
+            entry(4, 0, 0x0000_0121, 0x01C0_003F, 0x3F, 1),
+            // The kernel's leaf 6: ARAT alone.
+            entry(6, 0, 0x4, 0, 0, 0),
+            entry(0xA, 0, 0x0730_0402, 0, 0, 0),
+            entry(0x15, 0, 0, 0, 0, 0),
+            entry(0x16, 0, 0, 0, 0, 0),
+            entry(0x4000_0000, 0, 0, 0x4B4D_564B, 0x564B_4D56, 0x0000_0000),
+            entry(0x8000_0001, 0, 0, 0, 0, 0),
+            entry(0x8000_0008, 0, 0x0000_302E, 0, 0, 0),
+        ]
+    }
+
+    fn find(leaves: &[KvmCpuidEntry2], function: u32) -> &KvmCpuidEntry2 {
+        leaves
+            .iter()
+            .find(|l| l.function == function)
+            .expect("leaf present")
+    }
+
+    /// The monitor feature is the processor's; the kernel clears the bit
+    /// while still running the instruction, so the machine puts it back.
+    #[test]
+    fn masked_processor_features_are_restored() {
+        let mut leaves = sample();
+        identify_cpu(&mut leaves, 0, 4);
+        let one = find(&leaves, 1);
+        assert_ne!(one.ecx & MONITOR_BIT, 0, "MONITOR");
+        assert_eq!(one.ecx & (1 << 31), 0, "hypervisor bit cleared");
+        assert_ne!(one.ecx & (1 << 5), 0, "VMX kept");
+    }
+
+    /// The power and frequency leaves are the processor's, and distinct
+    /// values (not the kernel's zeros) are what makes them believable.
+    #[test]
+    fn host_leaves_are_filled_in() {
+        let mut leaves = sample();
+        identify_cpu(&mut leaves, 0, 4);
+        let host6 = core::arch::x86_64::__cpuid(6);
+        if HOST_POWER_LEAF {
+            assert_eq!(find(&leaves, 6).eax, host6.eax);
+        }
+        let host15 = core::arch::x86_64::__cpuid(0x15);
+        let host16 = core::arch::x86_64::__cpuid(0x16);
+        assert_eq!(find(&leaves, 0x15).eax, host15.eax);
+        assert_eq!(find(&leaves, 0x16).eax, host16.eax);
+        assert!(find(&leaves, 0).eax >= 0x16);
+    }
+
+    /// The kernel rejects leaves out of order, and the paravirtual range is
+    /// not the processor's.
+    #[test]
+    fn leaves_are_sorted_and_paravirt_is_gone() {
+        let mut leaves = sample();
+        identify_cpu(&mut leaves, 0, 4);
+        assert!(leaves
+            .windows(2)
+            .all(|w| (w[0].function, w[0].index) < (w[1].function, w[1].index)));
+        assert!(!leaves.iter().any(|l| l.function == 0x4000_0000));
+    }
+
+    /// The extended feature leaf stops advertising AMD's aliases on an Intel
+    /// processor, and the physical address flag byte is zero.
+    #[test]
+    fn intel_extended_leaves_have_no_amd_aliases() {
+        let mut leaves = sample();
+        if core::arch::x86_64::__cpuid(0).eax == 0 {
+            return;
+        }
+        leaves.iter_mut().for_each(|l| l.edx = 0xFFFF_FFFF);
+        identify_cpu(&mut leaves, 0, 4);
+        assert_eq!(find(&leaves, 0x8000_0001).edx & (1 << 31), 0);
+        assert_eq!(find(&leaves, 0x8000_0001).edx & (1 << 30), 0);
+        assert_eq!(find(&leaves, 0x8000_0001).edx & (1 << 22), 0);
+        assert_eq!(find(&leaves, 0x8000_0008).eax & 0x00FF_0000, 0);
     }
 }
 
@@ -1017,7 +1219,12 @@ fn walk_page_tables(bus: &beemu_mem::PhysBus, cr3: u64, virt: u64) -> Option<u64
 ///
 /// Asking through the configuration ports is also exactly what firmware does,
 /// and means anything fitted later is described without this being touched.
-fn machine_description(pio: &mut PioBusImpl, tpm: bool, cpus: u32) -> beemu::acpi::Machine {
+fn machine_description(
+    pio: &mut PioBusImpl,
+    tpm: bool,
+    iommu: bool,
+    cpus: u32,
+) -> beemu::acpi::Machine {
     let mut pci_irqs = Vec::new();
     // FNV-1a over what is fitted: the same machine, the same number.
     struct Fnv(u32);
@@ -1096,6 +1303,18 @@ fn machine_description(pio: &mut PioBusImpl, tpm: bool, cpus: u32) -> beemu::acp
         pci_hole: beemu::firmware::PCI_HOLE as u32,
         pci_irqs,
         tpm,
+        iommu,
+        // The cards that do DMA and sit on the root bus. The network card
+        // is behind the chipset's root port, so the port's whole hierarchy
+        // is the scope. The passed-through GPU is not here: the host resolved
+        // its DMA already.
+        dma_devices: vec![
+            beemu::acpi::DmaDevice { devfn: 0x10, behind_bridge: false }, // 00:02.0 display
+            beemu::acpi::DmaDevice { devfn: 0xA0, behind_bridge: false }, // 00:14.0 xHCI
+            beemu::acpi::DmaDevice { devfn: 0xB8, behind_bridge: false }, // 00:17.0 SATA
+            beemu::acpi::DmaDevice { devfn: 0xFB, behind_bridge: false }, // 00:1F.3 audio
+            beemu::acpi::DmaDevice { devfn: 0xE0, behind_bridge: true },  // 00:1C.0 port to 02:00.0
+        ],
         hardware_signature: signature.0,
     }
 }
@@ -1394,6 +1613,18 @@ fn main() {
     // memory map tells the guest so and the hardware path maps it so; the bus
     // has to agree, or a device handed a buffer above 4 GiB cannot find it.
     bus.split_at(beemu::firmware::PCI_HOLE);
+
+    // The chipset's DMA remapping unit. Only the hardware path fits one: a
+    // Windows guest is what has a driver for it, and the passed-through
+    // card's DMA is resolved by the host before beemu sees it.
+    let iommu = Rc::new(RefCell::new(beemu::iommu::Iommu::new()));
+    if kvm_requested {
+        bus.register_mmio(
+            beemu::iommu::BASE,
+            beemu::iommu::LEN,
+            iommu.clone() as Rc<RefCell<dyn beemu_mem::Mmio>>,
+        );
+    }
 
     // VGA text device at 0xB8000.
     let vga: Rc<RefCell<VgaText>> = VgaText::shared();
@@ -2195,7 +2426,7 @@ fn main() {
         // assembled above rather than from a constant, because their whole
         // purpose is to carry the facts that differ between machines — which
         // line a card's interrupt pin reaches, where the memory window starts.
-        let machine = machine_description(&mut pio, tpm_fitted, cpus);
+        let machine = machine_description(&mut pio, tpm_fitted, kvm_requested, cpus);
         let routed: Vec<String> = machine
             .pci_irqs
             .iter()
@@ -2505,6 +2736,7 @@ fn main() {
             rtc.clone(),
             hpet.clone(),
             pci_hb.clone(),
+            iommu.clone(),
             cpus,
             flash,
             passthrough,
@@ -3313,6 +3545,7 @@ fn run_on_hardware(
     rtc: Rc<RefCell<Rtc>>,
     hpet: Rc<RefCell<Hpet>>,
     pci_hb: Rc<RefCell<PciHostBridge>>,
+    iommu: Rc<RefCell<beemu::iommu::Iommu>>,
     cpus: u32,
     flash: Option<beemu_kvm::GuestMemory>,
     passthrough: Option<Rc<RefCell<beemu::passthrough::Passthrough>>>,
@@ -3506,6 +3739,25 @@ fn run_on_hardware(
         Ok(leaves) => {
             let mut leaves = leaves.clone();
             identify_cpu(&mut leaves, id as u8, cpus);
+            // A guest that is to run Hyper-V (which VBS and HVCI are built
+            // on) needs the virtualization instructions exposed. The kernel
+            // exposes them only while nesting is switched on; with it off the
+            // guest has the leaves but they lie, and the failure is inside
+            // Windows rather than here.
+            if id == 0 {
+                let has = |function: u32, bit: u32| {
+                    leaves
+                        .iter()
+                        .find(|l| l.function == function)
+                        .is_some_and(|l| l.ecx & (1 << bit) != 0)
+                };
+                if !has(1, 5) && !has(0x8000_0001, 2) {
+                    eprintln!(
+                        "beemu: virtualization is not exposed to the guest (kvm nested=0?); \
+                         VBS and HVCI will not be available in it"
+                    );
+                }
+            }
             // `BEEMU_CPUIDDBG`: the topology each processor is told, which
             // is the first thing to read when a guest counts its processors
             // differently from how many it was given.
@@ -3557,7 +3809,8 @@ fn run_on_hardware(
     } else {
         reset_vcpu(&vcpu).expect("reset state");
     }
-    let mut machine = beemu_kvm::machine::Machine::new(vcpu);
+    let msrs = std::sync::Arc::new(std::sync::Mutex::new(beemu_kvm::machine::MsrState::new()));
+    let mut machine = beemu_kvm::machine::Machine::new(vcpu, msrs.clone());
 
     // The other processors on threads of their own. What they ask of the
     // devices arrives here and is answered in the loop below.
@@ -3568,7 +3821,13 @@ fn run_on_hardware(
     screen.set_waker(this_thread);
     for (i, v) in others.into_iter().enumerate() {
         if let Err(e) =
-            beemu_kvm::machine::processors::start(i as u32 + 1, v, to_machine.clone(), this_thread)
+            beemu_kvm::machine::processors::start(
+                i as u32 + 1,
+                v,
+                to_machine.clone(),
+                this_thread,
+                msrs.clone(),
+            )
         {
             eprintln!("beemu: processor {} could not be started: {e}", i + 1);
         }
@@ -4003,15 +4262,26 @@ fn run_on_hardware(
         let usb_for_service = std::rc::Rc::clone(&usb);
         let ahci_for_service = std::rc::Rc::clone(&ahci);
         let hda_for_service = std::rc::Rc::clone(&hda);
+        let iommu_for_service = iommu.clone();
         let mut serviced = move |bus: &mut dyn beemu_mem::Bus| {
             if beemu_devices::e1000::doorbell_rang() {
-                nic_for_service.borrow_mut().kick(bus);
+                let mut dma = beemu::iommu::DmaBus::new(
+                    bus,
+                    iommu_for_service.clone(),
+                    beemu::iommu::RID_E1000,
+                );
+                nic_for_service.borrow_mut().kick(&mut dma);
             }
             // A doorbell is how a driver says there is work on a ring, and it
             // is answered here for the same reason as the card's: the write
             // itself has no bus to walk the ring through.
             if usb_for_service.borrow().wants_service() {
-                usb_for_service.borrow_mut().service(bus);
+                let mut dma = beemu::iommu::DmaBus::new(
+                    bus,
+                    iommu_for_service.clone(),
+                    beemu::iommu::RID_XHCI,
+                );
+                usb_for_service.borrow_mut().service(&mut dma);
             }
             // And the disk controller, for the same reason. Leaving this out
             // is not a slow disk, it is a hung one: the driver sets a slot's
@@ -4019,14 +4289,24 @@ fn run_on_hardware(
             // that is never asked to run never clears anything. The guest
             // stopped dead while probing storage.
             if ahci_for_service.borrow().wants_service() {
-                ahci_for_service.borrow_mut().service(bus);
+                let mut dma = beemu::iommu::DmaBus::new(
+                    bus,
+                    iommu_for_service.clone(),
+                    beemu::iommu::RID_AHCI,
+                );
+                ahci_for_service.borrow_mut().service(&mut dma);
             }
             // And the sound card, which owes samples whenever a stream is
             // running — that is a debt to the wall clock rather than to
             // anything the guest did, so nothing else would bring the machine
             // round to pay it.
             if hda_for_service.borrow().wants_service() {
-                hda_for_service.borrow_mut().service(bus);
+                let mut dma = beemu::iommu::DmaBus::new(
+                    bus,
+                    iommu_for_service.clone(),
+                    beemu::iommu::RID_HDA,
+                );
+                hda_for_service.borrow_mut().service(&mut dma);
             }
         };
         // What the other processors have been waiting on, before and after
@@ -4200,11 +4480,15 @@ fn run_on_hardware(
         // register write that queues a frame cannot do this itself: it
         // answers a register access and has no bus to read descriptors
         // through.
-        nic.borrow_mut().kick(bus);
+        {
+            let mut dma = beemu::iommu::DmaBus::new(bus, iommu.clone(), beemu::iommu::RID_E1000);
+            nic.borrow_mut().kick(&mut dma);
+        }
         // Input and port changes arrive from outside the guest, so nothing the
         // guest does would bring the machine round to deliver them.
         if usb.borrow().wants_service() {
-            usb.borrow_mut().service(bus);
+            let mut dma = beemu::iommu::DmaBus::new(bus, iommu.clone(), beemu::iommu::RID_XHCI);
+            usb.borrow_mut().service(&mut dma);
         }
         // The wire has been drained, so whoever is watching it may wait again.
         if let Some(t) = &net_waker {

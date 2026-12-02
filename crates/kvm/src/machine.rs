@@ -10,8 +10,10 @@
 use crate::ioctl::KvmSregs;
 use crate::{Exit, GuestMemory, Vcpu, VcpuWaker, Vm};
 use beemu_mem::{Bus, PioBus};
+use std::collections::HashMap;
 use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// Why the machine loop returned.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -26,44 +28,219 @@ pub enum Stop {
     Failed(&'static str),
 }
 
-/// What a model-specific register holds, for the registers the kernel has no
-/// model of.
+/// The registers the machine answers for itself.
 ///
-/// What reaches this function is chipset territory: the architectural set is
-/// answered in the kernel and never exits. These are the registers a real
-/// Coffee Lake board answers about itself — thread counts, power units,
-/// thermal targets — and software that reads them was written against
-/// machines where they exist, so the default here is a zero and a log line
-/// rather than the fault a missing register would earn. The fault is the one
-/// answer known to be wrong: Windows reads several of these before it has an
-/// exception handler it can survive, and the result was not an error message
-/// but a kernel frozen at its boot logo waiting for a debugger.
-fn msr_read(index: u32) -> Option<u64> {
-    match index {
-        // MSR_CORE_THREAD_COUNT: threads in the package, then cores. This one
-        // must not be zero — it is a divisor in anything that partitions work
-        // by core.
-        0x35 => Some((1 << 16) | 1),
-        // MSR_PLATFORM_INFO: the non-turbo ratio in bits 15:8, in units of
-        // the 100 MHz bus clock. A ratio of zero is a processor that runs at
-        // zero hertz, and a fixed one is a processor whose name says one
-        // speed while this register says another — it was 24, on a guest
-        // whose brand string read 3.60GHz. So it is the speed in the name.
-        0xCE => Some(u64::from(rated_ratio()) << 8),
-        // MSR_UNCORE_RATIO_LIMIT: the fastest and slowest the uncore clock
-        // may run, as ratios, in the low and second bytes. The kernel
-        // refuses this one itself, so it reaches here only because it was
-        // taken from it (`MSRS_ANSWERED_HERE`).
-        0x620 => Some((8 << 8) | u64::from(rated_ratio())),
-        // MSR_UNCORE_PERF_STATUS: the ratio the uncore is running at now,
-        // which is the one above.
-        0x621 => Some(u64::from(rated_ratio())),
-        // MSR_RAPL_POWER_UNIT: the energy/power/time units the power meters
-        // are denominated in. The customary value on client parts.
-        0x606 => Some(0x000A_0E03),
-        // MSR_TEMPERATURE_TARGET: TjMax in bits 23:16. A hundred degrees, as
-        // client silicon reports.
-        0x1A2 => Some(100 << 16),
+/// The kernel's model of these is wrong in both directions. Values it answers
+/// are the kernel's, not the processor's (a blank `DEBUGCTL`, a `DEBUGCTL`
+/// write discarded, a zeroed `PERF_STATUS`); values it does not answer at all
+/// would fault where the processor has a register. A detector reads both.
+///
+/// Two classes are held:
+///
+/// * **Live** registers are read straight off processor 0 and mostly refuse
+///   writes, as the silicon does. Reading the host is what keeps them
+///   coherent with the brand string, the CPUID leaves and the machine the
+///   guest thinks it is on. `/dev/cpu/0/msr` needs root; without it a small
+///   table of values from this processor family stands in.
+/// * **Shadow** registers are per-vCPU storage: the processor ignores writes
+///   to some of them or has no model for them, but software writes and reads
+///   them back. `DEBUGCTL` is the important one — a hypervisor that drops the
+///   LBR bits is visible by toggling them. The branch records themselves are
+///   shadowed too: a read returns whatever was last written rather than the
+///   fault a kernel without LBR support raises.
+///
+/// A register in neither class faults, which is what a reserved register does
+/// on the processor. The previous default answered zero to everything, so any
+/// reserved register a detector picked succeeded and said "hypervisor".
+pub struct MsrState {
+    shadow: HashMap<u32, u64>,
+}
+
+impl Default for MsrState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MsrState {
+    pub fn new() -> Self {
+        Self { shadow: HashMap::new() }
+    }
+
+    fn read(&self, index: u32) -> Option<u64> {
+        // The paravirtual ranges: the kernel still answers these when the
+        // guest is shown no paravirtual CPUID leaf, and a bare processor has
+        // no handlers for them.
+        if (0x4B56_4D00..=0x4B56_4DFF).contains(&index) || index == 0x4000_0F00 {
+            return None;
+        }
+        if let Some(v) = self.shadow.get(&index) {
+            return Some(*v);
+        }
+        if is_shadow(index) {
+            return Some(seed(index).unwrap_or(0));
+        }
+        if is_live(index) {
+            return Some(host_msr(index).or_else(|| seed(index)).unwrap_or(0));
+        }
+        None
+    }
+
+    fn write(&mut self, index: u32, value: u64) -> bool {
+        if is_shadow(index) {
+            // LBR_TOS names an entry in the 32-entry stack. The processor
+            // masks the index; storing an unmasked one would let software
+            // read back something the record never is.
+            let value = if index == 0x1C9 { value & 0x3F } else { value };
+            self.shadow.insert(index, value);
+            return true;
+        }
+        if is_live(index) {
+            // Status, identity and unit registers are read-only on the
+            // processor; writing them faults. Limits, policy knobs and the
+            // SMBASE are writable, and the write is kept.
+            if writable_live(index) {
+                self.shadow.insert(index, value);
+                return true;
+            }
+            return false;
+        }
+        false
+    }
+}
+
+/// Registers read from the live processor.
+fn is_live(index: u32) -> bool {
+    matches!(
+        index,
+        0x17 | 0x35
+            | 0xCE
+            | 0xE2
+            | 0xE7
+            | 0xE8
+            | 0xFE
+            | 0x10A
+            | 0x123
+            | 0x1A0
+            | 0x1A2
+            | 0x1A4
+            | 0x1AA
+            | 0x1AD
+            | 0x198
+            | 0x19C
+            | 0x19D
+            | 0x1B1
+            | 0x1F2..=0x1F5
+            | 0x1FB
+            | 0x345
+            | 0x606
+            | 0x610..=0x61C
+            | 0x638..=0x642
+            | 0x64D
+            | 0x65C
+            | 0x771
+            | 0x777
+            | 0xBC
+            | 0xC80
+            | 0xDB2
+    )
+}
+
+/// Live registers a write is allowed to change.
+fn writable_live(index: u32) -> bool {
+    matches!(
+        index,
+        0x123
+            | 0x1A0
+            | 0x1A4
+            | 0x1AA
+            | 0xE2
+            | 0x1F2..=0x1F5
+            | 0x1FB
+            | 0x610..=0x61C
+            | 0x638..=0x642
+            | 0x19C
+            | 0x1B1
+            | 0x777
+            | 0xDB2
+            | 0xBC
+            | 0xC80
+    )
+}
+
+/// Registers with stored values of their own.
+fn is_shadow(index: u32) -> bool {
+    matches!(
+        index,
+        0x199
+            | 0x19A
+            | 0x19B
+            | 0x1B0
+            | 0x1B2
+            | 0x770
+            | 0x772..=0x774
+            | 0x186..=0x18D
+            | 0xC1..=0xC8
+            | 0x309..=0x30B
+            | 0x38D..=0x392
+            | 0x1C8
+            | 0x1C9
+            | 0x1D9
+            | 0x1DB..=0x1DE
+            | 0x1E0
+            | 0x680..=0x68F
+            | 0x6C0..=0x6CF
+            | 0xDC0..=0xDCF
+            | 0xDB0
+            | 0xDB1
+    )
+}
+
+/// A value for a register when the host's cannot be read.
+fn seed(index: u32) -> Option<u64> {
+    let ratio = u64::from(rated_ratio());
+    Some(match index {
+        0x17 => 0x0004_0000_0000_0000,
+        0xCE => ratio << 8,
+        0xFE => 0x1D0A,
+        0x10A => 0x0A0A_0C2B,
+        0x1A0 => 0x0085_0089,
+        0x1A2 => 100 << 16,
+        0x1AD => 0x3031_3234,
+        0x198 => 0x2C0C_0000_0000 | (ratio << 8),
+        0x19C | 0x1B1 => 0x8836_0000,
+        0x19D => 0,
+        0x199 => 0x2400,
+        0x1AA => 0x0040_1CC0,
+        0xE2 => 0x7400_0000,
+        0xE7 | 0xE8 => 0,
+        // HWP capabilities and the request the firmware leaves programmed.
+        // A leaf 6 that advertises hardware P-states above a zero capability
+        // register is a processor that cannot pick any state.
+        0x771 => 0x0109_2434,
+        0x770 => 1,
+        0x772 | 0x774 => 0x3408,
+        0x773 => 0,
+        0x606 => 0x000A_0E03,
+        0x1B0 | 0x123 | 0x1A4 | 0x777 | 0xDB2 | 0x64D | 0x65C | 0xBC | 0xC80
+        | 0x345 | 0x1F2..=0x1F5 | 0x1FB | 0x610..=0x61C | 0x638..=0x642 => 0,
+        _ => return None,
+    })
+}
+
+/// A register read off the processor the guest is actually running on.
+///
+/// `/dev/cpu/0/msr` is root-only; when it cannot be opened the caller falls
+/// back to [`seed`]. Reads use the file position in the descriptor directly,
+/// so several vCPUs can read at once without a lock.
+fn host_msr(index: u32) -> Option<u64> {
+    use std::os::unix::fs::FileExt;
+    static FILE: LazyLock<Option<std::fs::File>> =
+        LazyLock::new(|| std::fs::File::open("/dev/cpu/0/msr").ok());
+    let file = (*FILE).as_ref()?;
+    let mut bytes = [0u8; 8];
+    match file.read_at(&mut bytes, u64::from(index) * 8) {
+        Ok(8) => Some(u64::from_le_bytes(bytes)),
         _ => None,
     }
 }
@@ -72,8 +249,7 @@ fn msr_read(index: u32) -> Option<u64> {
 /// place it is stated: the "@ 3.60GHz" at the end of the brand string, which
 /// is the host's and therefore the guest's.
 fn rated_ratio() -> u8 {
-    static RATIO: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *RATIO.get_or_init(|| {
+    static RATIO: LazyLock<u8> = LazyLock::new(|| {
         let mut brand = Vec::new();
         for leaf in 0x8000_0002u32..=0x8000_0004 {
             let r = core::arch::x86_64::__cpuid(leaf);
@@ -82,7 +258,8 @@ fn rated_ratio() -> u8 {
             }
         }
         ratio_in(&String::from_utf8_lossy(&brand))
-    })
+    });
+    *RATIO
 }
 
 /// The ratio a brand string states, or a plausible one where it states none.
@@ -103,6 +280,8 @@ fn ratio_in(brand: &str) -> u8 {
 /// A vCPU bound to a bus, run until something needs the caller's attention.
 pub struct Machine {
     pub vcpu: Vcpu,
+    /// Registers answered by the machine, shared with the other processors.
+    msrs: Arc<Mutex<MsrState>>,
     /// Exits serviced, which is the number that decides how fast this is.
     /// Every one is a round trip out of the guest and back.
     pub pio_exits: u64,
@@ -113,9 +292,10 @@ pub struct Machine {
 }
 
 impl Machine {
-    pub fn new(vcpu: Vcpu) -> Self {
+    pub fn new(vcpu: Vcpu, msrs: Arc<Mutex<MsrState>>) -> Self {
         Self {
             vcpu,
+            msrs,
             pio_exits: 0,
             mmio_exits: 0,
             halts: 0,
@@ -171,29 +351,37 @@ impl Machine {
                     serviced(bus);
                 }
                 Exit::Rdmsr { index } => {
-                    // A register nothing here models is worth a line even
-                    // without tracing on: each one is a fact about the
-                    // machine that software wanted and this file does not yet
-                    // state.
-                    match msr_read(index) {
+                    let value = self
+                        .msrs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .read(index);
+                    // A register that faults is worth a line: on the
+                    // processor it is one a detector picked to see whether
+                    // the machine has it, and on a guest that faults
+                    // unexpectedly it is why.
+                    match value {
                         Some(v) if self.trace_mmio => {
                             eprintln!("beemu: rdmsr {index:#x} -> {v:#x}")
                         }
                         Some(_) => {}
-                        None => eprintln!("beemu: rdmsr {index:#x} unmodeled, answering 0"),
+                        None => eprintln!("beemu: rdmsr {index:#x} faults"),
                     }
-                    self.vcpu.complete_msr(Some(msr_read(index).unwrap_or(0)));
+                    self.vcpu.complete_msr(value);
                 }
                 Exit::Wrmsr { index, data } => {
                     if self.trace_mmio {
                         eprintln!("beemu: wrmsr {index:#x} = {data:#x}");
                     }
-                    // Accepted and discarded. The registers that land here
-                    // are knobs — power limits, prefetcher control — and a
-                    // knob with no mechanism behind it still has to turn:
-                    // software sets them and checks nothing, but a fault
-                    // becomes an exception the guest never expected to handle.
-                    self.vcpu.complete_msr(Some(0));
+                    let writable = self
+                        .msrs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .write(index, data);
+                    if !writable {
+                        eprintln!("beemu: wrmsr {index:#x} faults");
+                    }
+                    self.vcpu.complete_msr(writable.then_some(0));
                 }
                 // There is no hypervisor here to call: see
                 // `Vm::fault_hypercalls`.
@@ -388,6 +576,7 @@ pub mod processors {
         mut vcpu: Vcpu,
         machine_inbox: Sender<Message>,
         machine: VcpuWaker,
+        msrs: Arc<Mutex<MsrState>>,
     ) -> io::Result<std::thread::JoinHandle<()>> {
         std::thread::Builder::new()
             .name(format!("cpu{cpu}"))
@@ -445,9 +634,19 @@ pub mod processors {
                             }
                         }
                         Exit::Rdmsr { index } => {
-                            vcpu.complete_msr(Some(msr_read(index).unwrap_or(0)))
+                            let value = msrs
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .read(index);
+                            vcpu.complete_msr(value)
                         }
-                        Exit::Wrmsr { .. } => vcpu.complete_msr(Some(0)),
+                        Exit::Wrmsr { index, data } => {
+                            let writable = msrs
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .write(index, data);
+                            vcpu.complete_msr(writable.then_some(0))
+                        }
                         Exit::Hypercall { .. } => {
                             if let Err(e) = vcpu.refuse_hypercall() {
                                 return stop(format!("could not refuse a hypercall: {e}"), false);
@@ -620,5 +819,57 @@ mod tests {
         assert_eq!(ratio_in("Intel(R) Xeon(R) CPU @ 2.2GHz"), 22);
         assert_eq!(ratio_in("AMD Ryzen 7 5800X 8-Core Processor"), 32, "none stated");
         assert_eq!(ratio_in(""), 32);
+    }
+
+    /// The paravirtual registers exist in the kernel even with no
+    /// paravirtual leaf shown. A bare processor faults on them, and so must
+    /// the machine, or the read succeeding is the hypervisor.
+    #[test]
+    fn paravirtual_and_reserved_registers_fault() {
+        let mut msrs = MsrState::new();
+        for index in [0x4B56_4D00, 0x4B56_4DFF, 0x4000_0F00, 0x4D00, 0x7777_7777] {
+            assert_eq!(msrs.read(index), None, "read {index:#x}");
+            assert!(!msrs.write(index, 1), "write {index:#x}");
+        }
+    }
+
+    /// The branch-trace control is the probe: bits written and read back must
+    /// come back, so a guest that toggles them sees the write happened. A
+    /// kernel that drops the write reads the old value and gives itself away.
+    #[test]
+    fn debugctl_is_kept() {
+        let mut msrs = MsrState::new();
+        let before = msrs.read(0x1D9).expect("DEBUGCTL exists");
+        assert!(msrs.write(0x1D9, before ^ 3));
+        assert_eq!(msrs.read(0x1D9), Some(before ^ 3));
+    }
+
+    /// The branch stack is a real array on the processor: the top-of-stack
+    /// index names one of its entries and is masked.
+    #[test]
+    fn branch_records_are_stored_and_tos_is_masked() {
+        let mut msrs = MsrState::new();
+        assert!(msrs.write(0x680, 0xFFFF_8000_1234_5678));
+        assert_eq!(msrs.read(0x680), Some(0xFFFF_8000_1234_5678));
+        assert!(msrs.write(0x1C9, 0x1FF));
+        assert_eq!(msrs.read(0x1C9), Some(0x3F));
+    }
+
+    /// Status registers are the processor's and read-only; writing one faults
+    /// as it does on the silicon.
+    #[test]
+    fn status_registers_refuse_writes() {
+        let mut msrs = MsrState::new();
+        assert!(msrs.read(0x1A2).is_some(), "temperature target exists");
+        assert!(!msrs.write(0x1A2, 0));
+    }
+
+    /// `PERF_CTL` is the one Hyper-V writes during boot; it must keep the
+    /// written value rather than fault.
+    #[test]
+    fn perf_control_takes_a_write() {
+        let mut msrs = MsrState::new();
+        assert!(msrs.write(0x199, 0x2400));
+        assert_eq!(msrs.read(0x199), Some(0x2400));
     }
 }

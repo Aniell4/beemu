@@ -106,7 +106,11 @@ impl Default for MachineConfig {
             cpus: 4,
             firmware: Firmware::default(),
             tpm: true,
-            secure_boot: false,
+            // A modern Windows refuses to install and an anti-cheat's own
+            // pre-check refuses to pass without it. It only takes effect when
+            // the host has a platform key to enroll; a host in setup mode
+            // leaves the machine in setup mode too.
+            secure_boot: true,
             resolution: None,
             passthrough: None,
             boot_image: None,

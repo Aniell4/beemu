@@ -150,6 +150,14 @@ TPM 2.0 measured boot under UEFI only.
 
 Under KVM none of this applies: the guest runs on the host's processor and
 clocks. What remains measurable there is the cost of instructions that leave
-the guest. On Intel, `CPUID` always does, and a guest timing it against a
-counting thread on another processor finds a round trip no setting can
-shorten enough (see the README's *Detection*).
+the guest. On Intel, `CPUID` always does; its round trip is taken out of the
+guest's own clock by `scripts/host-kvm/cpuid-timing.patch`, and a cross-thread
+clock still finds the exit (see the README's *Detection*).
+
+The KVM machine also carries the chipset's DMA remapping unit: a DMAR names
+it, its device scopes cover the cards that DMA, and their accesses translate
+through the guest's second-level tables by requester identifier. A
+passed-through card is out of the scopes, its DMA having been resolved by the
+host. The power, thermal, RAPL, performance-counter and branch-record
+registers are answered by the machine from the live processor (or a table of
+its values), and reserved registers fault as they do on silicon.

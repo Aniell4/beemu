@@ -495,37 +495,42 @@ impl Vm {
         // SAFETY: the request takes a pointer to this structure.
         unsafe { ioctl(self.fd.as_raw_fd(), KVM_ENABLE_CAP, &cap as *const _ as u64)? };
 
-        // A few registers the kernel does know about, and refuses on its own
-        // without asking: it faults the guest and never comes out here. Those
-        // have to be taken away from it by name. Each is a register real
-        // hardware of this kind answers, read by a guest with no fault
-        // handler around the read — Linux logged `unchecked MSR access
-        // error: RDMSR from 0x620` on every boot, which is a line that only
-        // appears on a machine that is not what it says it is.
+        // Two whole ranges are taken back: the paravirtual registers the
+        // kernel answers even with no paravirtual CPUID leaf shown, and the
+        // Xen hypercall register. Inside the architectural low range only the
+        // registers the machine models are taken; everything else stays with
+        // the kernel.
         //
-        // A filter that cannot be installed is an older kernel, and the
-        // machine runs as it did before.
-        static DENIED: u8 = 0;
-        let mut filter = KvmMsrFilter::default();
-        for (slot, &msr) in filter.ranges.iter_mut().zip(MSRS_ANSWERED_HERE) {
-            *slot = KvmMsrFilterRange {
-                flags: KVM_MSR_FILTER_READ,
-                nmsrs: 1,
-                base: msr,
-                _pad: 0,
-                // One bit, clear: the access is not the kernel's to answer.
-                bitmap: &DENIED,
-            };
+        // The bitmaps are built here and outlive the call. Their length is
+        // rounded to a whole `long`, which is how the kernel copies them.
+        let mut low = vec![0xFFu8; 0x1000 / 8];
+        for &msr in MSRS_ANSWERED_HERE.iter().filter(|&&m| m < 0x1000) {
+            low[(msr / 8) as usize] &= !(1u8 << (msr % 8));
         }
-        // The register `fault_hypercalls` has to name, taken back in both
-        // directions: written, the kernel would lay a page of hypercall
-        // stubs into guest memory, which no processor does.
-        filter.ranges[MSRS_ANSWERED_HERE.len()] = KvmMsrFilterRange {
+        static PARAVIRT: [u8; 0x100 / 8] = [0; 0x100 / 8];
+        static XEN: [u8; 8] = [0; 8];
+
+        let mut filter = KvmMsrFilter::default();
+        filter.ranges[0] = KvmMsrFilterRange {
+            flags: KVM_MSR_FILTER_READ | KVM_MSR_FILTER_WRITE,
+            nmsrs: 0x1000,
+            base: 0,
+            _pad: 0,
+            bitmap: low.as_ptr(),
+        };
+        filter.ranges[1] = KvmMsrFilterRange {
+            flags: KVM_MSR_FILTER_READ | KVM_MSR_FILTER_WRITE,
+            nmsrs: PARAVIRT.len() as u32 * 8,
+            base: 0x4B56_4D00,
+            _pad: 0,
+            bitmap: PARAVIRT.as_ptr(),
+        };
+        filter.ranges[2] = KvmMsrFilterRange {
             flags: KVM_MSR_FILTER_READ | KVM_MSR_FILTER_WRITE,
             nmsrs: 1,
             base: XEN_HYPERCALL_MSR,
             _pad: 0,
-            bitmap: &DENIED,
+            bitmap: XEN.as_ptr(),
         };
         // SAFETY: the request takes a pointer to this structure, whose
         // bitmap pointers outlive the call.

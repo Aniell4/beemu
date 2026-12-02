@@ -112,6 +112,15 @@ mod fadt_flags {
     pub const RESET_REG_SUP: u32 = 1 << 10;
 }
 
+/// A device a DMA remapping unit guards, and whether everything behind it is
+/// guarded with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmaDevice {
+    pub devfn: u8,
+    /// A bridge: the scope is the whole bus hierarchy below it.
+    pub behind_bridge: bool,
+}
+
 /// What the machine is, as far as the tables are concerned.
 pub struct Machine {
     /// How many processors to describe.
@@ -129,6 +138,11 @@ pub struct Machine {
     /// about it can be probed, and a TPM the tables do not mention is one no
     /// operating system looks for.
     pub tpm: bool,
+    /// Whether a DMA remapping unit is fitted and described in a DMAR.
+    pub iommu: bool,
+    /// The devices it guards. A card passed through from the host is left
+    /// out: its DMA is resolved by the host's unit before beemu sees it.
+    pub dma_devices: Vec<DmaDevice>,
     /// What the machine is made of, as one number: the FACS hardware
     /// signature. An operating system resuming from hibernation compares it
     /// with the one it hibernated under and starts afresh if they differ —
@@ -446,6 +460,53 @@ fn mcfg() -> Vec<u8> {
     t.build()
 }
 
+/// The DMAR table: where the remapping unit is, and which requesters it
+/// guards.
+///
+/// The scopes are what tell an operating system that those devices must be
+/// translated before they touch memory. A device left out — a passed-through
+/// card — keeps addressing memory as the host's own unit resolved it. The
+/// I/O APIC is scoped so interrupt delivery can be described, even though
+/// this machine's devices use its legacy lines rather than MSI.
+fn dmar(m: &Machine) -> Vec<u8> {
+    let mut t = Table::new(b"DMAR", 1);
+    t.u8(47); // host address width, in bits
+    t.u8(1); // flags: interrupt remapping is supported
+    for _ in 0..10 {
+        t.u8(0);
+    }
+    // A scope is eight bytes: type, length, two reserved, enumeration
+    // identifier, start bus, slot and function.
+    t.u16(0); // DRHD
+    let length_at = t.body.len();
+    t.u16(0); // length, filled once the scopes are known
+    t.u8(0); // flags: the scopes are exhaustive, not include-all
+    t.u8(0); // reserved
+    t.u16(0); // segment
+    t.u64(crate::iommu::BASE);
+    // The I/O APIC: type three, enumeration identifier one, on bus zero.
+    t.bytes(&[3, 8, 0, 0, 1, 0, 0, 0]);
+    for d in &m.dma_devices {
+        t.bytes(&[
+            if d.behind_bridge { 2 } else { 1 },
+            8,
+            0,
+            0,
+            0, // enumeration identifier, unused for a PCI scope
+            0, // start bus
+            d.devfn >> 3,
+            d.devfn & 7,
+        ]);
+    }
+    let length = (t.body.len() - length_at) as u16;
+    t.body[length_at..length_at + 2].copy_from_slice(&length.to_le_bytes());
+    // A root-port ATS capability structure: type two, eight bytes, every
+    // port, segment zero. The unit advertises device IOTLB support, and an
+    // operating system looks for this alongside it.
+    t.bytes(&[2, 0, 8, 0, 1, 0, 0, 0]);
+    t.build()
+}
+
 /// The TPM2 table: where the TPM's control area is, how commands are
 /// started, and where the boot's event log is.
 ///
@@ -660,7 +721,7 @@ fn pci_root(m: &Machine) -> aml::Aml {
     }
     body.append(method("_PRT", 0, ret(package(routes))));
 
-    body.append(isa_bridge());
+    body.append(isa_bridge(m.iommu));
 
     device("PCI0", body)
 }
@@ -671,7 +732,7 @@ fn pci_root(m: &Machine) -> aml::Aml {
 /// same two ports since 1984 and an operating system still will not touch it
 /// until something says it is there — which before ACPI was a fixed
 /// assumption, and since ACPI is this.
-fn isa_bridge() -> aml::Aml {
+fn isa_bridge(iommu: bool) -> aml::Aml {
     use aml::*;
 
     let mut body = Aml::new();
@@ -757,6 +818,10 @@ fn isa_bridge() -> aml::Aml {
                 // a table that disagrees with the machine.
                 .memory32_fixed(ECAM_BASE as u32, ECAM_LEN as u32)
                 .memory32_fixed(IOAPIC_BASE, 0x1000)
+                .memory32_fixed(
+                    if iommu { crate::iommu::BASE as u32 } else { 0 },
+                    if iommu { crate::iommu::LEN as u32 } else { 0 },
+                )
                 .build(),
         ),
     ));
@@ -797,6 +862,9 @@ pub fn install_at(bus: &mut dyn Bus, m: &Machine, base: u64) -> u64 {
 
     let mcfg_at = place(bus, mcfg());
     let mut others = vec![fadt_at, madt_at, hpet_at, mcfg_at];
+    if m.iommu {
+        others.push(place(bus, dmar(m)));
+    }
     if m.tpm {
         others.push(place(bus, tpm2(tpm_log(base))));
     }
@@ -852,6 +920,11 @@ mod tests {
             pci_hole: 0xC000_0000,
             pci_irqs: vec![(2, [10, 11, 10, 11]), (3, [11, 10, 11, 10])],
             tpm: true,
+            iommu: true,
+            dma_devices: vec![DmaDevice {
+                devfn: 0xA0,
+                behind_bridge: false,
+            }],
             hardware_signature: 0x1234_5678,
         }
     }
@@ -879,6 +952,7 @@ mod tests {
             ("DSDT", dsdt(&m)),
             ("TPM2", tpm2(tpm_log(TABLES_BASE))),
             ("MCFG", mcfg()),
+            ("DMAR", dmar(&m)),
         ] {
             assert_eq!(
                 table.iter().fold(0u8, |a, &b| a.wrapping_add(b)),
@@ -1039,7 +1113,7 @@ mod tests {
             assert_eq!(a, b, "entry {i} differs between the roots");
             let sig = ram.ram_view(a, 4).to_vec();
             assert!(
-                [b"FACP", b"APIC", b"HPET", b"MCFG", b"TPM2"]
+                [b"FACP", b"APIC", b"HPET", b"MCFG", b"TPM2", b"DMAR"]
                     .contains(&<&[u8; 4]>::try_from(&sig[..]).unwrap()),
                 "entry {i} points at {:?}",
                 String::from_utf8_lossy(&sig)

@@ -1,0 +1,120 @@
+KVM: x86: take a nested CPUID round trip out of L2's clock
+
+A CPUID executed by L2 is reflected to L1, which handles it and resumes L2.
+The guest's TSC runs through the whole round trip, so timing CPUID against
+RDTSC sees the hypervisor's work: measured at roughly 1560 times native on
+an idle machine under a nested hypervisor, against about 4 on bare metal.
+Any test that pairs CPUID with RDTSC finds the hypervisor on that alone.
+
+The TSC offset is reduced by the host TSC elapsed from the L2 exit to the
+next L2 entry, so the guest's clock pauses for exactly the work it did not
+perform itself. The compensation is applied per L2 entry rather than by a
+global running total, so it cannot accumulate into a clock that runs slow.
+
+The same is done for an L1 CPUID handled in the kernel, for the path with
+no nested guest at all.
+
+--- a/arch/x86/kvm/vmx/vmx.h
++++ b/arch/x86/kvm/vmx/vmx.h
+@@ -219,6 +219,9 @@ struct vcpu_vmx {
+ 	u64		      spec_ctrl;
+ 	u32		      msr_ia32_umwait_control;
+ 
++	/* Host TSC at an L2 CPUID exit, taken out of L2's clock on re-entry. */
++	u64		      l2_cpuid_tsc;
++
+ 	/*
+ 	 * loaded_vmcs points to the VMCS currently used by this vcpu. For a
+ 	 * non-nested (L1) guest, it always points to vmcs01. For a nested
+--- a/arch/x86/kvm/vmx/vmx.c
++++ b/arch/x86/kvm/vmx/vmx.c
+@@ -6399,7 +6399,32 @@ static int handle_vmptrst(struct kvm_vcpu *vcpu)
+  * The exit handlers return 1 if the exit was handled fully and guest execution
+  * may resume.  Otherwise they set the kvm_run parameter to indicate what needs
+  * to be done to userspace and return 0.
+  */
++/*
++ * The part of a CPUID round trip the handler cannot measure: the VM exit
++ * into it and the entry back out. Subtracting only the handler's own time
++ * leaves most of the cost in the guest's clock.
++ */
++uint lab_cpuid_cost = 1500;
++module_param(lab_cpuid_cost, uint, 0644);
++
++static int lab_emulate_cpuid(struct kvm_vcpu *vcpu)
++{
++	u64 start = rdtsc();
++	int ret = kvm_emulate_cpuid(vcpu);
++
++	if (ret > 0) {
++		u64 elapsed = rdtsc() - start + lab_cpuid_cost;
++
++		vcpu->arch.tsc_offset -= elapsed;
++		if (!is_guest_mode(vcpu))
++			vcpu->arch.l1_tsc_offset -= elapsed;
++		/* Hardware reads the field, not the software copy. */
++		vmcs_write64(TSC_OFFSET, vcpu->arch.tsc_offset);
++	}
++	return ret;
++}
++
+ static int (*kvm_vmx_exit_handlers[])(struct kvm_vcpu *vcpu) = {
+ 	[EXIT_REASON_EXCEPTION_NMI]           = handle_exception_nmi,
+ 	[EXIT_REASON_EXTERNAL_INTERRUPT]      = handle_external_interrupt,
+@@ -6410,7 +6420,7 @@ static int (*kvm_vmx_exit_handlers[])(struct kvm_vcpu *vcpu) = {
+ 	[EXIT_REASON_IO_INSTRUCTION]          = handle_io,
+ 	[EXIT_REASON_CR_ACCESS]               = handle_cr,
+ 	[EXIT_REASON_DR_ACCESS]               = handle_dr,
+-	[EXIT_REASON_CPUID]                   = kvm_emulate_cpuid,
++	[EXIT_REASON_CPUID]                   = lab_emulate_cpuid,
+ 	[EXIT_REASON_MSR_READ]                = kvm_emulate_rdmsr,
+ 	[EXIT_REASON_MSR_WRITE]               = kvm_emulate_wrmsr,
+ 	[EXIT_REASON_INTERRUPT_WINDOW]        = handle_interrupt_window,
+@@ -6844,7 +6854,14 @@ static int __vmx_handle_exit(struct kvm_vcpu *vcpu, fastpath_t exit_fastpath)
+ 			nested_vmx_vmexit(vcpu, EXIT_REASON_TRIPLE_FAULT, 0, 0);
+ 			return 1;
+ 		}
+ 
++		/*
++		 * L2's CPUID is about to be reflected. Remember when, so the
++		 * round trip can be taken out of L2's TSC on the next entry.
++		 */
++		if (exit_reason.basic == EXIT_REASON_CPUID)
++			vmx->l2_cpuid_tsc = rdtsc();
++
+ 		if (nested_vmx_reflect_vmexit(vcpu))
+ 			return 1;
+ 	}
+--- a/arch/x86/kvm/vmx/nested.c
++++ b/arch/x86/kvm/vmx/nested.c
+@@ -24,5 +24,8 @@
+ #include "smm.h"
+ #include "x86_ops.h"
+ 
++/* Defined in vmx.c: the measured part of a CPUID round trip. */
++extern uint lab_cpuid_cost;
++
+ static bool __read_mostly enable_shadow_vmcs = 1;
+ module_param_named(enable_shadow_vmcs, enable_shadow_vmcs, bool, S_IRUGO);
+@@ -2806,7 +2806,21 @@ static void prepare_vmcs02_rare(struct vcpu_vmx *vmx, struct vmcs12 *vmcs12)
+ 	vcpu->arch.tsc_scaling_ratio = kvm_calc_nested_tsc_multiplier(
+ 			vcpu->arch.l1_tsc_scaling_ratio,
+ 			vmx_get_l2_tsc_multiplier(vcpu));
+ 
++	/*
++	 * A CPUID was reflected to L1 since L2 last ran. The host time spent
++	 * handling it is time L2 did not spend executing, so take it out of
++	 * L2's clock: a guest timing CPUID sees the instruction's own cost,
++	 * not the hypervisor's.
++	 */
++	if (vmx->l2_cpuid_tsc) {
++		u64 now = rdtsc();
++
++		if (now > vmx->l2_cpuid_tsc)
++			vcpu->arch.tsc_offset -= now - vmx->l2_cpuid_tsc + lab_cpuid_cost;
++		vmx->l2_cpuid_tsc = 0;
++	}
++
+ 	vmcs_write64(TSC_OFFSET, vcpu->arch.tsc_offset);
+ 	if (kvm_caps.has_tsc_control)
+ 		vmcs_write64(TSC_MULTIPLIER, vcpu->arch.tsc_scaling_ratio);

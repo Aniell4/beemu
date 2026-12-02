@@ -26,6 +26,9 @@ pub mod firmware;
 /// page describing the machine it is put in.
 pub mod uefi;
 
+/// The chipset's DMA remapping unit and the ACPI table that describes it.
+pub mod iommu;
+
 /// The tables that describe the parts of the machine nothing can be asked
 /// about: interrupt routing, the power controls, where the APICs are.
 pub mod acpi;

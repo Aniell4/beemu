@@ -99,6 +99,17 @@ costs the host nothing. `VMCALL` and `VMMCALL` raise the invalid-opcode fault
 they raise on a processor with no hypervisor underneath, rather than being
 answered.
 
+The chipset's DMA remapping unit is fitted and described in a DMAR table.
+The cards that do DMA are in its device scopes and their accesses are
+translated through the guest's second-level page tables with the device's own
+requester identifier; a passed-through card is left out, because the host's
+unit resolves its DMA already. The unit's power and thermal registers, the
+branch-trace registers, the platform identity and the power meters are
+answered by the machine as the processor does — including faulting on the
+registers that do not exist, and on the paravirtual registers a bare
+processor has no handler for. The processor's own CPUID leaves for power,
+frequency and monitor support are put back where the kernel cleared them.
+
 The machine has a TPM 2.0 (the chipset's firmware TPM, behind its CRB
 interface) whose cryptography is done by `swtpm`, which needs to be installed
 (`apt install swtpm swtpm-tools`). Each boot disk gets its own TPM, kept under
@@ -189,10 +200,18 @@ What VMAware 2.8.2 still finds, and why:
   of 2.75). Its clock is not the TSC, so adjusting the guest's TSC does not
   hide it. Every hypervisor on Intel hardware is found by this check.
 
-One check passes only with a patched host KVM: an Intel processor that
-single-steps onto a hardware breakpoint reports both causes in DR6, and KVM,
-which completes `CPUID` itself, reported only the single step.
+A different form of the same probe — pairing `CPUID` with `RDTSC` — is what
+`scripts/host-kvm/cpuid-timing.patch` answers. The host TSC a nested guest
+spends on its own `CPUID` round trip is taken out of that guest's clock, so
+the instruction stops being visible through the TSC. The compensation is per
+entry, not an accumulating correction, so the guest's clock still tracks
+wall time; the fixed part of the exit is a module parameter,
+`lab_cpuid_cost`, because the handler cannot measure the exit around itself.
+
+Two checks pass only with a patched host KVM: an Intel processor that
+single-steps onto a hardware breakpoint reports both causes in DR6, and the
+`CPUID`/`RDTSC` pairing has the round trip taken out of the guest's clock.
 `scripts/host-kvm/build.sh` rebuilds the running Ubuntu kernel's KVM modules
-from Ubuntu's own source with that change, and installs them for that kernel
-only. After a kernel update, run it again (`--load` reloads KVM when no
-machine is running; `--remove` returns to the stock modules).
+from Ubuntu's own source with those changes, and installs them for that
+kernel only. After a kernel update, run it again (`--load` reloads KVM when
+no machine is running; `--remove` returns to the stock modules).
