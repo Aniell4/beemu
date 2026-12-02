@@ -1617,8 +1617,12 @@ fn main() {
     // The chipset's DMA remapping unit. Only the hardware path fits one: a
     // Windows guest is what has a driver for it, and the passed-through
     // card's DMA is resolved by the host before beemu sees it.
+    // `BEEMU_IOMMU=off` leaves it out, for a guest whose recovery image
+    // chokes on it.
+    let iommu_fitted = kvm_requested
+        && !env::var("BEEMU_IOMMU").is_ok_and(|v| v == "off" || v == "0");
     let iommu = Rc::new(RefCell::new(beemu::iommu::Iommu::new()));
-    if kvm_requested {
+    if iommu_fitted {
         bus.register_mmio(
             beemu::iommu::BASE,
             beemu::iommu::LEN,
@@ -2426,7 +2430,7 @@ fn main() {
         // assembled above rather than from a constant, because their whole
         // purpose is to carry the facts that differ between machines — which
         // line a card's interrupt pin reaches, where the memory window starts.
-        let machine = machine_description(&mut pio, tpm_fitted, kvm_requested, cpus);
+        let machine = machine_description(&mut pio, tpm_fitted, iommu_fitted, cpus);
         let routed: Vec<String> = machine
             .pci_irqs
             .iter()
@@ -4264,6 +4268,12 @@ fn run_on_hardware(
         let hda_for_service = std::rc::Rc::clone(&hda);
         let iommu_for_service = iommu.clone();
         let mut serviced = move |bus: &mut dyn beemu_mem::Bus| {
+            // The remapping unit's invalidation queue, first: a guest that
+            // queued a wait descriptor is spinning on memory for its status
+            // word and makes no further exits until it is written.
+            if iommu_for_service.borrow().wants_service() {
+                iommu_for_service.borrow_mut().service(bus);
+            }
             if beemu_devices::e1000::doorbell_rang() {
                 let mut dma = beemu::iommu::DmaBus::new(
                     bus,

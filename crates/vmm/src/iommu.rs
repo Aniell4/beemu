@@ -12,12 +12,13 @@
 //! what its context entry maps, exactly as on the chipset. Requests from a
 //! card with no context entry fault and reach nothing.
 //!
-//! Interrupt remapping is advertised (an xHCI with MSI is the obvious future
-//! use), but the emulated devices here interrupt through the I/O APIC's
-//! legacy lines, which do not pass the remapping unit. The invalidation
-//! queues are accepted and drained by advancing the head as the tail is
-//! written; translation is done afresh per access so there is no cache to
-//! invalidate.
+//! Interrupt remapping is not offered (see [`Iommu::ecap`] for what happened
+//! when it was): the I/O APIC is KVM's, in the kernel, and cannot look its
+//! entries up in a remapping table. Translation is done
+//! afresh per access, so there is no cache to invalidate, but the invalidation
+//! queue is still read: its wait descriptors are how software learns the
+//! queue ahead of them is done, and they must be carried out (see
+//! [`Iommu::service`]).
 //!
 //! A passed-through card is deliberately left out of the DMAR's device
 //! scopes: its DMA is resolved by the host's own IOMMU into host memory
@@ -59,10 +60,14 @@ const PMEN: u64 = 0x64;
 const IQH: u64 = 0x80;
 const IQT: u64 = 0x88;
 const IQA: u64 = 0x90;
+const ICS: u64 = 0x9C;
 const IRTA: u64 = 0xB8;
 const PQA: u64 = 0xC0;
 const IVA: u64 = 0x100;
 const IOTLB: u64 = 0x108;
+// The fault-recording registers, which read as empty: a recorded fault is
+// reported through FSTS and the fault-event registers only.
+const FAULT_RECORDS: u64 = 0x200;
 
 // The high halves of the 64-bit registers. A match pattern cannot be an
 // arithmetic expression, and the machine may deliver either half.
@@ -87,7 +92,12 @@ const GCMD_CFI: u32 = 1 << 23; // compatibility format interrupt
 
 // Global status bits.
 const GSTS_TES: u32 = 1 << 31;
-const GSTS_IRTES: u32 = 1 << 27;
+// Interrupt remapping's status sits in the same bit as its command (25).
+// It was at 27, which is the write-buffer flush status: Windows 11 sets
+// IRE, polls for bit 25 a hundred thousand times and then stops with
+// HAL_INITIALIZATION_FAILED (0x5C, 0x500, 0x2000000, ...) before its other
+// processors are started — a black screen under the boot logo.
+const GSTS_IRTES: u32 = 1 << 25;
 const GSTS_QIES: u32 = 1 << 26;
 // The "set pointer" and compatibility-format commands complete into status
 // bits of their own. An operating system writes the command and polls for
@@ -105,6 +115,20 @@ pub const FAULT_PRESENT: u32 = 1; // a table entry was not present
 pub const FAULT_WRITE: u32 = 2; // a write to a read-only page
 pub const FAULT_CONTEXT: u32 = 4; // no present context entry for the device
 
+// The invalidation queue. Head and tail are byte offsets of 128-bit
+// descriptors (bits 18:4); the queue is 2^QS pages long.
+const IQ_OFFSET: u64 = 0x7_FFF0;
+const IQ_DESCRIPTOR: u64 = 16;
+const IQA_QS: u64 = 0x7;
+const IQA_BASE: u64 = 0x000F_FFFF_FFFF_F000;
+// The invalidation wait descriptor: type 5, with "write the status data to
+// the status address" (SW) and "raise the completion" (IF) flags.
+const INV_WAIT: u64 = 5;
+const INV_WAIT_IF: u64 = 1 << 4;
+const INV_WAIT_SW: u64 = 1 << 5;
+// Invalidation completion status: a wait descriptor with IF completed.
+const ICS_IWC: u32 = 1 << 0;
+
 const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
 const PRESENT: u64 = 1;
 const WRITABLE: u64 = 1 << 1;
@@ -120,6 +144,10 @@ pub struct Iommu {
     iqa: u64,
     iqh: u64,
     iqt: u64,
+    /// The tail was written past the head, and the descriptors between them
+    /// are waiting for a bus to be read through.
+    queued: bool,
+    ics: u32,
     pqa: u64,
     pmen: u64,
     feedata: u32,
@@ -152,6 +180,8 @@ impl Iommu {
             iqa: 0,
             iqh: 0,
             iqt: 0,
+            queued: false,
+            ics: 0,
             pqa: 0,
             pmen: 0,
             feedata: 0,
@@ -166,6 +196,49 @@ impl Iommu {
 
     fn enabled(&self) -> bool {
         self.gcmd & GCMD_TE != 0
+    }
+
+    /// Descriptors were queued and have not been carried out yet.
+    pub fn wants_service(&self) -> bool {
+        self.queued
+    }
+
+    /// Carry out the invalidation queue from the head to the tail.
+    ///
+    /// Only wait descriptors have anything to do — nothing is cached, so
+    /// every other invalidation is complete as soon as it is queued. But a
+    /// wait descriptor with SW set is the operating system's only signal that
+    /// the queue has been processed: it writes a status word into memory and
+    /// spins on that word. Windows 11's kernel does this before it starts its
+    /// other processors, and with the queue merely drained (head moved to
+    /// tail, nothing written) it sat at the logo forever on one processor,
+    /// making no device accesses at all.
+    pub fn service(&mut self, bus: &mut dyn Bus) {
+        if !std::mem::take(&mut self.queued) {
+            return;
+        }
+        let base = self.iqa & IQA_BASE;
+        let len = 0x1000u64 << (self.iqa & IQA_QS);
+        let mut head = self.iqh & IQ_OFFSET;
+        let tail = self.iqt & IQ_OFFSET;
+        // At most one pass round the queue, whatever the registers say.
+        for _ in 0..len / IQ_DESCRIPTOR {
+            if head == tail || base == 0 {
+                break;
+            }
+            let lo = self.read_table(bus, base + head);
+            let hi = self.read_table(bus, base + head + 8);
+            if lo & 0xF == INV_WAIT && (lo >> 9) & 0x7 == 0 {
+                if lo & INV_WAIT_SW != 0 {
+                    bus.write32(hi & !0x3, (lo >> 32) as u32);
+                }
+                if lo & INV_WAIT_IF != 0 {
+                    self.ics |= ICS_IWC;
+                }
+            }
+            head = (head + IQ_DESCRIPTOR) % len;
+        }
+        self.iqh = head;
     }
 
     fn fault(&mut self, requester: u16, reason: u32, iova: u64) -> Option<u64> {
@@ -263,15 +336,28 @@ impl Iommu {
     }
 
     fn cap(&self) -> u64 {
-        // Second-level widths 39 and 48 bits, a 46-bit physical address,
-        // zero-length reads and the fault-recording offset of this unit.
-        (1 << 8) | (1 << 9) | (45 << 16) | (1 << 22) | (1 << 24)
+        // 256 domains (ND=2), second-level widths 39 and 48 bits (SAGAW bits
+        // 9 and 10), a 46-bit guest address (MGAW 45), zero-length reads, and
+        // one fault-recording register at FAULT_RECORDS. The fault-recording
+        // offset used to be 0x10 — the ECAP register — and the widths were
+        // one bit low. Caching mode is deliberately clear: chipsets do not
+        // set it, and nothing here caches.
+        2 | (1 << 9) | (1 << 10) | (45 << 16) | (1 << 22) | ((FAULT_RECORDS / 16) << 24)
     }
 
     fn ecap(&self) -> u64 {
-        // Interrupt remapping, extended interrupt mode, device IOTLB and
-        // caching mode.
-        (1 << 3) | (1 << 4) | (1 << 5) | (1 << 7)
+        // Queued invalidation, device IOTLB, pass-through, and the IOTLB
+        // registers' offset (IRO, in 16-byte units) — which was zero, sending
+        // a register-based IOTLB flush to the version register.
+        //
+        // Interrupt remapping is NOT advertised. Windows 11 turns it on as
+        // soon as it is offered and then programs the I/O APIC's entries in
+        // the remappable format, which KVM's in-kernel I/O APIC reads as
+        // ordinary ones: the SATA controller's interrupt went astray and
+        // Setup came up saying a media driver was missing, with its own DVD
+        // in the drive. Offering it needs the I/O APIC in user space, where
+        // its entries can be looked up in the remapping table.
+        (1 << 1) | (1 << 2) | (1 << 6) | ((IVA / 16) << 8)
     }
 
     fn gsts(&self) -> u32 {
@@ -320,6 +406,7 @@ impl Iommu {
             IQT => self.iqt as u32,
             IQA => pair(self.iqa),
             IQA_HI => high(self.iqa),
+            ICS => self.ics,
             IRTA => pair(self.irta),
             IRTA_HI => high(self.irta),
             PQA => pair(self.pqa),
@@ -373,11 +460,13 @@ impl Iommu {
             FEDATA => self.feedata = value,
             IQH => self.iqh = u64::from(value),
             IQT => {
-                // No invalidation cache exists, so every queued descriptor
-                // has already had its effect by the time the tail is written.
+                // The tail is a doorbell: the descriptors behind it are read
+                // when the machine services the unit with a bus in hand.
                 self.iqt = u64::from(value);
-                self.iqh = self.iqt;
+                self.queued = self.iqt & IQ_OFFSET != self.iqh & IQ_OFFSET;
             }
+            // Write one to clear, as the status registers are.
+            ICS => self.ics &= !value,
             PMEN => self.pmen = u64::from(value),
             FEUADDR => self.feuaddr = value,
             RTADDR => self.root = low(self.root, value) & ADDR,
@@ -612,6 +701,47 @@ mod tests {
             dma.write8(0x4000_0001, 0x77);
         }
         assert_eq!(bus.read8(0x8001), 0x77);
+    }
+
+    /// Windows 11 queues an invalidation and a wait descriptor behind it,
+    /// then spins on the wait's status word. Draining the queue without
+    /// writing that word hung it at the boot logo.
+    #[test]
+    fn a_wait_descriptor_writes_its_status_word() {
+        let mut bus = PhysBus::new(0x10_000);
+        let queue = 0x4000u64;
+        // A context-cache invalidation, then a wait with SW and IF.
+        bus.load_ram(queue, &1u64.to_le_bytes());
+        let wait = INV_WAIT | INV_WAIT_SW | INV_WAIT_IF | (0x1234_5678u64 << 32);
+        bus.load_ram(queue + 16, &wait.to_le_bytes());
+        bus.load_ram(queue + 24, &0x8000u64.to_le_bytes());
+        let mut iommu = Iommu::new();
+        iommu.write64(IQA, queue);
+        iommu.write32(GCMD, GCMD_QIE);
+        iommu.write32(IQT, 32);
+        assert!(iommu.wants_service());
+        assert_eq!(iommu.read32(IQH), 0, "nothing is done before the bus is in hand");
+        iommu.service(&mut bus);
+        assert_eq!(bus.read32(0x8000), 0x1234_5678);
+        assert_eq!(iommu.read32(IQH), 32);
+        assert_eq!(iommu.read32(ICS), ICS_IWC);
+        assert!(!iommu.wants_service());
+        iommu.write32(ICS, ICS_IWC);
+        assert_eq!(iommu.read32(ICS), 0);
+    }
+
+    /// Each enable reports in the status bit of the same number, which is
+    /// what an operating system polls for after setting it.
+    #[test]
+    fn enables_report_in_their_own_status_bits() {
+        let mut iommu = Iommu::new();
+        assert_eq!(iommu.ecap() & (1 << 3), 0, "interrupt remapping is not offered");
+        assert_eq!((iommu.ecap() >> 8) & 0x3FF, IVA / 16, "IRO finds the IOTLB registers");
+        assert_eq!((iommu.cap() >> 24) & 0x3FF, FAULT_RECORDS / 16);
+        for bit in [GCMD_TE, GCMD_QIE, GCMD_IRE] {
+            iommu.write32(GCMD, bit);
+            assert_eq!(iommu.read32(GSTS) & bit, bit, "{bit:#x}");
+        }
     }
 
     #[test]

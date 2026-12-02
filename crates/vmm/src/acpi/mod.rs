@@ -471,7 +471,9 @@ fn mcfg() -> Vec<u8> {
 fn dmar(m: &Machine) -> Vec<u8> {
     let mut t = Table::new(b"DMAR", 1);
     t.u8(47); // host address width, in bits
-    t.u8(1); // flags: interrupt remapping is supported
+    // Flags: no interrupt remapping, matching the unit's ECAP (see
+    // `iommu::Iommu::ecap` for why it is not offered).
+    t.u8(0);
     for _ in 0..10 {
         t.u8(0);
     }

@@ -329,12 +329,15 @@ impl MachineConfig {
                 }
             }
         }
-        for (bus, var, size) in [
-            (DiskBus::Sata, "BEEMU_SATA", "BEEMU_SATA_GIB"),
-            (DiskBus::Ide, "BEEMU_DISK", "BEEMU_DISK_GIB"),
-        ] {
-            let mut on = self.disks_on(bus);
-            match on.next() {
+        // Every disk is on the SATA controller now; the "ide" bus only names
+        // the second slot, which the machine puts on a port after the
+        // optical drive's. So two disks fit whatever bus each says. A second
+        // `sata` disk used to be refused, which left a Windows 11 machine's
+        // answer-file disk unattached and its unattended setup reading
+        // nothing.
+        let mut slots = self.disks_on(DiskBus::Sata).chain(self.disks_on(DiskBus::Ide));
+        for (var, size) in [("BEEMU_SATA", "BEEMU_SATA_GIB"), ("BEEMU_DISK", "BEEMU_DISK_GIB")] {
+            match slots.next() {
                 Some(d) => {
                     put(var, &d.path);
                     put(size, d.size_gib.to_string());
@@ -347,9 +350,9 @@ impl MachineConfig {
                     std::env::remove_var(size);
                 }
             }
-            for d in on {
-                eprintln!("beemu: only one disk per controller; {} is not attached", d.path.display());
-            }
+        }
+        for d in slots {
+            eprintln!("beemu: only two disks are fitted; {} is not attached", d.path.display());
         }
     }
 
