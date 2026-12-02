@@ -31,6 +31,17 @@ const VFIO_DEVICE_GET_REGION_INFO: u64 = vfio_io(108);
 const VFIO_DEVICE_GET_IRQ_INFO: u64 = vfio_io(109);
 const VFIO_DEVICE_SET_IRQS: u64 = vfio_io(110);
 const VFIO_DEVICE_RESET: u64 = vfio_io(111);
+// A device request; the container's VFIO_IOMMU_MAP_DMA shares the number.
+const VFIO_DEVICE_PCI_HOT_RESET: u64 = vfio_io(113);
+
+/// `struct vfio_pci_hot_reset` with room for one group descriptor.
+#[repr(C)]
+struct HotReset {
+    argsz: u32,
+    flags: u32,
+    count: u32,
+    group_fds: [i32; 1],
+}
 const VFIO_IOMMU_MAP_DMA: u64 = vfio_io(113);
 
 const VFIO_API_VERSION: i32 = 0;
@@ -261,8 +272,27 @@ impl Device {
         let dev = Device { _container: container, _group: group, fd, regions };
         // A reset first, so the guest finds the device as a board's firmware
         // would: as it came out of power-on, not as the host left it.
+        //
+        // A card with no function-level reset — a GTX 1050 Ti — has only a
+        // reset of its bus, which also resets its audio function, and the
+        // plain reset refuses that (EINVAL). A hot reset does it, given proof
+        // that this process owns every device on the bus: the group, which
+        // holds both functions. Without it the card kept whatever the last
+        // guest's driver had done to it, and NVIDIA's driver in the next
+        // guest failed to start it (Code 43, CM_PROB_FAILED_POST_START).
         if let Err(e) = ioctl_val(dev.fd.as_raw_fd(), VFIO_DEVICE_RESET, 0) {
-            eprintln!("beemu: vfio: {name} could not be reset ({e}); using it as it is");
+            let mut hot = HotReset {
+                argsz: std::mem::size_of::<HotReset>() as u32,
+                flags: 0,
+                count: 1,
+                group_fds: [dev._group.as_raw_fd()],
+            };
+            match ioctl(dev.fd.as_raw_fd(), VFIO_DEVICE_PCI_HOT_RESET, &mut hot) {
+                Ok(_) => eprintln!("beemu: vfio: {name} reset through its bus"),
+                Err(h) => eprintln!(
+                    "beemu: vfio: {name} could not be reset ({e}; bus reset: {h}); using it as it is"
+                ),
+            }
         }
         Ok(dev)
     }
@@ -364,5 +394,7 @@ mod tests {
         assert_eq!(VFIO_GROUP_GET_DEVICE_FD, 0x3B6A);
         assert_eq!(VFIO_DEVICE_SET_IRQS, 0x3B6E);
         assert_eq!(VFIO_IOMMU_MAP_DMA, 0x3B71);
+        assert_eq!(VFIO_DEVICE_PCI_HOT_RESET, 0x3B71);
+        assert_eq!(std::mem::size_of::<HotReset>(), 16);
     }
 }
