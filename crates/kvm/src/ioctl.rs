@@ -82,6 +82,8 @@ pub const KVM_GET_SUPPORTED_CPUID: u64 = iowr(0x05, std::mem::size_of::<KvmCpuid
 /// kvm_msrs`: a count and padding, then that many 16-byte entries (index,
 /// reserved, data). The answer is how many were written.
 pub const KVM_SET_MSRS: u64 = iow(0x89, 8);
+/// Read registers the kernel keeps itself, in the same layout.
+pub const KVM_GET_MSRS: u64 = iowr(0x88, 8);
 
 /// Turn a capability on, for capabilities that are switches rather than
 /// facts. The argument names the capability and gives it four words of
@@ -551,6 +553,7 @@ mod tests {
         assert_eq!(KVM_GET_SUPPORTED_CPUID, 0xC008_AE05);
         assert_eq!(KVM_SET_CPUID2, 0x4008_AE90);
         assert_eq!(KVM_SET_MSRS, 0x4008_AE89);
+        assert_eq!(KVM_GET_MSRS, 0xC008_AE88);
         assert_eq!(KVM_GET_VCPU_EVENTS, 0x8040_AE9F);
         assert_eq!(KVM_SET_VCPU_EVENTS, 0x4040_AEA0);
         assert_eq!(KVM_XEN_HVM_CONFIG, 0x4038_AE7A);

@@ -70,10 +70,21 @@ done
 # under pipefail that broken pipe would end the script.
 top=$({ tar tzf "$orig" || true; } | head -1 | cut -d/ -f1)
 rm -rf src && mkdir src
-tar xzf "$orig" -C src "$top/arch/x86/kvm" "$top/virt/kvm"
+# The KVM headers the patches change, with the sources. Built against
+# copies of these instead of the installed ones (see LINUXINCLUDE below).
+headers="arch/x86/include/asm/kvm_host.h arch/x86/include/asm/vmx.h arch/x86/include/asm/kvm-x86-ops.h"
+# shellcheck disable=SC2086 # the header list splits into paths on purpose
+tar xzf "$orig" -C src "$top/arch/x86/kvm" "$top/virt/kvm" $(printf "$top/%s " $headers)
 tree=$work/src/$top
 cd "$tree"
-zcat "../../$diff" | filterdiff -p1 -i 'arch/x86/kvm/*' -i 'virt/kvm/*' | patch -p1 -s
+zcat "../../$diff" | filterdiff -p1 -i 'arch/x86/kvm/*' -i 'virt/kvm/*' \
+    -i 'arch/x86/include/asm/kvm_host.h' -i 'arch/x86/include/asm/vmx.h' \
+    -i 'arch/x86/include/asm/kvm-x86-ops.h' | patch -p1 -s
+# Unpatched, the copies must be the installed headers exactly: otherwise
+# the override below would change more than the patches do.
+for h in $headers; do
+    cmp -s "$h" "/lib/modules/$kver/build/$h" || { echo "$h differs from the installed header" >&2; exit 1; }
+done
 for p in "$here"/*.patch; do
     patch -p1 -s < "$p"
     echo "applied $(basename "$p")"
@@ -82,20 +93,45 @@ done
 # trace.h is found as ../../arch/x86/kvm/trace.h from include/trace/ in a
 # full tree; this gives the out-of-tree build the same path.
 mkdir -p include/trace
+# The patched KVM headers ahead of the installed ones. This is the kernel's
+# own include path (its LINUXINCLUDE) with one directory put first; it has
+# to be spelled out, since the module build runs in a sub-make that does
+# not see the top Makefile's variables.
+mkdir -p override/asm
+for h in $headers; do cp "$h" override/asm/; done
+kb=$(readlink -f "/lib/modules/$kver/build")
+inc="-I$tree/override -I$kb/arch/x86/include -I$kb/arch/x86/include/generated \
+-I$kb/include -I$kb/arch/x86/include/uapi -I$kb/arch/x86/include/generated/uapi \
+-I$kb/include/uapi -I$kb/include/generated/uapi \
+-include $kb/include/linux/compiler-version.h -include $kb/include/linux/kconfig.h \
+-I$kb/ubuntu/include"
 cc=$(sed -n 's/^CONFIG_CC_VERSION_TEXT="\([^ ]*\) .*/\1/p' "/boot/config-$kver")
 make -C "/lib/modules/$kver/build" M="$tree/arch/x86/kvm" CC="$cc" \
-    KCFLAGS="-I$tree/include/trace -I$tree/arch/x86/kvm" -j"$(nproc)" modules
+    KCFLAGS="-I$tree/include/trace -I$tree/arch/x86/kvm" LINUXINCLUDE="$inc" \
+    -j"$(nproc)" modules
 
+# What the modules take from the running kernel must be exactly what it
+# exports: a header that changed anything the kernel itself uses would show
+# here as a different symbol version, and nothing is installed. (Between
+# the two modules versions may differ from the stock ones — the patches
+# change the KVM structures they share — so kvm-intel is checked against
+# the kvm built with it.)
 cd "$tree/arch/x86/kvm"
-stock=$(mktemp)
-zstd -dqc "/lib/modules/$kver/kernel/arch/x86/kvm/kvm-intel.ko.zst" > "$stock.ko"
-mismatches=$(join -1 2 -2 2 \
-    <(/sbin/modprobe --dump-modversions "$stock.ko" | sort -k2) \
+mismatches=0
+for m in kvm.ko kvm-intel.ko; do
+    n=$(join -1 2 -2 2 \
+        <(/sbin/modprobe --dump-modversions "$m" | sort -k2) \
+        <(awk '$3 ~ /vmlinux/ {print $1, $2}' "$kb/Module.symvers" | sort -k2) |
+        awk '$2 != $3' | wc -l)
+    mismatches=$((mismatches + n))
+done
+n=$(join -1 2 -2 2 \
+    <(/sbin/modprobe --dump-modversions kvm-intel.ko | sort -k2) \
     <(awk '$3 ~ /kvm$/ {print $1, $2}' Module.symvers | sort -k2) |
     awk '$2 != $3' | wc -l)
-rm -f "$stock" "$stock.ko"
+mismatches=$((mismatches + n))
 if [ "$mismatches" -ne 0 ]; then
-    echo "$mismatches exported symbols differ from the stock modules; not installing" >&2
+    echo "$mismatches imported symbols disagree with the running kernel; not installing" >&2
     exit 1
 fi
 

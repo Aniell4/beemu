@@ -1,0 +1,1600 @@
+KVM: backport nested MBEC (mode-based execute control) to 7.0
+
+Patches 1-22 of Paolo Bonzini's "KVM: combined patchset for MBEC/GMET
+support" v6 (lore: 20260505195226.563317-1-pbonzini@redhat.com), merged
+for 7.2, rebased onto Ubuntu's 7.0. Only the Intel half; 23-28 are AMD's
+GMET. Hunks moved by hand: load_pdptrs lives in regs.c in 7.0, and
+kvm_hv_flush_tlb tests mmu_is_nested() there.
+
+Why: without MBEC offered to it, Windows' hypervisor emulates it for HVCI
+with "restricted user mode": every system call is routed through int 2Eh,
+which faults to the hypervisor, and EPT views switch on each user/kernel
+transition. Nested on KVM that was ~16,000 extra round trips through both
+hypervisors a second, and Windows with VBS on felt slow.
+
+It changes three shared headers (asm/kvm_host.h, asm/vmx.h,
+asm/kvm-x86-ops.h); build.sh compiles both modules against these patched
+copies, and checks their imports against the running kernel's symbols.
+
+diff --color -ruN -x '*.orig' a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -329,11 +329,11 @@
+  * the number of unique SPs that can theoretically be created is 2^n, where n
+  * is the number of bits that are used to compute the role.
+  *
+- * But, even though there are 20 bits in the mask below, not all combinations
++ * But, even though there are 21 bits in the mask below, not all combinations
+  * of modes and flags are possible:
+  *
+  *   - invalid shadow pages are not accounted, mirror pages are not shadowed,
+- *     so the bits are effectively 18.
++ *     so the bits are effectively 19.
+  *
+  *   - quadrant will only be used if has_4_byte_gpte=1 (non-PAE paging);
+  *     execonly and ad_disabled are only used for nested EPT which has
+@@ -344,11 +344,11 @@
+  *     paging has exactly one upper level, making level completely redundant
+  *     when has_4_byte_gpte=1.
+  *
+- *   - on top of this, smep_andnot_wp and smap_andnot_wp are only set if
+- *     cr0_wp=0, therefore these three bits only give rise to 5 possibilities.
++ *   - on top of this, smap_andnot_wp is only set if cr0_wp=0,
++ *     therefore these two bits only give rise to 3 possibilities.
+  *
+  * Therefore, the maximum number of possible upper-level shadow pages for a
+- * single gfn is a bit less than 2^13.
++ * single gfn is a bit less than 2^14.
+  */
+ union kvm_mmu_page_role {
+ 	u32 word;
+@@ -357,17 +357,24 @@
+ 		unsigned has_4_byte_gpte:1;
+ 		unsigned quadrant:2;
+ 		unsigned direct:1;
+-		unsigned access:3;
++		unsigned access:4;
+ 		unsigned invalid:1;
+ 		unsigned efer_nx:1;
+ 		unsigned cr0_wp:1;
+-		unsigned smep_andnot_wp:1;
+ 		unsigned smap_andnot_wp:1;
+ 		unsigned ad_disabled:1;
+ 		unsigned guest_mode:1;
+ 		unsigned passthrough:1;
+ 		unsigned is_mirror:1;
+-		unsigned :4;
++
++		/*
++		 * cr4_smep is also set for EPT MBEC.  Because it affects
++		 * which pages are considered non-present (bit 10 additionally
++		 * must be zero if MBEC is on) it has to be in the base role.
++		 */
++		unsigned cr4_smep:1;
++
++		unsigned:3;
+ 
+ 		/*
+ 		 * This is left at the top of the word so that
+@@ -393,10 +400,10 @@
+  * tables (because KVM doesn't support Protection Keys with shadow paging), and
+  * CR0.PG, CR4.PAE, and CR4.PSE are indirectly reflected in role.level.
+  *
+- * Note, SMEP and SMAP are not redundant with sm*p_andnot_wp in the page role.
+- * If CR0.WP=1, KVM can reuse shadow pages for the guest regardless of SMEP and
+- * SMAP, but the MMU's permission checks for software walks need to be SMEP and
+- * SMAP aware regardless of CR0.WP.
++ * Note, SMAP is not redundant with smap_andnot_wp in the page role.  If
++ * CR0.WP=1, KVM can reuse shadow pages for the guest regardless of SMAP,
++ * but the MMU's permission checks for software walks need to be SMAP
++ * aware regardless of CR0.WP.
+  */
+ union kvm_mmu_extended_role {
+ 	u32 word;
+@@ -406,9 +413,15 @@
+ 		unsigned int cr4_pse:1;
+ 		unsigned int cr4_pke:1;
+ 		unsigned int cr4_smap:1;
+-		unsigned int cr4_smep:1;
+ 		unsigned int cr4_la57:1;
+ 		unsigned int efer_lma:1;
++
++		/*
++		 * True if either CR4.SMEP or EFER.NXE are set.  For AMD NPT
++		 * this is the "real" host CR4.SMEP whereas cr4_smep is
++		 * actually GMET.
++		 */
++		unsigned int has_pferr_fetch:1;
+ 	};
+ };
+ 
+@@ -493,7 +506,7 @@
+ 	 * Byte index: page fault error code [4:1]
+ 	 * Bit index: pte permissions in ACC_* format
+ 	 */
+-	u8 permissions[16];
++	u16 permissions[16];
+ 
+ 	u64 *pae_root;
+ 	u64 *pml4_root;
+@@ -1867,6 +1880,7 @@
+ 	int (*set_tss_addr)(struct kvm *kvm, unsigned int addr);
+ 	int (*set_identity_map_addr)(struct kvm *kvm, u64 ident_addr);
+ 	u8 (*get_mt_mask)(struct kvm_vcpu *vcpu, gfn_t gfn, bool is_mmio);
++	bool (*tdp_has_smep)(struct kvm *kvm);
+ 
+ 	void (*load_mmu_pgd)(struct kvm_vcpu *vcpu, hpa_t root_hpa,
+ 			     int root_level);
+@@ -1996,6 +2010,10 @@
+ 			 struct kvm_nested_state *kvm_state);
+ 	bool (*get_nested_state_pages)(struct kvm_vcpu *vcpu);
+ 	int (*write_log_dirty)(struct kvm_vcpu *vcpu, gpa_t l2_gpa);
++	gpa_t (*translate_nested_gpa)(struct kvm_vcpu *vcpu, gpa_t gpa,
++				      u64 access,
++				      struct x86_exception *exception,
++				      u64 pte_access);
+ 
+ 	int (*enable_evmcs)(struct kvm_vcpu *vcpu,
+ 			    uint16_t *vmcs_version);
+diff --color -ruN -x '*.orig' a/arch/x86/include/asm/kvm-x86-ops.h b/arch/x86/include/asm/kvm-x86-ops.h
+--- a/arch/x86/include/asm/kvm-x86-ops.h
++++ b/arch/x86/include/asm/kvm-x86-ops.h
+@@ -93,6 +93,7 @@
+ KVM_X86_OP_OPTIONAL_RET0(set_tss_addr)
+ KVM_X86_OP_OPTIONAL_RET0(set_identity_map_addr)
+ KVM_X86_OP_OPTIONAL_RET0(get_mt_mask)
++KVM_X86_OP_OPTIONAL_RET0(tdp_has_smep)
+ KVM_X86_OP(load_mmu_pgd)
+ KVM_X86_OP_OPTIONAL(link_external_spt)
+ KVM_X86_OP_OPTIONAL(set_external_spte)
+diff --color -ruN -x '*.orig' a/arch/x86/include/asm/vmx.h b/arch/x86/include/asm/vmx.h
+--- a/arch/x86/include/asm/vmx.h
++++ b/arch/x86/include/asm/vmx.h
+@@ -524,6 +524,7 @@
+ #define VMX_EPT_1GB_PAGE_BIT			(1ull << 17)
+ #define VMX_EPT_INVEPT_BIT			(1ull << 20)
+ #define VMX_EPT_AD_BIT				    (1ull << 21)
++#define VMX_EPT_ADVANCED_VMEXIT_INFO_BIT	(1ull << 22)
+ #define VMX_EPT_EXTENT_CONTEXT_BIT		(1ull << 25)
+ #define VMX_EPT_EXTENT_GLOBAL_BIT		(1ull << 26)
+ 
+@@ -549,10 +550,12 @@
+ #define VMX_EPT_ACCESS_BIT			(1ull << 8)
+ #define VMX_EPT_DIRTY_BIT			(1ull << 9)
+ #define VMX_EPT_SUPPRESS_VE_BIT			(1ull << 63)
++
+ #define VMX_EPT_RWX_MASK                        (VMX_EPT_READABLE_MASK |       \
+ 						 VMX_EPT_WRITABLE_MASK |       \
+ 						 VMX_EPT_EXECUTABLE_MASK)
+ #define VMX_EPT_MT_MASK				(7ull << VMX_EPT_MT_EPTE_SHIFT)
++#define VMX_EPT_USER_EXECUTABLE_MASK		(1ull << 10)
+ 
+ static inline u8 vmx_eptp_page_walk_level(u64 eptp)
+ {
+@@ -597,17 +600,24 @@
+ #define EPT_VIOLATION_PROT_READ		BIT(3)
+ #define EPT_VIOLATION_PROT_WRITE	BIT(4)
+ #define EPT_VIOLATION_PROT_EXEC		BIT(5)
+-#define EPT_VIOLATION_EXEC_FOR_RING3_LIN BIT(6)
++#define EPT_VIOLATION_PROT_USER_EXEC	BIT(6)
+ #define EPT_VIOLATION_PROT_MASK		(EPT_VIOLATION_PROT_READ  | \
+ 					 EPT_VIOLATION_PROT_WRITE | \
+-					 EPT_VIOLATION_PROT_EXEC)
++					 EPT_VIOLATION_PROT_EXEC  | \
++					 EPT_VIOLATION_PROT_USER_EXEC)
+ #define EPT_VIOLATION_GVA_IS_VALID	BIT(7)
+ #define EPT_VIOLATION_GVA_TRANSLATED	BIT(8)
++#define EPT_VIOLATION_GVA_USER		BIT(9)
++#define EPT_VIOLATION_GVA_WRITABLE	BIT(10)
++#define EPT_VIOLATION_GVA_NX		BIT(11)
+ 
+ #define EPT_VIOLATION_RWX_TO_PROT(__epte) (((__epte) & VMX_EPT_RWX_MASK) << 3)
++#define EPT_VIOLATION_USER_EXEC_TO_PROT(__epte) (((__epte) & VMX_EPT_USER_EXECUTABLE_MASK) >> 4)
+ 
+ static_assert(EPT_VIOLATION_RWX_TO_PROT(VMX_EPT_RWX_MASK) ==
+ 	      (EPT_VIOLATION_PROT_READ | EPT_VIOLATION_PROT_WRITE | EPT_VIOLATION_PROT_EXEC));
++static_assert(EPT_VIOLATION_USER_EXEC_TO_PROT(VMX_EPT_USER_EXECUTABLE_MASK) ==
++	      (EPT_VIOLATION_PROT_USER_EXEC));
+ 
+ /*
+  * Exit Qualifications for NOTIFY VM EXIT
+diff --color -ruN -x '*.orig' a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
+--- a/arch/x86/kvm/hyperv.c
++++ b/arch/x86/kvm/hyperv.c
+@@ -2057,7 +2057,9 @@
+ 	 * read with kvm_read_guest().
+ 	 */
+ 	if (!hc->fast && mmu_is_nested(vcpu)) {
+-		hc->ingpa = translate_nested_gpa(vcpu, hc->ingpa, 0, NULL);
++		hc->ingpa = kvm_x86_ops.nested_ops->translate_nested_gpa(
++					vcpu, hc->ingpa,
++					PFERR_GUEST_FINAL_MASK, NULL, 0);
+ 		if (unlikely(hc->ingpa == INVALID_GPA))
+ 			return HV_STATUS_INVALID_HYPERCALL_INPUT;
+ 	}
+diff --color -ruN -x '*.orig' a/arch/x86/kvm/mmu/mmu.c b/arch/x86/kvm/mmu/mmu.c
+--- a/arch/x86/kvm/mmu/mmu.c
++++ b/arch/x86/kvm/mmu/mmu.c
+@@ -229,13 +229,18 @@
+ }
+ BUILD_MMU_ROLE_ACCESSOR(base, cr0, wp);
+ BUILD_MMU_ROLE_ACCESSOR(ext,  cr4, pse);
+-BUILD_MMU_ROLE_ACCESSOR(ext,  cr4, smep);
++BUILD_MMU_ROLE_ACCESSOR(base, cr4, smep);
+ BUILD_MMU_ROLE_ACCESSOR(ext,  cr4, smap);
+ BUILD_MMU_ROLE_ACCESSOR(ext,  cr4, pke);
+ BUILD_MMU_ROLE_ACCESSOR(ext,  cr4, la57);
+ BUILD_MMU_ROLE_ACCESSOR(base, efer, nx);
+ BUILD_MMU_ROLE_ACCESSOR(ext,  efer, lma);
+ 
++static inline bool has_pferr_fetch(struct kvm_mmu *mmu)
++{
++	return mmu->cpu_role.ext.has_pferr_fetch;
++}
++
+ static inline bool is_cr0_pg(struct kvm_mmu *mmu)
+ {
+         return mmu->cpu_role.base.level > 0;
+@@ -2027,7 +2032,7 @@
+ 	 */
+ 	const union kvm_mmu_page_role sync_role_ign = {
+ 		.level = 0xf,
+-		.access = 0x7,
++		.access = ACC_ALL,
+ 		.quadrant = 0x3,
+ 		.passthrough = 0x1,
+ 	};
+@@ -3447,12 +3452,13 @@
+ {
+ 	struct kvm_shadow_walk_iterator it;
+ 	struct kvm_mmu_page *sp;
+-	int ret;
++	int ret, access;
+ 	gfn_t base_gfn = fault->gfn;
+ 
+ 	kvm_mmu_hugepage_adjust(vcpu, fault);
+ 
+-	trace_kvm_mmu_spte_requested(fault);
++	access = vcpu->arch.mmu->root_role.access;
++	trace_kvm_mmu_spte_requested(fault, access);
+ 	for_each_shadow_entry(vcpu, fault->addr, it) {
+ 		/*
+ 		 * We cannot overwrite existing page tables with an NX
+@@ -3465,7 +3471,7 @@
+ 		if (it.level == fault->goal_level)
+ 			break;
+ 
+-		sp = kvm_mmu_get_child_sp(vcpu, it.sptep, base_gfn, true, ACC_ALL);
++		sp = kvm_mmu_get_child_sp(vcpu, it.sptep, base_gfn, true, access);
+ 		if (sp == ERR_PTR(-EEXIST))
+ 			continue;
+ 
+@@ -3478,7 +3484,7 @@
+ 	if (WARN_ON_ONCE(it.level != fault->goal_level))
+ 		return -EFAULT;
+ 
+-	ret = mmu_set_spte(vcpu, fault->slot, it.sptep, ACC_ALL,
++	ret = mmu_set_spte(vcpu, fault->slot, it.sptep, access,
+ 			   base_gfn, fault->pfn, fault);
+ 	if (ret == RET_PF_SPURIOUS)
+ 		return ret;
+@@ -4349,7 +4355,14 @@
+ {
+ 	if (exception)
+ 		exception->error_code = 0;
+-	return kvm_translate_gpa(vcpu, mmu, vaddr, access, exception);
++	/*
++	 * EPT MBEC uses the effective access bits from the PTE to distinguish
++	 * user and supervisor accesses, and treats every linear address as a
++	 * user-mode address if CR0.PG=0.  Therefore *include* ACC_USER_MASK in
++	 * the last argument to kvm_translate_gpa (which NPT does not use).
++	 */
++	return kvm_translate_gpa(vcpu, mmu, vaddr, access | PFERR_GUEST_FINAL_MASK,
++				 exception, ACC_ALL);
+ }
+ 
+ static bool mmio_info_in_cache(struct kvm_vcpu *vcpu, u64 addr, bool direct)
+@@ -5486,7 +5499,7 @@
+ static inline bool boot_cpu_is_amd(void)
+ {
+ 	WARN_ON_ONCE(!tdp_enabled);
+-	return shadow_x_mask == 0;
++	return shadow_xs_mask == 0;
+ }
+ 
+ /*
+@@ -5531,55 +5544,101 @@
+ 				    max_huge_page_level);
+ }
+ 
+-#define BYTE_MASK(access) \
+-	((1 & (access) ? 2 : 0) | \
+-	 (2 & (access) ? 4 : 0) | \
+-	 (3 & (access) ? 8 : 0) | \
+-	 (4 & (access) ? 16 : 0) | \
+-	 (5 & (access) ? 32 : 0) | \
+-	 (6 & (access) ? 64 : 0) | \
+-	 (7 & (access) ? 128 : 0))
+-
++/*
++ * Build a mask with all combinations of PTE access rights that
++ * include the given access bit.  The mask can be queried with
++ * "mask & (1 << access)", where access is a combination of
++ * ACC_* bits.
++ *
++ * By mixing and matching multiple masks returned by ACC_BITS_MASK,
++ * update_permission_bitmask() builds what is effectively a
++ * two-dimensional array of bools.  The second dimension is
++ * provided by individual bits of permissions[pfec >> 1], and
++ * logical &, | and ~ operations operate on all the 16 possible
++ * combinations of ACC_* bits.
++ */
++#define ACC_BITS_MASK(access) \
++	((1 & (access) ? 1 << 1 : 0) | \
++	 (2 & (access) ? 1 << 2 : 0) | \
++	 (3 & (access) ? 1 << 3 : 0) | \
++	 (4 & (access) ? 1 << 4 : 0) | \
++	 (5 & (access) ? 1 << 5 : 0) | \
++	 (6 & (access) ? 1 << 6 : 0) | \
++	 (7 & (access) ? 1 << 7 : 0) | \
++	 (8 & (access) ? 1 << 8 : 0) | \
++	 (9 & (access) ? 1 << 9 : 0) | \
++	 (10 & (access) ? 1 << 10 : 0) | \
++	 (11 & (access) ? 1 << 11 : 0) | \
++	 (12 & (access) ? 1 << 12 : 0) | \
++	 (13 & (access) ? 1 << 13 : 0) | \
++	 (14 & (access) ? 1 << 14 : 0) | \
++	 (15 & (access) ? 1 << 15 : 0))
+ 
+ static void update_permission_bitmask(struct kvm_mmu *mmu, bool ept)
+ {
+-	unsigned byte;
++	unsigned index;
+ 
+-	const u8 x = BYTE_MASK(ACC_EXEC_MASK);
+-	const u8 w = BYTE_MASK(ACC_WRITE_MASK);
+-	const u8 u = BYTE_MASK(ACC_USER_MASK);
++	const u16 w = ACC_BITS_MASK(ACC_WRITE_MASK);
++	const u16 r = ACC_BITS_MASK(ACC_READ_MASK);
+ 
+ 	bool cr4_smep = is_cr4_smep(mmu);
+ 	bool cr4_smap = is_cr4_smap(mmu);
+ 	bool cr0_wp = is_cr0_wp(mmu);
+ 	bool efer_nx = is_efer_nx(mmu);
+ 
+-	for (byte = 0; byte < ARRAY_SIZE(mmu->permissions); ++byte) {
+-		unsigned pfec = byte << 1;
++	/*
++	 * In hardware, page fault error codes are generated (as the name
++	 * suggests) on any kind of page fault.  permission_fault() and
++	 * paging_tmpl.h already use the same bits after a successful page
++	 * table walk, to indicate the kind of access being performed.
++	 *
++	 * However, PFERR_PRESENT_MASK and PFERR_RSVD_MASK are never set here,
++	 * exactly because the page walk is successful.  PFERR_PRESENT_MASK is
++	 * removed by the shift, while PFERR_RSVD_MASK is repurposed in
++	 * permission_fault() to indicate accesses that are *not* subject to
++	 * SMAP restrictions.
++	 */
++	for (index = 0; index < ARRAY_SIZE(mmu->permissions); ++index) {
++		unsigned pfec = index << 1;
+ 
+ 		/*
+-		 * Each "*f" variable has a 1 bit for each UWX value
++		 * Each "*f" variable has a 1 bit for each ACC_* combo
+ 		 * that causes a fault with the given PFEC.
+ 		 */
+ 
++		/* Faults from reads to non-readable pages */
++		u16 rf = (pfec & (PFERR_WRITE_MASK|PFERR_FETCH_MASK)) ? 0 : (u16)~r;
+ 		/* Faults from writes to non-writable pages */
+-		u8 wf = (pfec & PFERR_WRITE_MASK) ? (u8)~w : 0;
++		u16 wf = (pfec & PFERR_WRITE_MASK) ? (u16)~w : 0;
+ 		/* Faults from user mode accesses to supervisor pages */
+-		u8 uf = (pfec & PFERR_USER_MASK) ? (u8)~u : 0;
+-		/* Faults from fetches of non-executable pages*/
+-		u8 ff = (pfec & PFERR_FETCH_MASK) ? (u8)~x : 0;
+-		/* Faults from kernel mode fetches of user pages */
+-		u8 smepf = 0;
++		u16 uf = 0;
++		/* Faults from fetches of non-executable pages */
++		u16 ff = 0;
+ 		/* Faults from kernel mode accesses of user pages */
+-		u8 smapf = 0;
++		u16 smapf = 0;
++
++		if (ept) {
++			const u16 xs = ACC_BITS_MASK(ACC_EXEC_MASK);
++			const u16 xu = ACC_BITS_MASK(ACC_USER_EXEC_MASK);
++
++			if (pfec & PFERR_FETCH_MASK) {
++				/* Ignore XU unless MBEC is enabled.  */
++				if (cr4_smep)
++					ff = pfec & PFERR_USER_MASK ? (u16)~xu : (u16)~xs;
++				else
++					ff = (u16)~xs;
++			}
++		} else {
++			const u16 x = ACC_BITS_MASK(ACC_EXEC_MASK);
++			const u16 u = ACC_BITS_MASK(ACC_USER_MASK);
+ 
+-		if (!ept) {
+ 			/* Faults from kernel mode accesses to user pages */
+-			u8 kf = (pfec & PFERR_USER_MASK) ? 0 : u;
++			u16 kf = (pfec & PFERR_USER_MASK) ? 0 : u;
+ 
+-			/* Not really needed: !nx will cause pte.nx to fault */
+-			if (!efer_nx)
+-				ff = 0;
++			uf = (pfec & PFERR_USER_MASK) ? (u16)~u : 0;
++
++			if (efer_nx)
++				ff = (pfec & PFERR_FETCH_MASK) ? (u16)~x : 0;
+ 
+ 			/* Allow supervisor writes if !cr0.wp */
+ 			if (!cr0_wp)
+@@ -5587,7 +5646,7 @@
+ 
+ 			/* Disallow supervisor fetches of user code if cr4.smep */
+ 			if (cr4_smep)
+-				smepf = (pfec & PFERR_FETCH_MASK) ? kf : 0;
++				ff |= (pfec & PFERR_FETCH_MASK) ? kf : 0;
+ 
+ 			/*
+ 			 * SMAP:kernel-mode data accesses from user-mode
+@@ -5600,16 +5659,15 @@
+ 			 *   - The access is supervisor mode
+ 			 *   - If implicit supervisor access or X86_EFLAGS_AC is clear
+ 			 *
+-			 * Here, we cover the first four conditions.
+-			 * The fifth is computed dynamically in permission_fault();
+-			 * PFERR_RSVD_MASK bit will be set in PFEC if the access is
+-			 * *not* subject to SMAP restrictions.
++			 * Here, we cover the first four conditions.  The fifth
++			 * is computed dynamically in permission_fault() and
++			 * communicated by setting PFERR_RSVD_MASK.
+ 			 */
+ 			if (cr4_smap)
+ 				smapf = (pfec & (PFERR_RSVD_MASK|PFERR_FETCH_MASK)) ? 0 : kf;
+ 		}
+ 
+-		mmu->permissions[byte] = ff | uf | wf | smepf | smapf;
++		mmu->permissions[index] = ff | uf | wf | rf | smapf;
+ 	}
+ }
+ 
+@@ -5723,7 +5781,7 @@
+ 
+ 	role.base.efer_nx = ____is_efer_nx(regs);
+ 	role.base.cr0_wp = ____is_cr0_wp(regs);
+-	role.base.smep_andnot_wp = ____is_cr4_smep(regs) && !____is_cr0_wp(regs);
++	role.base.cr4_smep = ____is_cr4_smep(regs);
+ 	role.base.smap_andnot_wp = ____is_cr4_smap(regs) && !____is_cr0_wp(regs);
+ 	role.base.has_4_byte_gpte = !____is_cr4_pae(regs);
+ 
+@@ -5735,7 +5793,6 @@
+ 	else
+ 		role.base.level = PT32_ROOT_LEVEL;
+ 
+-	role.ext.cr4_smep = ____is_cr4_smep(regs);
+ 	role.ext.cr4_smap = ____is_cr4_smap(regs);
+ 	role.ext.cr4_pse = ____is_cr4_pse(regs);
+ 
+@@ -5743,6 +5800,8 @@
+ 	role.ext.cr4_pke = ____is_efer_lma(regs) && ____is_cr4_pke(regs);
+ 	role.ext.cr4_la57 = ____is_efer_lma(regs) && ____is_cr4_la57(regs);
+ 	role.ext.efer_lma = ____is_efer_lma(regs);
++
++	role.ext.has_pferr_fetch = role.base.efer_nx | role.base.cr4_smep;
+ 	return role;
+ }
+ 
+@@ -5794,6 +5853,7 @@
+ 
+ 	role.access = ACC_ALL;
+ 	role.cr0_wp = true;
++	role.cr4_smep = kvm_x86_call(tdp_has_smep)(vcpu->kvm);
+ 	role.efer_nx = true;
+ 	role.smm = cpu_role.base.smm;
+ 	role.guest_mode = cpu_role.base.guest_mode;
+@@ -5895,6 +5955,7 @@
+ 
+ 	/* NPT requires CR0.PG=1. */
+ 	WARN_ON_ONCE(cpu_role.base.direct || !cpu_role.base.guest_mode);
++	cpu_role.base.cr4_smep = false;
+ 
+ 	root_role = cpu_role.base;
+ 	root_role.level = kvm_mmu_get_tdp_level(vcpu);
+@@ -5909,7 +5970,7 @@
+ 
+ static union kvm_cpu_role
+ kvm_calc_shadow_ept_root_page_role(struct kvm_vcpu *vcpu, bool accessed_dirty,
+-				   bool execonly, u8 level)
++				   bool execonly, u8 level, bool mbec)
+ {
+ 	union kvm_cpu_role role = {0};
+ 
+@@ -5919,6 +5980,7 @@
+ 	 */
+ 	WARN_ON_ONCE(is_smm(vcpu));
+ 	role.base.level = level;
++	role.base.cr4_smep = mbec;
+ 	role.base.has_4_byte_gpte = false;
+ 	role.base.direct = false;
+ 	role.base.ad_disabled = !accessed_dirty;
+@@ -5934,13 +5996,13 @@
+ 
+ void kvm_init_shadow_ept_mmu(struct kvm_vcpu *vcpu, bool execonly,
+ 			     int huge_page_level, bool accessed_dirty,
+-			     gpa_t new_eptp)
++			     bool mbec, gpa_t new_eptp)
+ {
+ 	struct kvm_mmu *context = &vcpu->arch.guest_mmu;
+ 	u8 level = vmx_eptp_page_walk_level(new_eptp);
+ 	union kvm_cpu_role new_mode =
+ 		kvm_calc_shadow_ept_root_page_role(vcpu, accessed_dirty,
+-						   execonly, level);
++						   execonly, level, mbec);
+ 
+ 	if (new_mode.as_u64 != context->cpu_role.as_u64) {
+ 		/* EPT, and thus nested EPT, does not consume CR0, CR4, nor EFER. */
+diff --color -ruN -x '*.orig' a/arch/x86/kvm/mmu/mmutrace.h b/arch/x86/kvm/mmu/mmutrace.h
+--- a/arch/x86/kvm/mmu/mmutrace.h
++++ b/arch/x86/kvm/mmu/mmutrace.h
+@@ -25,7 +25,8 @@
+ #define KVM_MMU_PAGE_PRINTK() ({				        \
+ 	const char *saved_ptr = trace_seq_buffer_ptr(p);		\
+ 	static const char *access_str[] = {			        \
+-		"---", "--x", "w--", "w-x", "-u-", "-ux", "wu-", "wux"  \
++		"----", "r---", "-w--", "rw--", "--u-", "r-u-", "-wu-", "rwu-", \
++		"---x", "r--x", "-w-x", "rw-x", "--ux", "r-ux", "-wux", "rwux"	\
+ 	};							        \
+ 	union kvm_mmu_page_role role;				        \
+ 								        \
+@@ -356,8 +357,8 @@
+ 		__entry->sptep = virt_to_phys(sptep);
+ 		__entry->level = level;
+ 		__entry->r = shadow_present_mask || (__entry->spte & PT_PRESENT_MASK);
+-		__entry->x = is_executable_pte(__entry->spte);
+-		__entry->u = shadow_user_mask ? !!(__entry->spte & shadow_user_mask) : -1;
++		__entry->x = (__entry->spte & (shadow_xs_mask | shadow_nx_mask)) == shadow_xs_mask;
++		__entry->u = !!(__entry->spte & (shadow_xu_mask | shadow_user_mask));
+ 	),
+ 
+ 	TP_printk("gfn %llx spte %llx (%s%s%s%s) level %d at %llx",
+@@ -365,30 +366,32 @@
+ 		  __entry->r ? "r" : "-",
+ 		  __entry->spte & PT_WRITABLE_MASK ? "w" : "-",
+ 		  __entry->x ? "x" : "-",
+-		  __entry->u == -1 ? "" : (__entry->u ? "u" : "-"),
++		  __entry->u ? "u" : "-",
+ 		  __entry->level, __entry->sptep
+ 	)
+ );
+ 
+ TRACE_EVENT(
+ 	kvm_mmu_spte_requested,
+-	TP_PROTO(struct kvm_page_fault *fault),
+-	TP_ARGS(fault),
++	TP_PROTO(struct kvm_page_fault *fault, u8 access),
++	TP_ARGS(fault, access),
+ 
+ 	TP_STRUCT__entry(
+ 		__field(u64, gfn)
+ 		__field(u64, pfn)
+ 		__field(u8, level)
++		__field(u8, access)
+ 	),
+ 
+ 	TP_fast_assign(
+ 		__entry->gfn = fault->gfn;
+ 		__entry->pfn = fault->pfn | (fault->gfn & (KVM_PAGES_PER_HPAGE(fault->goal_level) - 1));
+ 		__entry->level = fault->goal_level;
++		__entry->access = access;
+ 	),
+ 
+-	TP_printk("gfn %llx pfn %llx level %d",
+-		  __entry->gfn, __entry->pfn, __entry->level
++	TP_printk("gfn %llx pfn %llx level %d access %x",
++		  __entry->gfn, __entry->pfn, __entry->level, __entry->access
+ 	)
+ );
+ 
+diff --color -ruN -x '*.orig' a/arch/x86/kvm/mmu/paging_tmpl.h b/arch/x86/kvm/mmu/paging_tmpl.h
+--- a/arch/x86/kvm/mmu/paging_tmpl.h
++++ b/arch/x86/kvm/mmu/paging_tmpl.h
+@@ -124,12 +124,17 @@
+ 	*access &= mask;
+ }
+ 
+-static inline int FNAME(is_present_gpte)(unsigned long pte)
++static inline int FNAME(is_present_gpte)(struct kvm_mmu *mmu,
++					 unsigned long pte)
+ {
+ #if PTTYPE != PTTYPE_EPT
+ 	return pte & PT_PRESENT_MASK;
+ #else
+-	return pte & 7;
++	/*
++	 * For EPT, an entry is present if any of bits 2:0 are set.
++	 * With mode-based execute control, bit 10 also indicates presence.
++	 */
++	return pte & (7 | (mmu_has_mbec(mmu) ? VMX_EPT_USER_EXECUTABLE_MASK : 0));
+ #endif
+ }
+ 
+@@ -152,7 +157,7 @@
+ 				  struct kvm_mmu_page *sp, u64 *spte,
+ 				  u64 gpte)
+ {
+-	if (!FNAME(is_present_gpte)(gpte))
++	if (!FNAME(is_present_gpte)(vcpu->arch.mmu, gpte))
+ 		goto no_present;
+ 
+ 	/* Prefetch only accessed entries (unless A/D bits are disabled). */
+@@ -170,25 +175,31 @@
+ 	return true;
+ }
+ 
+-/*
+- * For PTTYPE_EPT, a page table can be executable but not readable
+- * on supported processors. Therefore, set_spte does not automatically
+- * set bit 0 if execute only is supported. Here, we repurpose ACC_USER_MASK
+- * to signify readability since it isn't used in the EPT case
+- */
+ static inline unsigned FNAME(gpte_access)(u64 gpte)
+ {
+ 	unsigned access;
++	/*
++	 * Set bits in ACC_*_MASK even if they might not be used in the
++	 * actual checks.  For example, if EFER.NX is clear permission_fault()
++	 * will ignore ACC_EXEC_MASK, and if MBEC is disabled it will
++	 * ignore ACC_USER_EXEC_MASK.
++	 */
+ #if PTTYPE == PTTYPE_EPT
+ 	access = ((gpte & VMX_EPT_WRITABLE_MASK) ? ACC_WRITE_MASK : 0) |
+ 		((gpte & VMX_EPT_EXECUTABLE_MASK) ? ACC_EXEC_MASK : 0) |
+-		((gpte & VMX_EPT_READABLE_MASK) ? ACC_USER_MASK : 0);
++		((gpte & VMX_EPT_READABLE_MASK) ? ACC_READ_MASK : 0) |
++		((gpte & VMX_EPT_USER_EXECUTABLE_MASK) ? ACC_USER_EXEC_MASK : 0);
+ #else
+-	BUILD_BUG_ON(ACC_EXEC_MASK != PT_PRESENT_MASK);
+-	BUILD_BUG_ON(ACC_EXEC_MASK != 1);
++	/*
++	 * P is set here, so the page is always readable and W/U/!NX represent
++	 * allowed accesses.
++	 */
++	BUILD_BUG_ON(ACC_READ_MASK != PT_PRESENT_MASK);
++	BUILD_BUG_ON(ACC_WRITE_MASK != PT_WRITABLE_MASK);
++	BUILD_BUG_ON(ACC_USER_MASK != PT_USER_MASK);
++	BUILD_BUG_ON(ACC_EXEC_MASK & (PT_WRITABLE_MASK | PT_USER_MASK | PT_PRESENT_MASK));
+ 	access = gpte & (PT_WRITABLE_MASK | PT_USER_MASK | PT_PRESENT_MASK);
+-	/* Combine NX with P (which is set here) to get ACC_EXEC_MASK.  */
+-	access ^= (gpte >> PT64_NX_SHIFT);
++	access |= gpte & PT64_NX_MASK ? 0 : ACC_EXEC_MASK;
+ #endif
+ 
+ 	return access;
+@@ -332,7 +343,7 @@
+ 	if (walker->level == PT32E_ROOT_LEVEL) {
+ 		pte = mmu->get_pdptr(vcpu, (addr >> 30) & 3);
+ 		trace_kvm_mmu_paging_element(pte, walker->level);
+-		if (!FNAME(is_present_gpte)(pte))
++		if (!FNAME(is_present_gpte)(mmu, pte))
+ 			goto error;
+ 		--walker->level;
+ 	}
+@@ -377,7 +388,8 @@
+ 		walker->pte_gpa[walker->level - 1] = pte_gpa;
+ 
+ 		real_gpa = kvm_translate_gpa(vcpu, mmu, gfn_to_gpa(table_gfn),
+-					     nested_access, &walker->fault);
++					     nested_access | PFERR_GUEST_PAGE_MASK,
++					     &walker->fault, 0);
+ 
+ 		/*
+ 		 * FIXME: This can happen if emulation (for of an INS/OUTS
+@@ -414,7 +426,7 @@
+ 		 */
+ 		pte_access = pt_access & (pte ^ walk_nx_mask);
+ 
+-		if (unlikely(!FNAME(is_present_gpte)(pte)))
++		if (unlikely(!FNAME(is_present_gpte)(mmu, pte)))
+ 			goto error;
+ 
+ 		if (unlikely(FNAME(is_rsvd_bits_set)(mmu, pte, walker->level))) {
+@@ -445,7 +457,9 @@
+ 		gfn += pse36_gfn_delta(pte);
+ #endif
+ 
+-	real_gpa = kvm_translate_gpa(vcpu, mmu, gfn_to_gpa(gfn), access, &walker->fault);
++	real_gpa = kvm_translate_gpa(vcpu, mmu, gfn_to_gpa(gfn),
++				     access | PFERR_GUEST_FINAL_MASK,
++				     &walker->fault, walker->pte_access);
+ 	if (real_gpa == INVALID_GPA)
+ 		return 0;
+ 
+@@ -475,7 +489,7 @@
+ 
+ error:
+ 	errcode |= write_fault | user_fault | (access & PFERR_SS_MASK);
+-	if (fetch_fault && (is_efer_nx(mmu) || is_cr4_smep(mmu)))
++	if (fetch_fault && has_pferr_fetch(mmu))
+ 		errcode |= PFERR_FETCH_MASK;
+ 
+ 	walker->fault.vector = PF_VECTOR;
+@@ -492,7 +506,7 @@
+ 	 * [2:0] - Derive from the access bits. The exit_qualification might be
+ 	 *         out of date if it is serving an EPT misconfiguration.
+ 	 * [5:3] - Calculated by the page walk of the guest EPT page tables
+-	 * [7:8] - Derived from [7:8] of real exit_qualification
++	 * [7:11] - Derived from [7:11] of real exit_qualification
+ 	 *
+ 	 * The other bits are set to 0.
+ 	 */
+@@ -501,16 +515,27 @@
+ 
+ 		if (write_fault)
+ 			walker->fault.exit_qualification |= EPT_VIOLATION_ACC_WRITE;
+-		if (user_fault)
+-			walker->fault.exit_qualification |= EPT_VIOLATION_ACC_READ;
+-		if (fetch_fault)
++		else if (fetch_fault)
+ 			walker->fault.exit_qualification |= EPT_VIOLATION_ACC_INSTR;
++		else
++			walker->fault.exit_qualification |= EPT_VIOLATION_ACC_READ;
++
++		/*
++		 * Accesses to guest paging structures are either "reads" or
++		 * "read+write" accesses, so consider them the latter if write_fault
++		 * is true.
++		 */
++		if (access & PFERR_GUEST_PAGE_MASK)
++			walker->fault.exit_qualification |= EPT_VIOLATION_ACC_READ;
+ 
+ 		/*
+ 		 * Note, pte_access holds the raw RWX bits from the EPTE, not
+ 		 * ACC_*_MASK flags!
+ 		 */
+ 		walker->fault.exit_qualification |= EPT_VIOLATION_RWX_TO_PROT(pte_access);
++		if (mmu_has_mbec(mmu))
++			walker->fault.exit_qualification |=
++				EPT_VIOLATION_USER_EXEC_TO_PROT(pte_access);
+ 	}
+ #endif
+ 	walker->fault.address = addr;
+@@ -709,7 +734,7 @@
+ 	 */
+ 	kvm_mmu_hugepage_adjust(vcpu, fault);
+ 
+-	trace_kvm_mmu_spte_requested(fault);
++	trace_kvm_mmu_spte_requested(fault, gw->pte_access);
+ 
+ 	for (; shadow_walk_okay(&it); shadow_walk_next(&it)) {
+ 		/*
+diff --color -ruN -x '*.orig' a/arch/x86/kvm/mmu/spte.c b/arch/x86/kvm/mmu/spte.c
+--- a/arch/x86/kvm/mmu/spte.c
++++ b/arch/x86/kvm/mmu/spte.c
+@@ -29,8 +29,9 @@
+ u64 __read_mostly shadow_host_writable_mask;
+ u64 __read_mostly shadow_mmu_writable_mask;
+ u64 __read_mostly shadow_nx_mask;
+-u64 __read_mostly shadow_x_mask; /* mutual exclusive with nx_mask */
+ u64 __read_mostly shadow_user_mask;
++u64 __read_mostly shadow_xs_mask; /* mutual exclusive with nx_mask and user_mask */
++u64 __read_mostly shadow_xu_mask; /* mutual exclusive with nx_mask and user_mask */
+ u64 __read_mostly shadow_accessed_mask;
+ u64 __read_mostly shadow_dirty_mask;
+ u64 __read_mostly shadow_mmio_value;
+@@ -194,12 +195,6 @@
+ 	int is_host_mmio = -1;
+ 	bool wrprot = false;
+ 
+-	/*
+-	 * For the EPT case, shadow_present_mask has no RWX bits set if
+-	 * exec-only page table entries are supported.  In that case,
+-	 * ACC_USER_MASK and shadow_user_mask are used to represent
+-	 * read access.  See FNAME(gpte_access) in paging_tmpl.h.
+-	 */
+ 	WARN_ON_ONCE((pte_access | shadow_present_mask) == SHADOW_NONPRESENT_VALUE);
+ 
+ 	if (sp->role.ad_disabled)
+@@ -223,18 +218,26 @@
+ 	 * would tie make_spte() further to vCPU/MMU state, and add complexity
+ 	 * just to optimize a mode that is anything but performance critical.
+ 	 */
+-	if (level > PG_LEVEL_4K && (pte_access & ACC_EXEC_MASK) &&
+-	    is_nx_huge_page_enabled(vcpu->kvm)) {
++	if (level > PG_LEVEL_4K && is_nx_huge_page_enabled(vcpu->kvm)) {
+ 		pte_access &= ~ACC_EXEC_MASK;
++		if (shadow_xu_mask)
++			pte_access &= ~ACC_USER_EXEC_MASK;
+ 	}
+ 
+-	if (pte_access & ACC_EXEC_MASK)
+-		spte |= shadow_x_mask;
+-	else
+-		spte |= shadow_nx_mask;
++	if (pte_access & ACC_READ_MASK)
++		spte |= PT_PRESENT_MASK; /* or VMX_EPT_READABLE_MASK */
+ 
+-	if (pte_access & ACC_USER_MASK)
+-		spte |= shadow_user_mask;
++	if (shadow_nx_mask) {
++		if (!(pte_access & ACC_EXEC_MASK))
++			spte |= shadow_nx_mask;
++		if (pte_access & ACC_USER_MASK)
++			spte |= shadow_user_mask;
++	} else {
++		if (pte_access & ACC_EXEC_MASK)
++			spte |= shadow_xs_mask;
++		if (pte_access & ACC_USER_EXEC_MASK)
++			spte |= shadow_xu_mask;
++	}
+ 
+ 	if (level > PG_LEVEL_4K)
+ 		spte |= PT_PAGE_SIZE_MASK;
+@@ -317,14 +320,18 @@
+ 	return spte;
+ }
+ 
+-static u64 make_spte_executable(u64 spte)
++static u64 change_spte_executable(u64 spte, u8 access)
+ {
+-	return modify_spte_protections(spte, shadow_x_mask, shadow_nx_mask);
+-}
++	u64 set, clear;
+ 
+-static u64 make_spte_nonexecutable(u64 spte)
+-{
+-	return modify_spte_protections(spte, shadow_nx_mask, shadow_x_mask);
++	if (shadow_nx_mask)
++		set = (access & ACC_EXEC_MASK) ? 0 : shadow_nx_mask;
++	else
++		set =
++			(access & ACC_EXEC_MASK ? shadow_xs_mask : 0) |
++			(access & ACC_USER_EXEC_MASK ? shadow_xu_mask : 0);
++	clear = set ^ (shadow_nx_mask | shadow_xs_mask | shadow_xu_mask);
++	return modify_spte_protections(spte, set, clear);
+ }
+ 
+ /*
+@@ -356,8 +363,8 @@
+ 		 * the page executable as the NX hugepage mitigation no longer
+ 		 * applies.
+ 		 */
+-		if ((role.access & ACC_EXEC_MASK) && is_nx_huge_page_enabled(kvm))
+-			child_spte = make_spte_executable(child_spte);
++		if (is_nx_huge_page_enabled(kvm))
++			child_spte = change_spte_executable(child_spte, role.access);
+ 	}
+ 
+ 	return child_spte;
+@@ -379,7 +386,7 @@
+ 	huge_spte &= KVM_HPAGE_MASK(level) | ~PAGE_MASK;
+ 
+ 	if (is_nx_huge_page_enabled(kvm))
+-		huge_spte = make_spte_nonexecutable(huge_spte);
++		huge_spte = change_spte_executable(huge_spte, 0);
+ 
+ 	return huge_spte;
+ }
+@@ -389,7 +396,8 @@
+ 	u64 spte = SPTE_MMU_PRESENT_MASK;
+ 
+ 	spte |= __pa(child_pt) | shadow_present_mask | PT_WRITABLE_MASK |
+-		shadow_user_mask | shadow_x_mask | shadow_me_value;
++		PT_PRESENT_MASK /* or VMX_EPT_READABLE_MASK */ |
++		shadow_user_mask | shadow_xs_mask | shadow_xu_mask | shadow_me_value;
+ 
+ 	if (ad_disabled)
+ 		spte |= SPTE_TDP_AD_DISABLED;
+@@ -489,20 +497,37 @@
+ }
+ EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_mmu_set_me_spte_mask);
+ 
+-void kvm_mmu_set_ept_masks(bool has_ad_bits, bool has_exec_only)
++void kvm_mmu_set_ept_masks(bool has_ad_bits)
+ {
+ 	kvm_ad_enabled		= has_ad_bits;
+ 
+-	shadow_user_mask	= VMX_EPT_READABLE_MASK;
++	shadow_user_mask	= 0;
+ 	shadow_accessed_mask	= VMX_EPT_ACCESS_BIT;
+ 	shadow_dirty_mask	= VMX_EPT_DIRTY_BIT;
+ 	shadow_nx_mask		= 0ull;
+-	shadow_x_mask		= VMX_EPT_EXECUTABLE_MASK;
+-	/* VMX_EPT_SUPPRESS_VE_BIT is needed for W or X violation. */
+-	shadow_present_mask	=
+-		(has_exec_only ? 0ull : VMX_EPT_READABLE_MASK) | VMX_EPT_SUPPRESS_VE_BIT;
++	shadow_xs_mask		= VMX_EPT_EXECUTABLE_MASK;
++
++	/*
++	 * The MMU always maps ACC_EXEC_MASK and ACC_USER_EXEC_MASK to the
++	 * XS and XU bits of shadow EPT entries, regardless of whether MBEC
++	 * is available on the host or enabled in the VMCS.
++	 *
++	 * For the non-nested case, pages are mapped with ACC_EXEC_MASK
++	 * and ACC_USER_EXEC_MASK set in tandem, so XS == XU and the
++	 * host's MBEC setting does not matter.  On hardware without MBEC
++	 * the XU bit is reserved-as-ignored, and setting it does no harm.
++	 *
++	 * For nested EPT, when MBEC is disabled by L1, correctness relies
++	 * on (a) ignoring bit 10 of the gPTE in is_present_gpte(), rather
++	 * than treating it as a present bit, and (b) permission_fault()
++	 * using an mmu->permissions[] array that effectively ignores
++	 * ACC_USER_EXEC_MASK.  Bit 10 of the gPTE does end up mirrored
++	 * in the sPTEs but is ignored because L2 runs with MBEC disabled.
++	 */
++	shadow_xu_mask		= VMX_EPT_USER_EXECUTABLE_MASK;
++	shadow_present_mask	= VMX_EPT_SUPPRESS_VE_BIT;
+ 
+-	shadow_acc_track_mask	= VMX_EPT_RWX_MASK;
++	shadow_acc_track_mask	= VMX_EPT_RWX_MASK | VMX_EPT_USER_EXECUTABLE_MASK;
+ 	shadow_host_writable_mask = EPT_SPTE_HOST_WRITABLE;
+ 	shadow_mmu_writable_mask  = EPT_SPTE_MMU_WRITABLE;
+ 
+@@ -550,7 +575,8 @@
+ 	shadow_accessed_mask	= PT_ACCESSED_MASK;
+ 	shadow_dirty_mask	= PT_DIRTY_MASK;
+ 	shadow_nx_mask		= PT64_NX_MASK;
+-	shadow_x_mask		= 0;
++	shadow_xs_mask		= 0;
++	shadow_xu_mask		= 0;
+ 	shadow_present_mask	= PT_PRESENT_MASK;
+ 
+ 	shadow_acc_track_mask	= 0;
+diff --color -ruN -x '*.orig' a/arch/x86/kvm/mmu/spte.h b/arch/x86/kvm/mmu/spte.h
+--- a/arch/x86/kvm/mmu/spte.h
++++ b/arch/x86/kvm/mmu/spte.h
+@@ -18,9 +18,19 @@
+ #define SPTE_MMU_PRESENT_MASK		BIT_ULL(11)
+ 
+ /*
++ * The ignored high bits are allocated as follows:
++ * - bits 52, 54: saved X-R bits for access tracking when EPT does not have A/D
++ * - bits 53 (EPT only): host writable
++ * - bits 55 (EPT only): MMU-writable
++ * - bits 56-59: unused
++ * - bits 60-61: type of A/D tracking
++ * - bits 62 (EPT only): saved XU bit for disabled AD
++ */
++
++/*
+  * TDP SPTES (more specifically, EPT SPTEs) may not have A/D bits, and may also
+  * be restricted to using write-protection (for L2 when CPU dirty logging, i.e.
+- * PML, is enabled).  Use bits 52 and 53 to hold the type of A/D tracking that
++ * PML, is enabled).  Use bits 60 and 61 to hold the type of A/D tracking that
+  * is must be employed for a given TDP SPTE.
+  *
+  * Note, the "enabled" mask must be '0', as bits 62:52 are _reserved_ for PAE
+@@ -29,7 +39,7 @@
+  * TDP with CPU dirty logging (PML).  If NPT ever gains PML-like support, it
+  * must be restricted to 64-bit KVM.
+  */
+-#define SPTE_TDP_AD_SHIFT		52
++#define SPTE_TDP_AD_SHIFT		60
+ #define SPTE_TDP_AD_MASK		(3ULL << SPTE_TDP_AD_SHIFT)
+ #define SPTE_TDP_AD_ENABLED		(0ULL << SPTE_TDP_AD_SHIFT)
+ #define SPTE_TDP_AD_DISABLED		(1ULL << SPTE_TDP_AD_SHIFT)
+@@ -42,18 +52,6 @@
+ #define SPTE_BASE_ADDR_MASK (((1ULL << 52) - 1) & ~(u64)(PAGE_SIZE-1))
+ #endif
+ 
+-#define SPTE_PERM_MASK (PT_PRESENT_MASK | PT_WRITABLE_MASK | shadow_user_mask \
+-			| shadow_x_mask | shadow_nx_mask | shadow_me_mask)
+-
+-#define ACC_EXEC_MASK    1
+-#define ACC_WRITE_MASK   PT_WRITABLE_MASK
+-#define ACC_USER_MASK    PT_USER_MASK
+-#define ACC_ALL          (ACC_EXEC_MASK | ACC_WRITE_MASK | ACC_USER_MASK)
+-
+-/* The mask for the R/X bits in EPT PTEs */
+-#define SPTE_EPT_READABLE_MASK			0x1ull
+-#define SPTE_EPT_EXECUTABLE_MASK		0x4ull
+-
+ #define SPTE_LEVEL_BITS			9
+ #define SPTE_LEVEL_SHIFT(level)		__PT_LEVEL_SHIFT(level, SPTE_LEVEL_BITS)
+ #define SPTE_INDEX(address, level)	__PT_INDEX(address, level, SPTE_LEVEL_BITS)
+@@ -66,9 +64,10 @@
+  * restored only when a write is attempted to the page.  This mask obviously
+  * must not overlap the A/D type mask.
+  */
+-#define SHADOW_ACC_TRACK_SAVED_BITS_MASK (SPTE_EPT_READABLE_MASK | \
+-					  SPTE_EPT_EXECUTABLE_MASK)
+-#define SHADOW_ACC_TRACK_SAVED_BITS_SHIFT 54
++#define SHADOW_ACC_TRACK_SAVED_BITS_MASK (VMX_EPT_READABLE_MASK | \
++					  VMX_EPT_EXECUTABLE_MASK | \
++					  VMX_EPT_USER_EXECUTABLE_MASK)
++#define SHADOW_ACC_TRACK_SAVED_BITS_SHIFT 52
+ #define SHADOW_ACC_TRACK_SAVED_MASK	(SHADOW_ACC_TRACK_SAVED_BITS_MASK << \
+ 					 SHADOW_ACC_TRACK_SAVED_BITS_SHIFT)
+ static_assert(!(SPTE_TDP_AD_MASK & SHADOW_ACC_TRACK_SAVED_MASK));
+@@ -87,8 +86,8 @@
+  * to not overlap the A/D type mask or the saved access bits of access-tracked
+  * SPTEs when A/D bits are disabled.
+  */
+-#define EPT_SPTE_HOST_WRITABLE		BIT_ULL(57)
+-#define EPT_SPTE_MMU_WRITABLE		BIT_ULL(58)
++#define EPT_SPTE_HOST_WRITABLE		BIT_ULL(53)
++#define EPT_SPTE_MMU_WRITABLE		BIT_ULL(55)
+ 
+ static_assert(!(EPT_SPTE_HOST_WRITABLE & SPTE_TDP_AD_MASK));
+ static_assert(!(EPT_SPTE_MMU_WRITABLE & SPTE_TDP_AD_MASK));
+@@ -99,11 +98,11 @@
+ #undef SHADOW_ACC_TRACK_SAVED_MASK
+ 
+ /*
+- * Due to limited space in PTEs, the MMIO generation is a 19 bit subset of
++ * Due to limited space in PTEs, the MMIO generation is an 18 bit subset of
+  * the memslots generation and is derived as follows:
+  *
+- * Bits 0-7 of the MMIO generation are propagated to spte bits 3-10
+- * Bits 8-18 of the MMIO generation are propagated to spte bits 52-62
++ * Bits 0-6 of the MMIO generation are propagated to spte bits 3-9
++ * Bits 7-17 of the MMIO generation are propagated to spte bits 52-62
+  *
+  * The KVM_MEMSLOT_GEN_UPDATE_IN_PROGRESS flag is intentionally not included in
+  * the MMIO generation number, as doing so would require stealing a bit from
+@@ -114,7 +113,7 @@
+  */
+ 
+ #define MMIO_SPTE_GEN_LOW_START		3
+-#define MMIO_SPTE_GEN_LOW_END		10
++#define MMIO_SPTE_GEN_LOW_END		9
+ 
+ #define MMIO_SPTE_GEN_HIGH_START	52
+ #define MMIO_SPTE_GEN_HIGH_END		62
+@@ -136,7 +135,8 @@
+  * and so they're off-limits for generation; additional checks ensure the mask
+  * doesn't overlap legal PA bits), and bit 63 (carved out for future usage).
+  */
+-#define SPTE_MMIO_ALLOWED_MASK (BIT_ULL(63) | GENMASK_ULL(51, 12) | GENMASK_ULL(2, 0))
++#define SPTE_MMIO_ALLOWED_MASK (BIT_ULL(63) | GENMASK_ULL(51, 12) | \
++				BIT_ULL(10) | GENMASK_ULL(2, 0))
+ static_assert(!(SPTE_MMIO_ALLOWED_MASK &
+ 		(SPTE_MMU_PRESENT_MASK | MMIO_SPTE_GEN_LOW_MASK | MMIO_SPTE_GEN_HIGH_MASK)));
+ 
+@@ -144,7 +144,7 @@
+ #define MMIO_SPTE_GEN_HIGH_BITS		(MMIO_SPTE_GEN_HIGH_END - MMIO_SPTE_GEN_HIGH_START + 1)
+ 
+ /* remember to adjust the comment above as well if you change these */
+-static_assert(MMIO_SPTE_GEN_LOW_BITS == 8 && MMIO_SPTE_GEN_HIGH_BITS == 11);
++static_assert(MMIO_SPTE_GEN_LOW_BITS == 7 && MMIO_SPTE_GEN_HIGH_BITS == 11);
+ 
+ #define MMIO_SPTE_GEN_LOW_SHIFT		(MMIO_SPTE_GEN_LOW_START - 0)
+ #define MMIO_SPTE_GEN_HIGH_SHIFT	(MMIO_SPTE_GEN_HIGH_START - MMIO_SPTE_GEN_LOW_BITS)
+@@ -179,8 +179,9 @@
+ extern u64 __read_mostly shadow_host_writable_mask;
+ extern u64 __read_mostly shadow_mmu_writable_mask;
+ extern u64 __read_mostly shadow_nx_mask;
+-extern u64 __read_mostly shadow_x_mask; /* mutual exclusive with nx_mask */
+ extern u64 __read_mostly shadow_user_mask;
++extern u64 __read_mostly shadow_xs_mask; /* mutual exclusive with nx_mask and user_mask */
++extern u64 __read_mostly shadow_xu_mask; /* mutual exclusive with nx_mask and user_mask */
+ extern u64 __read_mostly shadow_accessed_mask;
+ extern u64 __read_mostly shadow_dirty_mask;
+ extern u64 __read_mostly shadow_mmio_value;
+@@ -220,10 +221,11 @@
+  *
+  * Only used by the TDP MMU.
+  */
+-#define FROZEN_SPTE	(SHADOW_NONPRESENT_VALUE | 0x5a0ULL)
++#define FROZEN_SPTE	(SHADOW_NONPRESENT_VALUE | 0x1a0ULL)
+ 
+-/* Frozen SPTEs must not be misconstrued as shadow present PTEs. */
+-static_assert(!(FROZEN_SPTE & SPTE_MMU_PRESENT_MASK));
++/* Frozen SPTEs must not be misconstrued as shadow or MMU present PTEs. */
++static_assert(!(FROZEN_SPTE & (SPTE_MMU_PRESENT_MASK |
++			       VMX_EPT_RWX_MASK | VMX_EPT_USER_EXECUTABLE_MASK)));
+ 
+ static inline bool is_frozen_spte(u64 spte)
+ {
+@@ -357,7 +359,13 @@
+ 
+ static inline bool is_executable_pte(u64 spte)
+ {
+-	return (spte & (shadow_x_mask | shadow_nx_mask)) == shadow_x_mask;
++	/*
++	 * For now, return true if either the XS or XU bit is set
++	 * This function is only used for fast_page_fault,
++	 * which never processes shadow EPT, and regular page
++	 * tables always have XS==XU.
++	 */
++	return (spte & (shadow_xs_mask | shadow_xu_mask | shadow_nx_mask)) != shadow_nx_mask;
+ }
+ 
+ static inline kvm_pfn_t spte_to_pfn(u64 pte)
+@@ -387,6 +395,8 @@
+ static inline bool __is_bad_mt_xwr(struct rsvd_bits_validate *rsvd_check,
+ 				   u64 pte)
+ {
++	if (pte & VMX_EPT_USER_EXECUTABLE_MASK)
++		pte |= VMX_EPT_EXECUTABLE_MASK;
+ 	return rsvd_check->bad_mt_xwr & BIT_ULL(pte & 0x3f);
+ }
+ 
+diff --color -ruN -x '*.orig' a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
+--- a/arch/x86/kvm/mmu/tdp_mmu.c
++++ b/arch/x86/kvm/mmu/tdp_mmu.c
+@@ -1185,9 +1185,9 @@
+ 	}
+ 
+ 	if (unlikely(!fault->slot))
+-		new_spte = make_mmio_spte(vcpu, iter->gfn, ACC_ALL);
++		new_spte = make_mmio_spte(vcpu, iter->gfn, sp->role.access);
+ 	else
+-		wrprot = make_spte(vcpu, sp, fault->slot, ACC_ALL, iter->gfn,
++		wrprot = make_spte(vcpu, sp, fault->slot, sp->role.access, iter->gfn,
+ 				   fault->pfn, iter->old_spte, fault->prefetch,
+ 				   false, fault->map_writable, &new_spte);
+ 
+@@ -1272,7 +1272,7 @@
+ 
+ 	kvm_mmu_hugepage_adjust(vcpu, fault);
+ 
+-	trace_kvm_mmu_spte_requested(fault);
++	trace_kvm_mmu_spte_requested(fault, root->role.access);
+ 
+ 	rcu_read_lock();
+ 
+diff --color -ruN -x '*.orig' a/arch/x86/kvm/mmu.h b/arch/x86/kvm/mmu.h
+--- a/arch/x86/kvm/mmu.h
++++ b/arch/x86/kvm/mmu.h
+@@ -37,6 +37,13 @@
+ #define PT32_ROOT_LEVEL 2
+ #define PT32E_ROOT_LEVEL 3
+ 
++#define ACC_READ_MASK    PT_PRESENT_MASK
++#define ACC_WRITE_MASK   PT_WRITABLE_MASK
++#define ACC_USER_MASK    PT_USER_MASK   /* non EPT */
++#define ACC_USER_EXEC_MASK ACC_USER_MASK /* EPT only */
++#define ACC_EXEC_MASK    8
++#define ACC_ALL          (ACC_EXEC_MASK | ACC_WRITE_MASK | ACC_USER_MASK | ACC_READ_MASK)
++
+ #define KVM_MMU_CR4_ROLE_BITS (X86_CR4_PSE | X86_CR4_PAE | X86_CR4_LA57 | \
+ 			       X86_CR4_SMEP | X86_CR4_SMAP | X86_CR4_PKE)
+ 
+@@ -76,19 +83,24 @@
+ 	return (1ULL << (max_gpa_bits - PAGE_SHIFT)) - 1;
+ }
+ 
++static inline bool mmu_has_mbec(struct kvm_mmu *mmu)
++{
++	return mmu->root_role.cr4_smep;
++}
++
+ u8 kvm_mmu_get_max_tdp_level(void);
+ 
+ void kvm_mmu_set_mmio_spte_mask(u64 mmio_value, u64 mmio_mask, u64 access_mask);
+ void kvm_mmu_set_mmio_spte_value(struct kvm *kvm, u64 mmio_value);
+ void kvm_mmu_set_me_spte_mask(u64 me_value, u64 me_mask);
+-void kvm_mmu_set_ept_masks(bool has_ad_bits, bool has_exec_only);
++void kvm_mmu_set_ept_masks(bool has_ad_bits);
+ 
+ void kvm_init_mmu(struct kvm_vcpu *vcpu);
+ void kvm_init_shadow_npt_mmu(struct kvm_vcpu *vcpu, unsigned long cr0,
+ 			     unsigned long cr4, u64 efer, gpa_t nested_cr3);
+ void kvm_init_shadow_ept_mmu(struct kvm_vcpu *vcpu, bool execonly,
+ 			     int huge_page_level, bool accessed_dirty,
+-			     gpa_t new_eptp);
++			     bool mbec, gpa_t new_eptp);
+ bool kvm_can_do_async_pf(struct kvm_vcpu *vcpu);
+ int kvm_handle_page_fault(struct kvm_vcpu *vcpu, u64 error_code,
+ 				u64 fault_address, char *insn, int insn_len);
+@@ -296,17 +308,17 @@
+ 	atomic64_add(count, &kvm->stat.pages[level - 1]);
+ }
+ 
+-gpa_t translate_nested_gpa(struct kvm_vcpu *vcpu, gpa_t gpa, u64 access,
+-			   struct x86_exception *exception);
+-
+ static inline gpa_t kvm_translate_gpa(struct kvm_vcpu *vcpu,
+ 				      struct kvm_mmu *mmu,
+ 				      gpa_t gpa, u64 access,
+-				      struct x86_exception *exception)
++				      struct x86_exception *exception,
++				      u64 pte_access)
+ {
+ 	if (mmu != &vcpu->arch.nested_mmu)
+ 		return gpa;
+-	return translate_nested_gpa(vcpu, gpa, access, exception);
++	return kvm_x86_ops.nested_ops->translate_nested_gpa(vcpu, gpa, access,
++							    exception,
++							    pte_access);
+ }
+ 
+ static inline bool kvm_has_mirrored_tdp(const struct kvm *kvm)
+diff --color -ruN -x '*.orig' a/arch/x86/kvm/regs.c b/arch/x86/kvm/regs.c
+--- a/arch/x86/kvm/regs.c
++++ b/arch/x86/kvm/regs.c
+@@ -122,7 +122,8 @@
+ 	 * to an L1 GPA.
+ 	 */
+ 	real_gpa = kvm_translate_gpa(vcpu, mmu, gfn_to_gpa(pdpt_gfn),
+-				     PFERR_USER_MASK | PFERR_WRITE_MASK, NULL);
++				     PFERR_USER_MASK | PFERR_WRITE_MASK |
++				     PFERR_GUEST_PAGE_MASK, NULL, 0);
+ 	if (real_gpa == INVALID_GPA)
+ 		return 0;
+ 
+diff --color -ruN -x '*.orig' a/arch/x86/kvm/svm/nested.c b/arch/x86/kvm/svm/nested.c
+--- a/arch/x86/kvm/svm/nested.c
++++ b/arch/x86/kvm/svm/nested.c
+@@ -1993,8 +1993,23 @@
+ 	return true;
+ }
+ 
++static gpa_t svm_translate_nested_gpa(struct kvm_vcpu *vcpu, gpa_t gpa,
++				      u64 access,
++				      struct x86_exception *exception,
++				      u64 pte_access)
++{
++	struct kvm_mmu *mmu = vcpu->arch.mmu;
++
++	BUG_ON(!mmu_is_nested(vcpu));
++
++	/* NPT walks are always user-walks */
++	access |= PFERR_USER_MASK;
++	return mmu->gva_to_gpa(vcpu, mmu, gpa, access, exception);
++}
++
+ struct kvm_x86_nested_ops svm_nested_ops = {
+ 	.leave_nested = svm_leave_nested,
++	.translate_nested_gpa = svm_translate_nested_gpa,
+ 	.is_exception_vmexit = nested_svm_is_exception_vmexit,
+ 	.check_events = svm_check_nested_events,
+ 	.triple_fault = nested_svm_triple_fault,
+diff --color -ruN -x '*.orig' a/arch/x86/kvm/vmx/capabilities.h b/arch/x86/kvm/vmx/capabilities.h
+--- a/arch/x86/kvm/vmx/capabilities.h
++++ b/arch/x86/kvm/vmx/capabilities.h
+@@ -15,6 +15,7 @@
+ extern bool __read_mostly enable_unrestricted_guest;
+ extern bool __read_mostly enable_ept_ad_bits;
+ extern bool __read_mostly enable_pml;
++extern bool __read_mostly enable_mbec;
+ extern int __read_mostly pt_mode;
+ 
+ #define PT_MODE_SYSTEM		0
+@@ -300,11 +301,6 @@
+ 		cpu_has_vmx_virtualize_apic_accesses();
+ }
+ 
+-static inline bool cpu_has_vmx_ept_execute_only(void)
+-{
+-	return vmx_capability.ept & VMX_EPT_EXECUTE_ONLY_BIT;
+-}
+-
+ static inline bool cpu_has_vmx_ept_4levels(void)
+ {
+ 	return vmx_capability.ept & VMX_EPT_PAGE_WALK_4_BIT;
+@@ -411,4 +407,10 @@
+ 		SECONDARY_EXEC_NOTIFY_VM_EXITING;
+ }
+ 
++static inline bool cpu_has_ept_mbec(void)
++{
++	return vmcs_config.cpu_based_2nd_exec_ctrl &
++		SECONDARY_EXEC_MODE_BASED_EPT_EXEC;
++}
++
+ #endif /* __KVM_X86_VMX_CAPS_H */
+diff --color -ruN -x '*.orig' a/arch/x86/kvm/vmx/common.h b/arch/x86/kvm/vmx/common.h
+--- a/arch/x86/kvm/vmx/common.h
++++ b/arch/x86/kvm/vmx/common.h
+@@ -85,22 +85,30 @@
+ {
+ 	u64 error_code;
+ 
+-	/* Is it a read fault? */
+-	error_code = (exit_qualification & EPT_VIOLATION_ACC_READ)
+-		     ? PFERR_USER_MASK : 0;
+ 	/* Is it a write fault? */
+-	error_code |= (exit_qualification & EPT_VIOLATION_ACC_WRITE)
++	error_code = (exit_qualification & EPT_VIOLATION_ACC_WRITE)
+ 		      ? PFERR_WRITE_MASK : 0;
+ 	/* Is it a fetch fault? */
+ 	error_code |= (exit_qualification & EPT_VIOLATION_ACC_INSTR)
+ 		      ? PFERR_FETCH_MASK : 0;
+-	/* ept page table entry is present? */
+-	error_code |= (exit_qualification & EPT_VIOLATION_PROT_MASK)
++	/* ept page table entry is present?  */
++	error_code |= (exit_qualification &
++		       (EPT_VIOLATION_PROT_MASK & ~EPT_VIOLATION_PROT_USER_EXEC))
+ 		      ? PFERR_PRESENT_MASK : 0;
+ 
+-	if (exit_qualification & EPT_VIOLATION_GVA_IS_VALID)
+-		error_code |= (exit_qualification & EPT_VIOLATION_GVA_TRANSLATED) ?
+-			      PFERR_GUEST_FINAL_MASK : PFERR_GUEST_PAGE_MASK;
++	if (mmu_has_mbec(vcpu->arch.mmu))
++		error_code |= (exit_qualification & EPT_VIOLATION_PROT_USER_EXEC)
++			      ? PFERR_PRESENT_MASK : 0;
++
++	if (exit_qualification & EPT_VIOLATION_GVA_IS_VALID) {
++		if (exit_qualification & EPT_VIOLATION_GVA_TRANSLATED) {
++			error_code |= PFERR_GUEST_FINAL_MASK;
++			if (exit_qualification & EPT_VIOLATION_GVA_USER)
++				error_code |= PFERR_USER_MASK;
++		} else {
++			error_code |= PFERR_GUEST_PAGE_MASK;
++		}
++	}
+ 
+ 	if (vt_is_tdx_private_gpa(vcpu->kvm, gpa))
+ 		error_code |= PFERR_PRIVATE_ACCESS;
+diff --color -ruN -x '*.orig' a/arch/x86/kvm/vmx/hyperv_evmcs.h b/arch/x86/kvm/vmx/hyperv_evmcs.h
+--- a/arch/x86/kvm/vmx/hyperv_evmcs.h
++++ b/arch/x86/kvm/vmx/hyperv_evmcs.h
+@@ -87,6 +87,7 @@
+ 	 SECONDARY_EXEC_PT_CONCEAL_VMX |				\
+ 	 SECONDARY_EXEC_BUS_LOCK_DETECTION |				\
+ 	 SECONDARY_EXEC_NOTIFY_VM_EXITING |				\
++	 SECONDARY_EXEC_MODE_BASED_EPT_EXEC |				\
+ 	 SECONDARY_EXEC_ENCLS_EXITING)
+ 
+ #define EVMCS1_SUPPORTED_3RDEXEC (0ULL)
+diff --color -ruN -x '*.orig' a/arch/x86/kvm/vmx/main.c b/arch/x86/kvm/vmx/main.c
+--- a/arch/x86/kvm/vmx/main.c
++++ b/arch/x86/kvm/vmx/main.c
+@@ -750,6 +750,14 @@
+ 	return vmx_set_identity_map_addr(kvm, ident_addr);
+ }
+ 
++static bool vt_tdp_has_smep(struct kvm *kvm)
++{
++	if (is_td(kvm))
++		return false;
++
++	return vmx_tdp_has_smep(kvm);
++}
++
+ static u64 vt_get_l2_tsc_offset(struct kvm_vcpu *vcpu)
+ {
+ 	/* TDX doesn't support L2 guest at the moment. */
+@@ -961,6 +969,7 @@
+ 	.set_tss_addr = vt_op(set_tss_addr),
+ 	.set_identity_map_addr = vt_op(set_identity_map_addr),
+ 	.get_mt_mask = vmx_get_mt_mask,
++	.tdp_has_smep = vt_op(tdp_has_smep),
+ 
+ 	.get_exit_info = vt_op(get_exit_info),
+ 	.get_entry_info = vt_op(get_entry_info),
+diff --color -ruN -x '*.orig' a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
+--- a/arch/x86/kvm/vmx/nested.c
++++ b/arch/x86/kvm/vmx/nested.c
+@@ -451,10 +451,14 @@
+ 			vm_exit_reason = EXIT_REASON_EPT_MISCONFIG;
+ 			exit_qualification = 0;
+ 		} else {
++			u64 mask = EPT_VIOLATION_GVA_IS_VALID |
++				EPT_VIOLATION_GVA_TRANSLATED;
++			if (vmx->nested.msrs.ept_caps & VMX_EPT_ADVANCED_VMEXIT_INFO_BIT)
++				mask |= EPT_VIOLATION_GVA_USER |
++					       EPT_VIOLATION_GVA_WRITABLE |
++					       EPT_VIOLATION_GVA_NX;
+ 			exit_qualification = fault->exit_qualification;
+-			exit_qualification |= vmx_get_exit_qual(vcpu) &
+-					      (EPT_VIOLATION_GVA_IS_VALID |
+-					       EPT_VIOLATION_GVA_TRANSLATED);
++			exit_qualification |= vmx_get_exit_qual(vcpu) & mask;
+ 			vm_exit_reason = EXIT_REASON_EPT_VIOLATION;
+ 		}
+ 
+@@ -473,6 +477,13 @@
+ 	vmcs12->guest_physical_address = fault->address;
+ }
+ 
++static inline bool nested_ept_mbec_enabled(struct kvm_vcpu *vcpu)
++{
++	struct vmcs12 *vmcs12 = get_vmcs12(vcpu);
++
++	return nested_cpu_has2(vmcs12, SECONDARY_EXEC_MODE_BASED_EPT_EXEC);
++}
++
+ static void nested_ept_new_eptp(struct kvm_vcpu *vcpu)
+ {
+ 	struct vcpu_vmx *vmx = to_vmx(vcpu);
+@@ -481,6 +492,7 @@
+ 
+ 	kvm_init_shadow_ept_mmu(vcpu, execonly, ept_lpage_level,
+ 				nested_ept_ad_enabled(vcpu),
++				nested_ept_mbec_enabled(vcpu),
+ 				nested_ept_get_eptp(vcpu));
+ }
+ 
+@@ -2486,6 +2498,7 @@
+ 				  SECONDARY_EXEC_VIRTUAL_INTR_DELIVERY |
+ 				  SECONDARY_EXEC_APIC_REGISTER_VIRT |
+ 				  SECONDARY_EXEC_ENABLE_VMFUNC |
++				  SECONDARY_EXEC_MODE_BASED_EPT_EXEC |
+ 				  SECONDARY_EXEC_DESC);
+ 
+ 		if (nested_cpu_has(vmcs12,
+@@ -7253,7 +7266,8 @@
+ 			VMX_EPT_PAGE_WALK_5_BIT |
+ 			VMX_EPTP_WB_BIT |
+ 			VMX_EPT_INVEPT_BIT |
+-			VMX_EPT_EXECUTE_ONLY_BIT;
++			VMX_EPT_EXECUTE_ONLY_BIT |
++			VMX_EPT_ADVANCED_VMEXIT_INFO_BIT;
+ 
+ 		msrs->ept_caps &= ept_caps;
+ 		msrs->ept_caps |= VMX_EPT_EXTENT_GLOBAL_BIT |
+@@ -7265,6 +7279,9 @@
+ 			msrs->ept_caps |= VMX_EPT_AD_BIT;
+ 		}
+ 
++		if (enable_mbec)
++			msrs->secondary_ctls_high |=
++				SECONDARY_EXEC_MODE_BASED_EPT_EXEC;
+ 		/*
+ 		 * Advertise EPTP switching irrespective of hardware support,
+ 		 * KVM emulates it in software so long as VMFUNC is supported.
+@@ -7452,8 +7469,29 @@
+ 	return 0;
+ }
+ 
++static gpa_t vmx_translate_nested_gpa(struct kvm_vcpu *vcpu, gpa_t gpa,
++				      u64 access,
++				      struct x86_exception *exception,
++				      u64 pte_access)
++{
++	struct kvm_mmu *mmu = vcpu->arch.mmu;
++
++	BUG_ON(!mmu_is_nested(vcpu));
++
++	/*
++	 * MBEC differentiates based on the effective U/S bit of
++	 * the guest page tables; not the processor CPL.
++	 */
++	access &= ~PFERR_USER_MASK;
++	if ((pte_access & ACC_USER_MASK) && (access & PFERR_GUEST_FINAL_MASK))
++		access |= PFERR_USER_MASK;
++
++	return mmu->gva_to_gpa(vcpu, mmu, gpa, access, exception);
++}
++
+ struct kvm_x86_nested_ops vmx_nested_ops = {
+ 	.leave_nested = vmx_leave_nested,
++	.translate_nested_gpa = vmx_translate_nested_gpa,
+ 	.is_exception_vmexit = nested_vmx_is_exception_vmexit,
+ 	.check_events = vmx_check_nested_events,
+ 	.has_events = vmx_has_nested_events,
+diff --color -ruN -x '*.orig' a/arch/x86/kvm/vmx/tdx.c b/arch/x86/kvm/vmx/tdx.c
+--- a/arch/x86/kvm/vmx/tdx.c
++++ b/arch/x86/kvm/vmx/tdx.c
+@@ -1855,7 +1855,7 @@
+ 	if (eeq_type != TDX_EXT_EXIT_QUAL_TYPE_PENDING_EPT_VIOLATION)
+ 		return false;
+ 
+-	return !(eq & EPT_VIOLATION_PROT_MASK) && !(eq & EPT_VIOLATION_EXEC_FOR_RING3_LIN);
++	return !(eq & EPT_VIOLATION_PROT_MASK);
+ }
+ 
+ static int tdx_handle_ept_violation(struct kvm_vcpu *vcpu)
+diff --color -ruN -x '*.orig' a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
+--- a/arch/x86/kvm/vmx/vmx.c
++++ b/arch/x86/kvm/vmx/vmx.c
+@@ -114,6 +114,9 @@
+ static bool __read_mostly fasteoi = 1;
+ module_param(fasteoi, bool, 0444);
+ 
++bool __read_mostly enable_mbec = 1;
++module_param_named(mbec, enable_mbec, bool, 0444);
++
+ module_param(enable_apicv, bool, 0444);
+ module_param(enable_ipiv, bool, 0444);
+ 
+@@ -2828,6 +2831,7 @@
+ 			return -EIO;
+ 
+ 		vmx_cap->ept = 0;
++		_cpu_based_2nd_exec_control &= ~SECONDARY_EXEC_MODE_BASED_EPT_EXEC;
+ 		_cpu_based_2nd_exec_control &= ~SECONDARY_EXEC_EPT_VIOLATION_VE;
+ 	}
+ 	if (!(_cpu_based_2nd_exec_control & SECONDARY_EXEC_ENABLE_VPID) &&
+@@ -2841,6 +2845,16 @@
+ 		vmx_cap->vpid = 0;
+ 	}
+ 
++	/*
++	 * Virtualizing MBEC requires advanced vmexit information in order to
++	 * distinguish supervisor and user accesses.  For simplicity and clarity
++	 * disable MBEC entirely if advanced vmexit information is not available,
++	 * this way mbec=1 in the kvm_intel module parameters implies availability
++	 * to nested guests as well.
++	 */
++	if (!(vmx_cap->ept & VMX_EPT_ADVANCED_VMEXIT_INFO_BIT))
++		_cpu_based_2nd_exec_control &= ~SECONDARY_EXEC_MODE_BASED_EPT_EXEC;
++
+ 	if (!cpu_has_sgx())
+ 		_cpu_based_2nd_exec_control &= ~SECONDARY_EXEC_ENCLS_EXITING;
+ 
+@@ -4862,6 +4876,9 @@
+ 	 */
+ 	exec_control &= ~SECONDARY_EXEC_ENABLE_VMFUNC;
+ 
++	if (!enable_mbec)
++		exec_control &= ~SECONDARY_EXEC_MODE_BASED_EPT_EXEC;
++
+ 	/* SECONDARY_EXEC_DESC is enabled/disabled on writes to CR4.UMIP,
+ 	 * in vmx_set_cr4.  */
+ 	exec_control &= ~SECONDARY_EXEC_DESC;
+@@ -7935,6 +7952,11 @@
+ 	return (MTRR_TYPE_WRBACK << VMX_EPT_MT_EPTE_SHIFT);
+ }
+ 
++bool vmx_tdp_has_smep(struct kvm *kvm)
++{
++	return enable_mbec;
++}
++
+ static void vmcs_set_secondary_exec_control(struct vcpu_vmx *vmx, u32 new_ctl)
+ {
+ 	/*
+@@ -8736,6 +8758,8 @@
+ 
+ 	if (!cpu_has_vmx_ept_ad_bits() || !enable_ept)
+ 		enable_ept_ad_bits = 0;
++	if (!cpu_has_ept_mbec() || !enable_ept)
++		enable_mbec = 0;
+ 
+ 	if (!cpu_has_vmx_unrestricted_guest() || !enable_ept)
+ 		enable_unrestricted_guest = 0;
+@@ -8797,8 +8821,7 @@
+ 	set_bit(0, vmx_vpid_bitmap); /* 0 is reserved for host */
+ 
+ 	if (enable_ept)
+-		kvm_mmu_set_ept_masks(enable_ept_ad_bits,
+-				      cpu_has_vmx_ept_execute_only());
++		kvm_mmu_set_ept_masks(enable_ept_ad_bits);
+ 	else
+ 		vt_x86_ops.get_mt_mask = NULL;
+ 
+diff --color -ruN -x '*.orig' a/arch/x86/kvm/vmx/vmx.h b/arch/x86/kvm/vmx/vmx.h
+--- a/arch/x86/kvm/vmx/vmx.h
++++ b/arch/x86/kvm/vmx/vmx.h
+@@ -567,6 +567,7 @@
+ 	 SECONDARY_EXEC_ENABLE_VMFUNC |					\
+ 	 SECONDARY_EXEC_BUS_LOCK_DETECTION |				\
+ 	 SECONDARY_EXEC_NOTIFY_VM_EXITING |				\
++	 SECONDARY_EXEC_MODE_BASED_EPT_EXEC |				\
+ 	 SECONDARY_EXEC_ENCLS_EXITING |					\
+ 	 SECONDARY_EXEC_EPT_VIOLATION_VE)
+ 
+diff --color -ruN -x '*.orig' a/arch/x86/kvm/vmx/x86_ops.h b/arch/x86/kvm/vmx/x86_ops.h
+--- a/arch/x86/kvm/vmx/x86_ops.h
++++ b/arch/x86/kvm/vmx/x86_ops.h
+@@ -103,6 +103,7 @@
+ int vmx_set_tss_addr(struct kvm *kvm, unsigned int addr);
+ int vmx_set_identity_map_addr(struct kvm *kvm, u64 ident_addr);
+ u8 vmx_get_mt_mask(struct kvm_vcpu *vcpu, gfn_t gfn, bool is_mmio);
++bool vmx_tdp_has_smep(struct kvm *kvm);
+ 
+ void vmx_get_exit_info(struct kvm_vcpu *vcpu, u32 *reason,
+ 		       u64 *info1, u64 *info2, u32 *intr_info, u32 *error_code);
+diff --color -ruN -x '*.orig' a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -7431,21 +7431,6 @@
+ 	kvm_x86_call(get_segment)(vcpu, var, seg);
+ }
+ 
+-gpa_t translate_nested_gpa(struct kvm_vcpu *vcpu, gpa_t gpa, u64 access,
+-			   struct x86_exception *exception)
+-{
+-	struct kvm_mmu *mmu = vcpu->arch.mmu;
+-	gpa_t t_gpa;
+-
+-	BUG_ON(!mmu_is_nested(vcpu));
+-
+-	/* NPT walks are always user-walks */
+-	access |= PFERR_USER_MASK;
+-	t_gpa  = mmu->gva_to_gpa(vcpu, mmu, gpa, access, exception);
+-
+-	return t_gpa;
+-}
+-
+ gpa_t kvm_mmu_gva_to_gpa_read(struct kvm_vcpu *vcpu, gva_t gva,
+ 			      struct x86_exception *exception)
+ {

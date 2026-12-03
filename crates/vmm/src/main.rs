@@ -3957,6 +3957,9 @@ fn run_on_hardware(
                 if let Err(e) = vcpu.enable_vmx() {
                     eprintln!("beemu: could not enable VMX on processor {id}: {e}");
                 }
+                if let Err(e) = vcpu.hide_nested_apicv() {
+                    eprintln!("beemu: could not narrow VMX on processor {id}: {e}");
+                }
             }
             // Firmware programs the memory types on every processor before
             // any loader runs; see `firmware::mtrrs`.

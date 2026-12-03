@@ -1018,6 +1018,45 @@ impl Vcpu {
         self.set_msrs(&[(IA32_FEATURE_CONTROL, LOCKED_VMX_OUTSIDE_SMX)])
     }
 
+    /// Read one register the kernel keeps itself.
+    pub fn get_msr(&self, index: u32) -> io::Result<u64> {
+        let mut buf = [0u8; 8 + 16];
+        buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+        buf[8..12].copy_from_slice(&index.to_le_bytes());
+        // SAFETY: the request reads the header and fills the one entry.
+        let read = unsafe { ioctl(self.fd.as_raw_fd(), KVM_GET_MSRS, buf.as_mut_ptr() as u64)? };
+        if read != 1 {
+            return Err(io::Error::other(format!("the kernel has no MSR {index:#x}")));
+        }
+        Ok(u64::from_le_bytes(buf[16..24].try_into().unwrap()))
+    }
+
+    /// Stop offering a nested hypervisor APIC virtualization: APIC-register
+    /// virtualization, virtual-interrupt delivery, and the posted interrupts
+    /// that need them. The kernel takes a narrowed capability register from
+    /// userspace, never a widened one.
+    ///
+    /// With nested MBEC offered, Windows' hypervisor turns APIC
+    /// virtualization on for the root partition, and the kernel's nested
+    /// APICv then wedges a processor: Windows stopped with
+    /// DPC_WATCHDOG_VIOLATION a few minutes after logon. Proxmox reported the
+    /// same freezes with MBEC and VBS on 7.2, and the same cure. MBEC itself
+    /// is the large win and stays.
+    pub fn hide_nested_apicv(&self) -> io::Result<()> {
+        const PROCBASED_CTLS2: u32 = 0x48B;
+        const TRUE_PINBASED_CTLS: u32 = 0x48D;
+        // Allowed-1 settings are the high half.
+        const APIC_REGISTER_VIRT: u64 = 1 << (32 + 8);
+        const VIRTUAL_INTR_DELIVERY: u64 = 1 << (32 + 9);
+        const POSTED_INTERRUPTS: u64 = 1 << (32 + 7);
+        let secondary = self.get_msr(PROCBASED_CTLS2)?;
+        let pin = self.get_msr(TRUE_PINBASED_CTLS)?;
+        self.set_msrs(&[
+            (PROCBASED_CTLS2, secondary & !(APIC_REGISTER_VIRT | VIRTUAL_INTR_DELIVERY)),
+            (TRUE_PINBASED_CTLS, pin & !POSTED_INTERRUPTS),
+        ])
+    }
+
     /// Write registers the kernel keeps itself, as `(index, value)` pairs.
     /// Fails unless the kernel took every one: it stops at the first it
     /// refuses and reports how many it got through.
