@@ -36,19 +36,191 @@ its own comment in the code:
 - L1's MSR bitmap is mapped through the lockless page lookup.
 - lab_debugctl_raw (on): DEBUGCTL.BTF reaches the processor; a DEBUGCTL
   that L1 chose for L2 no longer fails the VM entry; KVM's LBR event is
-  created when L1 switches recording on through vmcs12.
-- lab_aperfmperf (on): MPERF and APERF are answered here from the
-  timestamp counter, as beemu answered them from userspace 26,000 times a
-  second.
+  created when L1 switches recording on through vmcs12; and where KVM has
+  no LBR virtualization (the mediated PMU), the records are the
+  processor's, saved and restored with the vCPU.
+- lab_aperfmperf (on): MPERF and APERF are answered here, as beemu
+  answered them from userspace 26,000 times a second: the processor's own,
+  carried across a move to another CPU.
 
 IBPB, the debug registers and the bitmap are the general round trip: an
 exit that still goes to L1 went from 38,000 to 21,000 cycles.
 
-Not here: enable_mediated_pmu. It makes the guest's counters exact and
-RDPMC native (36 cycles for 3,000), but this kernel swaps the whole PMU on
-every exit, about 4,000 cycles each, which put CPUID back at 7,100; it
-also switches KVM's LBR support off. It wants a lazy switch first.
+And one change to KVM proper, in pmu.c:
 
+- lab_lazy_pmu (on): the mediated PMU (enable_mediated_pmu=1, which
+  build.sh sets, with the NMI watchdog it cannot coexist with) stays loaded
+  from one entry to the next. As merged it is swapped around every entry,
+  4,000 cycles each way round: CPUID 3,100 -> 7,100. Kept loaded, the
+  guest has the processor's counters for nothing: RDPMC 36 cycles for
+  3,000, reference cycles over TSC 0.98 for 0.57 to 0.82, core cycles over
+  APERF 0.97, and RDPMC no longer costs MWAIT its monitor.
+
+diff --color -ruN a/arch/x86/kvm/pmu.c b/arch/x86/kvm/pmu.c
+--- a/arch/x86/kvm/pmu.c	2026-12-03 10:09:04.000000000 +0100
++++ b/arch/x86/kvm/pmu.c	2026-12-03 15:04:57.708339681 +0100
+@@ -638,6 +638,8 @@
+ 	struct kvm_pmc *pmc;
+ 	int bit;
+ 
++	kvm_lab_pmu_sync(vcpu);
++
+ 	bitmap_copy(bitmap, pmu->reprogram_pmi, X86_PMC_IDX_MAX);
+ 
+ 	/*
+@@ -730,6 +732,8 @@
+ 	if (!pmu->version)
+ 		return 1;
+ 
++	kvm_lab_pmu_sync(vcpu);
++
+ 	if (is_vmware_backdoor_pmc(idx))
+ 		return kvm_pmu_rdpmc_vmware(vcpu, idx, data);
+ 
+@@ -788,6 +792,8 @@
+ 
+ void kvm_pmu_deliver_pmi(struct kvm_vcpu *vcpu)
+ {
++	kvm_lab_pmu_sync(vcpu);
++
+ 	if (lapic_in_kernel(vcpu)) {
+ 		kvm_pmu_call(deliver_pmi)(vcpu);
+ 		kvm_apic_local_deliver(vcpu->arch.apic, APIC_LVTPC);
+@@ -814,6 +820,8 @@
+ 	struct kvm_pmu *pmu = vcpu_to_pmu(vcpu);
+ 	u32 msr = msr_info->index;
+ 
++	kvm_lab_pmu_sync(vcpu);
++
+ 	switch (msr) {
+ 	case MSR_CORE_PERF_GLOBAL_STATUS:
+ 	case MSR_AMD64_PERF_CNTR_GLOBAL_STATUS:
+@@ -842,6 +850,8 @@
+ 	u64 data = msr_info->data;
+ 	u64 diff;
+ 
++	kvm_lab_pmu_sync(vcpu);
++
+ 	/*
+ 	 * Note, AMD ignores writes to reserved bits and read-only PMU MSRs,
+ 	 * whereas Intel generates #GP on attempts to write reserved/RO MSRs.
+@@ -910,6 +920,8 @@
+ 	struct kvm_pmc *pmc;
+ 	int i;
+ 
++	kvm_lab_pmu_sync(vcpu);
++
+ 	pmu->need_cleanup = false;
+ 
+ 	bitmap_zero(pmu->reprogram_pmi, X86_PMC_IDX_MAX);
+@@ -940,6 +952,8 @@
+ {
+ 	struct kvm_pmu *pmu = vcpu_to_pmu(vcpu);
+ 
++	kvm_lab_pmu_sync(vcpu);
++
+ 	if (KVM_BUG_ON(!kvm_can_set_cpuid_and_feature_msrs(vcpu), vcpu->kvm))
+ 		return;
+ 
+@@ -1110,6 +1124,9 @@
+ 			     (unsigned long *)&pmu->global_ctrl, X86_PMC_IDX_MAX))
+ 		return;
+ 
++	/* beemu: a counter is about to be incremented by hand. */
++	kvm_lab_pmu_sync(vcpu);
++
+ 	idx = srcu_read_lock(&vcpu->kvm->srcu);
+ 	kvm_for_each_pmc(pmu, pmc, i, bitmap) {
+ 		if (!pmc_is_event_allowed(pmc) || !cpl_is_matched(pmc))
+@@ -1316,6 +1333,45 @@
+ 	}
+ }
+ 
++/*
++ * beemu: keep the guest's PMU loaded from one VM entry to the next.
++ *
++ * As merged, the mediated PMU is swapped whole around every entry: perf's
++ * events out, the guest's selectors and counters in, and back again after
++ * the exit. That is some 4,000 cycles on every exit, whether or not the
++ * guest has a counter running: a nested CPUID that cost 3,100 cycles cost
++ * 7,100. The guest's PMU is only wrong to have loaded when something else
++ * wants the hardware or the state:
++ *
++ *  - another task on this CPU: kvm_arch_vcpu_put() puts it;
++ *  - KVM reading or changing the guest's PMU state, which lives in the
++ *    hardware while loaded: every such path calls kvm_lab_pmu_sync() first.
++ *
++ * In between, in the host, nothing counts: VM exit clears
++ * PERF_GLOBAL_CTRL, and perf does not schedule its own events onto a PMU
++ * while a guest's context is loaded. What is lost is the host's own
++ * profiling of KVM's exit handling on this CPU, and lab_lazy_pmu=0 gives
++ * that back.
++ */
++static bool __read_mostly lab_lazy_pmu = true;
++module_param(lab_lazy_pmu, bool, 0644);
++
++/* The vCPU whose mediated PMU is in this CPU's hardware, if any. */
++static DEFINE_PER_CPU(struct kvm_vcpu *, lab_pmu_owner);
++
++static void __kvm_mediated_pmu_put(struct kvm_vcpu *vcpu);
++
++void kvm_lab_pmu_sync(struct kvm_vcpu *vcpu)
++{
++	unsigned long flags;
++
++	local_irq_save(flags);
++	if (__this_cpu_read(lab_pmu_owner) == vcpu)
++		__kvm_mediated_pmu_put(vcpu);
++	local_irq_restore(flags);
++}
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_lab_pmu_sync);
++
+ void kvm_mediated_pmu_load(struct kvm_vcpu *vcpu)
+ {
+ 	if (!kvm_vcpu_has_mediated_pmu(vcpu) ||
+@@ -1324,6 +1380,11 @@
+ 
+ 	lockdep_assert_irqs_disabled();
+ 
++	/* Still loaded from the last entry. */
++	if (__this_cpu_read(lab_pmu_owner) == vcpu)
++		return;
++	__this_cpu_write(lab_pmu_owner, vcpu);
++
+ 	perf_load_guest_context();
+ 
+ 	/*
+@@ -1379,6 +1440,18 @@
+ 
+ void kvm_mediated_pmu_put(struct kvm_vcpu *vcpu)
+ {
++	/* beemu: after an exit; left loaded for the next entry. */
++	if (lab_lazy_pmu)
++		return;
++
++	if (__this_cpu_read(lab_pmu_owner) == vcpu)
++		__kvm_mediated_pmu_put(vcpu);
++}
++
++static void __kvm_mediated_pmu_put(struct kvm_vcpu *vcpu)
++{
++	__this_cpu_write(lab_pmu_owner, NULL);
++
+ 	if (!kvm_vcpu_has_mediated_pmu(vcpu) ||
+ 	    KVM_BUG_ON(!lapic_in_kernel(vcpu), vcpu->kvm))
+ 		return;
+diff --color -ruN a/arch/x86/kvm/pmu.h b/arch/x86/kvm/pmu.h
+--- a/arch/x86/kvm/pmu.h	2026-04-12 22:48:06.000000000 +0200
++++ b/arch/x86/kvm/pmu.h	2026-12-03 15:05:06.999406107 +0100
+@@ -260,6 +260,8 @@
+ void kvm_pmu_branch_retired(struct kvm_vcpu *vcpu);
+ void kvm_mediated_pmu_load(struct kvm_vcpu *vcpu);
+ void kvm_mediated_pmu_put(struct kvm_vcpu *vcpu);
++/* beemu: put the guest's lazily loaded PMU back before touching its state. */
++void kvm_lab_pmu_sync(struct kvm_vcpu *vcpu);
+ 
+ bool is_vmware_backdoor_pmc(u32 pmc_idx);
+ bool kvm_need_perf_global_ctrl_intercept(struct kvm_vcpu *vcpu);
 diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
 --- a/arch/x86/kvm/vmx/nested.c	2026-12-03 10:09:04.000000000 +0100
 +++ b/arch/x86/kvm/vmx/nested.c	2026-12-03 14:27:12.585411686 +0100
@@ -569,8 +741,8 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.h b/arch/x86/kvm/vmx/nested.h
  #endif /* __KVM_X86_VMX_NESTED_H */
 diff --color -ruN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
 --- a/arch/x86/kvm/vmx/vmx.c	2026-12-03 10:09:04.000000000 +0100
-+++ b/arch/x86/kvm/vmx/vmx.c	2026-12-03 14:03:31.364291685 +0100
-@@ -130,6 +130,27 @@
++++ b/arch/x86/kvm/vmx/vmx.c	2026-12-03 15:37:16.163508929 +0100
+@@ -130,6 +130,216 @@
  static bool __read_mostly lab_db_passthrough = true;
  module_param(lab_db_passthrough, bool, 0444);
  
@@ -584,52 +756,262 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
 + * With #DB delivered natively (lab_db_passthrough) the bit can simply go
 + * into the guest's DEBUGCTL in the VMCS, and the processor does the rest.
 + *
-+ * The last-branch records need nothing new here: KVM's own virtualization
++ * The last-branch records come one of two ways. KVM's own virtualization
 + * of them works once userspace stops intercepting the registers, and
-+ * prepare_vmcs02() is taught to start it for L2 as a write by L1 does.
++ * prepare_vmcs02() is taught to start it for L2 as a write by L1 does. With
++ * the mediated PMU that one is off, and lab_lbr_*() below serves them.
 + */
 +static bool __read_mostly lab_debugctl_raw = true;
 +module_param(lab_debugctl_raw, bool, 0444);
 +
-+/* beemu: answer MPERF and APERF here; see vmx_get_msr(). */
++/* beemu: answer MPERF and APERF here; see lab_aperfmperf_read(). */
 +static bool __read_mostly lab_aperfmperf = true;
 +module_param(lab_aperfmperf, bool, 0444);
++
++/*
++ * beemu: the processor's own MPERF and APERF, made to carry on across a
++ * move to another CPU. beemu answered both from the timestamp counter,
++ * which keeps Windows' clock-speed arithmetic sane but fixes their ratio at
++ * one: with the guest's cycle counters real (mediated PMU), core cycles
++ * over APERF read 1.30, the turbo ratio, where a processor reads 1. Each
++ * CPU has its own pair, counting since it was reset, so the last values
++ * seen on the CPU the vCPU left become an offset on the one it is on now;
++ * both are sampled together, so the ratio stays the hardware's.
++ */
++static u64 lab_aperfmperf_read(struct kvm_vcpu *vcpu, u32 msr)
++{
++	struct vcpu_vmx *vmx = to_vmx(vcpu);
++	u64 m, a, val;
++	int cpu;
++
++	cpu = get_cpu();
++	rdmsrq(MSR_IA32_MPERF, m);
++	rdmsrq(MSR_IA32_APERF, a);
++	if (cpu != vmx->lab_ap_cpu) {
++		vmx->lab_mperf_off += vmx->lab_mperf_last - m;
++		vmx->lab_aperf_off += vmx->lab_aperf_last - a;
++		vmx->lab_ap_cpu = cpu;
++	}
++	vmx->lab_mperf_last = m;
++	vmx->lab_aperf_last = a;
++	val = msr == MSR_IA32_MPERF ? m + vmx->lab_mperf_off
++				    : a + vmx->lab_aperf_off;
++	put_cpu();
++	return val;
++}
++
++/*
++ * beemu: last-branch records for a vCPU without KVM's own virtualization
++ * of them, which the mediated PMU switches off: that one rides on a perf
++ * event, and perf gives the PMU to the guest whole.
++ *
++ * DEBUGCTL.LBR goes into the guest's DEBUGCTL in the VMCS and the
++ * processor records. The record registers are not passed through: a guest
++ * access exits, and is answered from the hardware registers while the
++ * records are live there, or from the vCPU's copy. They become live when
++ * the guest sets DEBUGCTL.LBR; they are saved when the vCPU is put and
++ * restored when it is loaded; and they go back to being a copy once the
++ * vCPU is put with LBR clear and unused since the last put. Recording only
++ * happens in the guest (a VM exit clears DEBUGCTL, and the host's has no
++ * LBR), so the host's branches are never in them.
++ *
++ * Without this, under the mediated PMU, the registers past the sixteenth
++ * faulted, and Windows' hypervisor, which touches all thirty-two when its
++ * guest turns recording on, stopped with HYPERVISOR_ERROR.
++ *
++ * Not for a host that profiles with LBR itself (perf record -b): the two
++ * would write over each other.
++ */
++static struct x86_pmu_lbr lab_lbr_hw __ro_after_init;
++
++static bool lab_lbr_on(struct kvm_vcpu *vcpu)
++{
++	return lab_lbr_hw.nr && !intel_pmu_lbr_is_enabled(vcpu);
++}
++
++/*
++ * On parts whose TSX is disabled the FROM registers read back with bits
++ * 62:61 clear and fault unless they are written as copies of the sign.
++ */
++static void lab_lbr_write_from(u32 msr, u64 val)
++{
++	if (wrmsrq_safe(msr, val))
++		wrmsrq_safe(msr, val | ((val & (BIT_ULL(60) | BIT_ULL(59))) << 2));
++}
++
++static void lab_lbr_save(struct lab_lbr *l)
++{
++	unsigned int i;
++
++	rdmsrq_safe(MSR_LBR_SELECT, &l->select);
++	rdmsrq_safe(MSR_LBR_TOS, &l->tos);
++	for (i = 0; i < lab_lbr_hw.nr; i++) {
++		rdmsrq_safe(lab_lbr_hw.from + i, &l->from[i]);
++		rdmsrq_safe(lab_lbr_hw.to + i, &l->to[i]);
++		if (lab_lbr_hw.info)
++			rdmsrq_safe(lab_lbr_hw.info + i, &l->info[i]);
++	}
++}
++
++static void lab_lbr_restore(struct lab_lbr *l)
++{
++	unsigned int i;
++
++	wrmsrq_safe(MSR_LBR_SELECT, l->select);
++	wrmsrq_safe(MSR_LBR_TOS, l->tos);
++	for (i = 0; i < lab_lbr_hw.nr; i++) {
++		lab_lbr_write_from(lab_lbr_hw.from + i, l->from[i]);
++		wrmsrq_safe(lab_lbr_hw.to + i, l->to[i]);
++		if (lab_lbr_hw.info)
++			wrmsrq_safe(lab_lbr_hw.info + i, l->info[i]);
++	}
++}
++
++/* The guest's DEBUGCTL has LBR set: its records belong in the registers. */
++void lab_lbr_activate(struct kvm_vcpu *vcpu)
++{
++	struct lab_lbr *l = &to_vmx(vcpu)->lab_lbr;
++
++	if (!lab_lbr_on(vcpu))
++		return;
++
++	l->used = true;
++	if (l->live)
++		return;
++
++	preempt_disable();
++	lab_lbr_restore(l);
++	l->live = true;
++	preempt_enable();
++}
++
++/* The vCPU is leaving this processor; someone else may use the registers. */
++static void lab_lbr_put(struct kvm_vcpu *vcpu)
++{
++	struct lab_lbr *l = &to_vmx(vcpu)->lab_lbr;
++
++	if (!l->live)
++		return;
++
++	lab_lbr_save(l);
++	if (!l->used && !(vmcs_read64(GUEST_IA32_DEBUGCTL) & DEBUGCTLMSR_LBR))
++		l->live = false;
++	l->used = false;
++}
++
++static void lab_lbr_load(struct kvm_vcpu *vcpu)
++{
++	struct lab_lbr *l = &to_vmx(vcpu)->lab_lbr;
++
++	if (l->live)
++		lab_lbr_restore(l);
++}
++
++/*
++ * A guest access to one of the record registers. Returns -ENOENT if the
++ * register is not one of them, 0 on success, 1 for a write the processor
++ * refused.
++ */
++static int lab_lbr_msr(struct kvm_vcpu *vcpu, u32 msr, u64 *data, bool write)
++{
++	struct lab_lbr *l = &to_vmx(vcpu)->lab_lbr;
++	unsigned int nr = lab_lbr_hw.nr;
++	bool from = false;
++	u64 *slot;
++	int r = 0;
++
++	if (!lab_lbr_on(vcpu))
++		return -ENOENT;
++
++	if (msr == MSR_LBR_SELECT) {
++		slot = &l->select;
++	} else if (msr == MSR_LBR_TOS) {
++		slot = &l->tos;
++	} else if (msr >= lab_lbr_hw.from && msr < lab_lbr_hw.from + nr) {
++		slot = &l->from[msr - lab_lbr_hw.from];
++		from = true;
++	} else if (msr >= lab_lbr_hw.to && msr < lab_lbr_hw.to + nr) {
++		slot = &l->to[msr - lab_lbr_hw.to];
++	} else if (lab_lbr_hw.info && msr >= lab_lbr_hw.info &&
++		   msr < lab_lbr_hw.info + nr) {
++		slot = &l->info[msr - lab_lbr_hw.info];
++	} else {
++		return -ENOENT;
++	}
++
++	preempt_disable();
++	if (!l->live) {
++		if (write)
++			*slot = *data;
++		else
++			*data = *slot;
++	} else if (!write) {
++		r = rdmsrq_safe(msr, data) ? 1 : 0;
++	} else if (from) {
++		lab_lbr_write_from(msr, *data);
++	} else {
++		r = wrmsrq_safe(msr, *data) ? 1 : 0;
++	}
++	preempt_enable();
++	return r;
++}
 +
  module_param(enable_apicv, bool, 0444);
  module_param(enable_ipiv, bool, 0444);
  
-@@ -2316,6 +2337,19 @@
+@@ -1621,10 +1831,14 @@
+ 	vmx_vcpu_load_vmcs(vcpu, cpu);
+ 
+ 	vmx_vcpu_pi_load(vcpu, cpu);
++
++	lab_lbr_load(vcpu);
+ }
+ 
+ void vmx_vcpu_put(struct kvm_vcpu *vcpu)
+ {
++	lab_lbr_put(vcpu);
++
+ 	vmx_vcpu_pi_put(vcpu);
+ 
+ 	vmx_prepare_switch_to_host(to_vmx(vcpu));
+@@ -2316,7 +2530,22 @@
  	case MSR_IA32_DEBUGCTLMSR:
  		msr_info->data = vmx_guest_debugctl_read();
  		break;
 +	case MSR_IA32_MPERF:
 +	case MSR_IA32_APERF:
 +		/*
-+		 * beemu: both from the timestamp counter, so they advance and
-+		 * their ratio is one, the rated speed. beemu answered them so
-+		 * itself; Windows' hypervisor reads each some 13,000 times a
-+		 * second, and that was 26,000 exits a second to userspace for
-+		 * one instruction's worth of answer.
++		 * beemu: answered here. beemu answered them itself, from the
++		 * timestamp counter; Windows' hypervisor reads each some
++		 * 13,000 times a second, and that was 26,000 exits a second to
++		 * userspace for two register reads.
 +		 */
 +		if (!lab_aperfmperf)
 +			goto find_uret_msr;
-+		msr_info->data = rdtsc();
++		msr_info->data = lab_aperfmperf_read(vcpu, msr_info->index);
 +		break;
  	default:
++		/* beemu: the guest's own branch records; see lab_lbr_on(). */
++		if (lab_lbr_msr(vcpu, msr_info->index, &msr_info->data, false) != -ENOENT)
++			break;
  	find_uret_msr:
  		msr = vmx_find_uret_msr(vmx, msr_info->index);
-@@ -2355,6 +2389,10 @@
+ 		if (msr) {
+@@ -2355,6 +2584,13 @@
  	    (host_initiated || guest_cpu_cap_has(vcpu, X86_FEATURE_RTM)))
  		debugctl |= DEBUGCTLMSR_RTM_DEBUG;
  
 +	/* beemu: the processor's own; see lab_debugctl_raw. */
-+	if (lab_debugctl_raw)
++	if (lab_debugctl_raw) {
 +		debugctl |= DEBUGCTLMSR_BTF;
++		if (lab_lbr_on(vcpu))
++			debugctl |= DEBUGCTLMSR_LBR | DEBUGCTLMSR_FREEZE_LBRS_ON_PMI;
++	}
 +
  	return debugctl;
  }
  
-@@ -2362,6 +2400,15 @@
+@@ -2362,6 +2598,15 @@
  {
  	u64 invalid;
  
@@ -645,7 +1027,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
  	invalid = data & ~vmx_get_supported_debugctl(vcpu, host_initiated);
  	if (invalid & (DEBUGCTLMSR_BTF | DEBUGCTLMSR_LBR)) {
  		kvm_pr_unimpl_wrmsr(vcpu, MSR_IA32_DEBUGCTLMSR, data);
-@@ -2438,6 +2485,15 @@
+@@ -2438,6 +2683,15 @@
  		}
  		vmcs_writel(GUEST_SYSENTER_ESP, data);
  		break;
@@ -661,7 +1043,18 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
  	case MSR_IA32_DEBUGCTLMSR:
  		if (!vmx_is_valid_debugctl(vcpu, data, msr_info->host_initiated))
  			return 1;
-@@ -5787,6 +5843,29 @@
+@@ -2663,6 +2917,10 @@
+ 		break;
+ 
+ 	default:
++		/* beemu: the guest's own branch records; see lab_lbr_on(). */
++		ret = lab_lbr_msr(vcpu, msr_index, &data, true);
++		if (ret != -ENOENT)
++			break;
+ 	find_uret_msr:
+ 		msr = vmx_find_uret_msr(vmx, msr_index);
+ 		if (msr)
+@@ -5787,6 +6045,29 @@
  	 */
  	BUILD_BUG_ON(KVM_POSSIBLE_CR4_GUEST_BITS & X86_CR4_UMIP);
  
@@ -691,7 +1084,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
  	WARN_ON_ONCE(!kvm_is_cr4_bit_set(vcpu, X86_CR4_UMIP));
  	return kvm_emulate_instruction(vcpu, 0);
  }
-@@ -5949,8 +6028,12 @@
+@@ -5949,8 +6230,12 @@
  	/*
  	 * exc_debug expects dr6 to be cleared after it runs, avoid that it sees
  	 * a stale dr6 from the guest.
@@ -705,7 +1098,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
  }
  
  void vmx_set_dr7(struct kvm_vcpu *vcpu, unsigned long val)
-@@ -7746,7 +7829,7 @@
+@@ -7746,7 +8031,7 @@
  	vcpu->arch.regs_dirty = 0;
  
  	if (run_flags & KVM_RUN_LOAD_GUEST_DR6)
@@ -714,7 +1107,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
  
  	if (run_flags & KVM_RUN_LOAD_DEBUGCTL)
  		vmx_reload_guest_debugctl(vcpu);
-@@ -8443,6 +8526,19 @@
+@@ -8443,6 +8728,19 @@
  		if (!nested_cpu_has2(vmcs12, SECONDARY_EXEC_DESC))
  			return X86EMUL_CONTINUE;
  
@@ -734,10 +1127,29 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
  		if (info->intercept == x86_intercept_lldt ||
  		    info->intercept == x86_intercept_ltr ||
  		    info->intercept == x86_intercept_sldt ||
+@@ -8797,6 +9095,18 @@
+ 	store_idt(&dt);
+ 	host_idt_base = dt.address;
+ 
++	/*
++	 * beemu: where this processor keeps its branch records, as perf knows
++	 * it. A layout lab_lbr_*() was not written for (more entries than it
++	 * has room for, or the architectural LBRs, which live elsewhere)
++	 * leaves the guest without them.
++	 */
++	if (lab_debugctl_raw && !cpu_feature_enabled(X86_FEATURE_ARCH_LBR)) {
++		x86_perf_get_lbr(&lab_lbr_hw);
++		if (lab_lbr_hw.nr > LAB_LBR_MAX || !lab_lbr_hw.from || !lab_lbr_hw.to)
++			memset(&lab_lbr_hw, 0, sizeof(lab_lbr_hw));
++	}
++
+ 	vmx_setup_user_return_msrs();
+ 
+ 	if (boot_cpu_has(X86_FEATURE_MPX)) {
 diff --color -ruN a/arch/x86/kvm/vmx/vmx.h b/arch/x86/kvm/vmx/vmx.h
 --- a/arch/x86/kvm/vmx/vmx.h	2026-12-03 10:09:04.000000000 +0100
-+++ b/arch/x86/kvm/vmx/vmx.h	2026-12-03 14:26:29.803359744 +0100
-@@ -197,6 +197,75 @@
++++ b/arch/x86/kvm/vmx/vmx.h	2026-12-03 15:27:31.987958279 +0100
+@@ -197,6 +197,93 @@
  #endif
  };
  
@@ -772,6 +1184,24 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.h b/arch/x86/kvm/vmx/vmx.h
 +	u64 p_vmptr;
 +	unsigned long p_rip;
 +};
++
++/*
++ * beemu: the guest's last-branch records, for a vCPU that KVM's own LBR
++ * virtualization does not serve (it is off with the mediated PMU). While
++ * `live` they are in the hardware registers; otherwise here. See
++ * lab_lbr_activate() in vmx.c.
++ */
++#define LAB_LBR_MAX	32
++
++struct lab_lbr {
++	bool live;
++	/* The guest set DEBUGCTL.LBR since this vCPU was last put. */
++	bool used;
++	u64 select, tos;
++	u64 from[LAB_LBR_MAX], to[LAB_LBR_MAX], info[LAB_LBR_MAX];
++};
++
++void lab_lbr_activate(struct kvm_vcpu *vcpu);
 +
 +/*
 + * beemu: two more things L1 does with an exit from L2 that L0 can do for it
@@ -813,7 +1243,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.h b/arch/x86/kvm/vmx/vmx.h
  struct vcpu_vmx {
  	struct kvm_vcpu       vcpu;
  	struct vcpu_vt	      vt;
-@@ -289,6 +358,12 @@
+@@ -289,6 +376,22 @@
  
  	/* ve_info must be page aligned. */
  	struct vmx_ve_information *ve_info;
@@ -823,13 +1253,44 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.h b/arch/x86/kvm/vmx/vmx.h
 +
 +	/* beemu: see struct lab_l1. */
 +	struct lab_l1 lab_l1;
++
++	/* beemu: see struct lab_lbr. */
++	struct lab_lbr lab_lbr;
++
++	/*
++	 * beemu: MPERF and APERF as last read on lab_ap_cpu, and what is
++	 * added to this CPU's to carry on from there; see vmx_get_msr().
++	 */
++	u64 lab_mperf_last, lab_aperf_last, lab_mperf_off, lab_aperf_off;
++	int lab_ap_cpu;
  };
  
  struct kvm_vmx {
+@@ -409,6 +512,10 @@
+ 
+ 	val |= vcpu->arch.host_debugctl & VMX_HOST_OWNED_DEBUGCTL_BITS;
+ 	vmcs_write64(GUEST_IA32_DEBUGCTL, val);
++
++	/* beemu: the guest is about to record branches; give it its records. */
++	if (unlikely(val & DEBUGCTLMSR_LBR))
++		lab_lbr_activate(vcpu);
+ }
+ 
+ static inline u64 vmx_guest_debugctl_read(void)
 diff --color -ruN a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c	2026-12-03 10:09:04.000000000 +0100
-+++ b/arch/x86/kvm/x86.c	2026-12-03 13:02:30.009207205 +0100
-@@ -10977,11 +10977,22 @@
++++ b/arch/x86/kvm/x86.c	2026-12-03 15:05:10.077427999 +0100
+@@ -4926,6 +4926,9 @@
+ {
+ 	int idx;
+ 
++	/* beemu: the PMU goes back to perf before this CPU runs anything else. */
++	kvm_lab_pmu_sync(vcpu);
++
+ 	if (vcpu->preempted) {
+ 		/*
+ 		 * Assume protected guests are in-kernel.  Inefficient yielding
+@@ -10977,11 +10980,22 @@
  
  	if (unlikely(vcpu->arch.switch_db_regs &&
  		     !(vcpu->arch.switch_db_regs & KVM_DEBUGREG_AUTO_SWITCH))) {

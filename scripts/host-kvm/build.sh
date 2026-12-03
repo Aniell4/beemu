@@ -25,11 +25,28 @@ here=$(cd "$(dirname "$0")" && pwd)
 kver=$(uname -r)
 dest=/lib/modules/$kver/updates/beemu
 
+modprobe_conf=/etc/modprobe.d/beemu-kvm.conf
+sysctl_conf=/etc/sysctl.d/60-beemu-kvm.conf
+
+# The guest gets the processor's own performance counters (KVM's mediated
+# PMU; tune-nested-exits.patch makes it cheap enough to leave on). Two host
+# settings go with that, and both have to hold from boot:
+#  - the module option that turns it on;
+#  - the NMI watchdog off. It keeps a counter running on every CPU, and perf
+#    will not hand a PMU to a guest while a host event that counts in guests
+#    exists. What is given up is the hard-lockup detector, which only ever
+#    printed a backtrace; the soft-lockup detector does not need a counter.
+host_settings() {
+    printf 'options kvm_intel enable_mediated_pmu=1\n' | sudo tee "$modprobe_conf" >/dev/null
+    printf 'kernel.nmi_watchdog = 0\n' | sudo tee "$sysctl_conf" >/dev/null
+}
+
 reload() {
     if sudo lsof /dev/kvm >/dev/null 2>&1; then
         echo "a VM is running (/dev/kvm is open); stop it and run with --load again" >&2
         exit 1
     fi
+    [ -f "$sysctl_conf" ] && sudo sysctl -q -p "$sysctl_conf"
     sudo modprobe -r kvm_intel kvm
     sudo modprobe kvm_intel
     # The udev rule that hands lab_cpuid_compensate to the kvm group runs
@@ -40,8 +57,11 @@ reload() {
     # effect, and not for long: `udevadm settle` waits for the whole queue,
     # which on a busy desktop did not empty in two minutes, and a host
     # without the rule has nothing to wait for.
+    # /dev/kvm is recreated by the same reload and gets its group the same
+    # way; a VM started before that is refused with "Permission denied".
     for _ in $(seq 50); do
-        [ "$(stat -c %G /sys/module/kvm_intel/parameters/lab_cpuid_compensate 2>/dev/null)" = kvm ] && break
+        [ "$(stat -c %G /sys/module/kvm_intel/parameters/lab_cpuid_compensate 2>/dev/null)" = kvm ] &&
+            [ "$(stat -c %G /dev/kvm 2>/dev/null)" = kvm ] && break
         sleep 0.1
     done
     echo "kvm loaded from: $(modinfo -n kvm)"
@@ -50,6 +70,8 @@ reload() {
 case "${1:-}" in
 --remove)
     sudo rm -rf "$dest"
+    sudo rm -f "$modprobe_conf" "$sysctl_conf"
+    sudo sysctl -q kernel.nmi_watchdog=1
     sudo depmod -a "$kver"
     echo "removed; the stock modules load from the next KVM load (or: $0 --load after removing)"
     exit 0
@@ -150,6 +172,7 @@ fi
 sudo install -D -m 644 kvm.ko "$dest/kvm.ko"
 sudo install -m 644 kvm-intel.ko "$dest/kvm-intel.ko"
 sudo depmod -a "$kver"
+host_settings
 echo "installed in $dest"
 
 if [ "${1:-}" = "--load" ]; then
