@@ -32,6 +32,12 @@ reload() {
     fi
     sudo modprobe -r kvm_intel kvm
     sudo modprobe kvm_intel
+    # The udev rule that hands lab_cpuid_compensate to the kvm group runs
+    # after modprobe returns. A VM started before it has run cannot switch
+    # the compensation off, and a VBS guest then boots with it on: Windows'
+    # hypervisor calibrates against the compensated TSC, and the guest's
+    # clock ran 2.6 times fast for the whole session.
+    sudo udevadm settle
     echo "kvm loaded from: $(modinfo -n kvm)"
 }
 

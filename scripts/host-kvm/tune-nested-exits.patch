@@ -1,0 +1,487 @@
+KVM: nVMX: take the cost out of an exit that Windows' hypervisor handles
+
+Sorts last on purpose: it is a diff against the tree with every other patch
+here applied.
+
+With VBS on, Windows runs under its own hypervisor, and an instruction that
+exits to it costs one exit on a processor. Nested on KVM it is a round trip:
+L2 exit, reflect to L1, L1's VMRESUME, enter L2. Measured with a CPUID loop
+in the guest: 27,000 cycles, a ratio to RDTSC near 1,500 where a machine
+running the same hypervisor shows about 150. That is both a tell and plain
+slowness: Windows reached logon in 82 s with this, 170 to 250 s without.
+
+Five changes, each with its own comment in the code:
+
+- lab_l2_cpuid_cache (on): L0 answers L2's CPUID once L1 has given the same
+  answer twice for that leaf and that guest state; asks L1 again every
+  second; gives a leaf up for good if L1's answer ever changes.
+  27,000 -> 3,250 cycles, every value identical to L1's.
+- lab_l2_desc_store (on): L0 executes SGDT/SIDT/SLDT/STR for L2 in ring 0
+  when L1 intercepts descriptor-table access. Loads still go to L1, and so
+  do stores from user mode, which L1 answers with made-up bases.
+- lab_nested_ibpb (off): no IBPB on every L2-to-L1 exit. This removes L1's
+  protection from branch-target injection by its own guest; set it to 1 for
+  the stock behaviour.
+- debug registers are written on entry only when they differ (the cost of
+  db-passthrough.patch on every entry).
+- L1's MSR bitmap is mapped through the lockless page lookup.
+
+The last three are the general round trip: an exit that still goes to L1
+(SIDT from user mode) went from 38,000 to 21,000 cycles.
+
+diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
+--- a/arch/x86/kvm/vmx/nested.c	2026-12-03 10:09:04.000000000 +0100
++++ b/arch/x86/kvm/vmx/nested.c	2026-12-03 13:09:01.007362930 +0100
+@@ -26,6 +26,205 @@
+ extern uint lab_cpuid_cost;
+ extern bool lab_cpuid_compensate;
+ 
++/*
++ * beemu: flush the branch predictors on every exit from L2 to L1, as stock
++ * KVM does when the vCPU is told it has IBRS. A processor with enhanced IBRS
++ * gives a hypervisor that isolation for free; KVM has to buy it with an IBPB,
++ * about 2,400 cycles on every exit Windows' hypervisor takes from its root
++ * partition, 9% of the round trip. Off, L1 is no longer protected from
++ * branch-target injection by its own guest: the guest's business, on a host
++ * that runs only its owner's guests. 1 restores the stock behaviour.
++ */
++static bool __read_mostly lab_nested_ibpb;
++module_param(lab_nested_ibpb, bool, 0644);
++
++/*
++ * beemu: answer L2's CPUID in L0 once L1's answer is known.
++ *
++ * Under Windows' hypervisor every CPUID in Windows itself is an exit to that
++ * hypervisor. On a processor that is one exit, some 1,500 to 3,000 cycles.
++ * Nested it is a round trip through KVM twice, measured at 26,000 to 27,000:
++ * a ratio to RDTSC of about 1,480 where a real machine running the same
++ * hypervisor shows about 150. Anything timing CPUID sees that at once.
++ *
++ * L1's answer to a leaf does not change from one call to the next while the
++ * state it depends on is the same, so it is learned by watching: the exit is
++ * handed to L1 as always, and what L1 left in the registers when it resumed
++ * L2 past the instruction is remembered against the leaf and that state.
++ * After it has given the same answer twice, L0 gives it.
++ *
++ * What keeps a wrong answer from being served:
++ *  - the state is part of the key: which VMCS (so each of L1's guests, and
++ *    each of Windows' trust levels, has its own answers), CR4 and XCR0 and
++ *    XSS (OSXSAVE, OSPKE, the XSAVE sizes), CPL and 64-bit mode;
++ *  - an answer is good for a second, then L1 is asked again;
++ *  - if L1 then answers differently with the key unchanged, the leaf depends
++ *    on something not in the key, and is never answered here again.
++ */
++static bool __read_mostly lab_l2_cpuid_cache = true;
++module_param(lab_l2_cpuid_cache, bool, 0644);
++
++/*
++ * beemu: let L0 execute SGDT, SIDT, SLDT and STR for L2 when L1 intercepts
++ * descriptor-table access, and L2 is in ring 0. Nested, each was 46,000 to
++ * 57,000 cycles. The loads still go to L1, and so does every store from
++ * user mode: Windows' hypervisor intercepts these to keep kernel addresses
++ * from user programs, and answers them with made-up bases (SIDT read
++ * fffff80000001000 from ring 3 where ring 0 saw the real per-processor
++ * table). Ring 0 gets the registers as they are, which L0 can do itself.
++ */
++bool __read_mostly lab_l2_desc_store = true;
++module_param(lab_l2_desc_store, bool, 0644);
++
++static bool lab_cpuid_is_bad(struct lab_cpuid *c, u32 leaf)
++{
++	int i;
++
++	for (i = 0; i < c->nr_bad; i++)
++		if (c->bad[i] == leaf)
++			return true;
++	return false;
++}
++
++static struct lab_cpuid_ent *lab_cpuid_find(struct lab_cpuid *c, u32 leaf,
++					    u32 sub, u64 ctx)
++{
++	int i;
++
++	for (i = 0; i < LAB_CPUID_SLOTS; i++) {
++		struct lab_cpuid_ent *e = &c->ent[i];
++
++		if (e->seen && e->leaf == leaf && e->sub == sub && e->ctx == ctx)
++			return e;
++	}
++	return NULL;
++}
++
++/* Everything about L2 that L1's answer may depend on, folded into a key. */
++static u64 lab_cpuid_ctx(struct kvm_vcpu *vcpu)
++{
++	const u64 mul = 0x9E3779B97F4A7C15ull;
++	u64 h = to_vmx(vcpu)->nested.current_vmptr;
++
++	h = (h ^ kvm_read_cr4(vcpu)) * mul;
++	h = (h ^ vcpu->arch.xcr0) * mul;
++	h = (h ^ vcpu->arch.ia32_xss) * mul;
++	h = (h ^ ((u64)vmx_get_cpl(vcpu) << 1 | is_64_bit_mode(vcpu))) * mul;
++	return h;
++}
++
++/*
++ * L2 executed CPUID and the exit is on its way to L1. Returns true if it
++ * was answered here instead and L2 can simply be resumed.
++ */
++static bool lab_l2_cpuid(struct kvm_vcpu *vcpu)
++{
++	struct vcpu_vmx *vmx = to_vmx(vcpu);
++	struct lab_cpuid *c = &vmx->lab_cpuid;
++	struct lab_cpuid_ent *e;
++	u32 leaf, sub;
++	u64 ctx;
++
++	c->pending = false;
++	/* A debugger stepping the guest wants its exits; leave it the old way. */
++	if (!lab_l2_cpuid_cache || vcpu->guest_debug)
++		return false;
++
++	leaf = kvm_rax_read(vcpu);
++	/*
++	 * A leaf with no sub-leaves ignores ECX. Keyed on it anyway, a guest
++	 * varying ECX would miss every time, and be slow every time.
++	 */
++	sub = cpuid_function_is_indexed(leaf) ? kvm_rcx_read(vcpu) : 0;
++	if (lab_cpuid_is_bad(c, leaf))
++		return false;
++
++	ctx = lab_cpuid_ctx(vcpu);
++	e = lab_cpuid_find(c, leaf, sub, ctx);
++	if (e && e->seen >= 2 && time_before(jiffies, e->confirmed + HZ)) {
++		kvm_rax_write(vcpu, e->out[0]);
++		kvm_rbx_write(vcpu, e->out[1]);
++		kvm_rcx_write(vcpu, e->out[2]);
++		kvm_rdx_write(vcpu, e->out[3]);
++		/* Nothing was reflected, so there is no round trip to hide. */
++		vmx->l2_cpuid_tsc = 0;
++		/*
++		 * Skipping also raises the single-step trap a guest stepping
++		 * over the instruction is owed.
++		 */
++		kvm_skip_emulated_instruction(vcpu);
++		return true;
++	}
++
++	c->pending = true;
++	c->p_leaf = leaf;
++	c->p_sub = sub;
++	c->p_ctx = ctx;
++	c->p_vmptr = vmx->nested.current_vmptr;
++	c->p_rip = kvm_rip_read(vcpu) + vmcs_read32(VM_EXIT_INSTRUCTION_LEN);
++	return false;
++}
++
++/*
++ * L1 is resuming L2. If the last thing L2 did was a CPUID that went to L1,
++ * and L1 is resuming it just past that instruction with nothing injected,
++ * the registers L1 is entering with are its answer.
++ */
++static void lab_l2_cpuid_learn(struct kvm_vcpu *vcpu, struct vmcs12 *vmcs12)
++{
++	struct vcpu_vmx *vmx = to_vmx(vcpu);
++	struct lab_cpuid *c = &vmx->lab_cpuid;
++	struct lab_cpuid_ent *e;
++	u32 out[4];
++
++	if (!c->pending)
++		return;
++	c->pending = false;
++
++	if (c->p_vmptr != vmx->nested.current_vmptr ||
++	    vmcs12->guest_rip != c->p_rip ||
++	    (vmcs12->vm_entry_intr_info_field & INTR_INFO_VALID_MASK))
++		return;
++
++	out[0] = kvm_rax_read(vcpu);
++	out[1] = kvm_rbx_read(vcpu);
++	out[2] = kvm_rcx_read(vcpu);
++	out[3] = kvm_rdx_read(vcpu);
++
++	e = lab_cpuid_find(c, c->p_leaf, c->p_sub, c->p_ctx);
++	if (!e) {
++		e = &c->ent[c->next];
++		c->next = (c->next + 1) % LAB_CPUID_SLOTS;
++		e->leaf = c->p_leaf;
++		e->sub = c->p_sub;
++		e->ctx = c->p_ctx;
++		memcpy(e->out, out, sizeof(out));
++		e->seen = 1;
++		e->confirmed = jiffies;
++		return;
++	}
++
++	if (!memcmp(e->out, out, sizeof(out))) {
++		if (e->seen < U8_MAX)
++			e->seen++;
++		e->confirmed = jiffies;
++		return;
++	}
++
++	/*
++	 * A different answer under the same key. If this one had been served,
++	 * it had been served wrong; the leaf is L1's from now on.
++	 */
++	if (e->seen >= 2 && c->nr_bad < LAB_CPUID_BAD) {
++		c->bad[c->nr_bad++] = e->leaf;
++		pr_info_ratelimited("beemu: L1's CPUID leaf %#x changes; not cached\n",
++				    e->leaf);
++	}
++	memcpy(e->out, out, sizeof(out));
++	e->seen = 1;
++	e->confirmed = jiffies;
++}
++
+ static bool __read_mostly enable_shadow_vmcs = 1;
+ module_param_named(enable_shadow_vmcs, enable_shadow_vmcs, bool, S_IRUGO);
+ 
+@@ -749,7 +948,14 @@
+ 			return true;
+ 	}
+ 
+-	if (kvm_vcpu_map_readonly(vcpu, gpa_to_gfn(vmcs12->msr_bitmap), &map))
++	/*
++	 * beemu: mapped writable though it is only read. A read-only mapping
++	 * never takes the lockless page lookup (hva_to_pfn_fast wants a write
++	 * fault), so L1's bitmap went through the mmap lock and the VMA tree
++	 * on every VMRESUME: 6% of a nested round trip. Guest RAM is writable
++	 * here, and nothing is written through the mapping.
++	 */
++	if (kvm_vcpu_map(vcpu, gpa_to_gfn(vmcs12->msr_bitmap), &map))
+ 		return false;
+ 
+ 	msr_bitmap_l1 = (unsigned long *)map.hva;
+@@ -3856,6 +4062,9 @@
+ 		copy_shadow_to_vmcs12(vmx);
+ 	}
+ 
++	/* beemu: vmcs12 is current; see what L1 made of L2's last CPUID. */
++	lab_l2_cpuid_learn(vcpu, vmcs12);
++
+ 	/*
+ 	 * The nested entry process starts with enforcing various prerequisites
+ 	 * on vmcs12 as required by the Intel SDM, and act appropriately when
+@@ -5184,7 +5393,8 @@
+ 
+ 	vmx_switch_vmcs(vcpu, &vmx->vmcs01);
+ 
+-	kvm_nested_vmexit_handle_ibrs(vcpu);
++	if (lab_nested_ibpb)
++		kvm_nested_vmexit_handle_ibrs(vcpu);
+ 
+ 	/*
+ 	 * Update any VMCS fields that might have changed while vmcs02 was the
+@@ -6643,7 +6853,20 @@
+ 	case EXIT_REASON_IO_INSTRUCTION:
+ 		return nested_vmx_exit_handled_io(vcpu, vmcs12);
+ 	case EXIT_REASON_GDTR_IDTR: case EXIT_REASON_LDTR_TR:
+-		return nested_cpu_has2(vmcs12, SECONDARY_EXEC_DESC);
++		if (!nested_cpu_has2(vmcs12, SECONDARY_EXEC_DESC))
++			return false;
++		/*
++		 * beemu: bit 29 of the instruction information is clear for
++		 * the four stores (SGDT, SIDT, SLDT, STR) and set for the
++		 * loads. The stores are executed here; see lab_l2_desc_store.
++		 * From ring 0 only: to a user program Windows' hypervisor
++		 * answers with made-up bases, which is why it intercepts.
++		 */
++		if (lab_l2_desc_store && !vcpu->guest_debug &&
++		    vmx_get_cpl(vcpu) == 0 &&
++		    !(vmcs_read32(VMX_INSTRUCTION_INFO) & BIT(29)))
++			return false;
++		return true;
+ 	case EXIT_REASON_MSR_READ:
+ 	case EXIT_REASON_MSR_WRITE:
+ 	case EXIT_REASON_MSR_READ_IMM:
+@@ -6747,6 +6970,10 @@
+ 	if (nested_vmx_l0_wants_exit(vcpu, exit_reason))
+ 		return false;
+ 
++	/* beemu: a CPUID whose answer L1 has already given twice. */
++	if (exit_reason.basic == EXIT_REASON_CPUID && lab_l2_cpuid(vcpu))
++		return true;
++
+ 	/* If L1 doesn't want the exit, handle it in L0. */
+ 	if (!nested_vmx_l1_wants_exit(vcpu, exit_reason))
+ 		return false;
+diff --color -ruN a/arch/x86/kvm/vmx/nested.h b/arch/x86/kvm/vmx/nested.h
+--- a/arch/x86/kvm/vmx/nested.h	2026-04-12 22:48:06.000000000 +0200
++++ b/arch/x86/kvm/vmx/nested.h	2026-12-03 13:06:44.124899975 +0100
+@@ -320,4 +320,7 @@
+ 
+ extern struct kvm_x86_nested_ops vmx_nested_ops;
+ 
++/* beemu: defined in nested.c, consulted by the emulator's intercept check. */
++extern bool lab_l2_desc_store;
++
+ #endif /* __KVM_X86_VMX_NESTED_H */
+diff --color -ruN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
+--- a/arch/x86/kvm/vmx/vmx.c	2026-12-03 10:09:04.000000000 +0100
++++ b/arch/x86/kvm/vmx/vmx.c	2026-12-03 13:09:03.878371057 +0100
+@@ -5787,7 +5787,12 @@
+ 	 */
+ 	BUILD_BUG_ON(KVM_POSSIBLE_CR4_GUEST_BITS & X86_CR4_UMIP);
+ 
+-	WARN_ON_ONCE(!kvm_is_cr4_bit_set(vcpu, X86_CR4_UMIP));
++	/*
++	 * beemu: the other way here is a store L1 intercepted in L2, executed
++	 * for it; see lab_l2_desc_store. UMIP has nothing to do with that one.
++	 */
++	WARN_ON_ONCE(!is_guest_mode(vcpu) &&
++		     !kvm_is_cr4_bit_set(vcpu, X86_CR4_UMIP));
+ 	return kvm_emulate_instruction(vcpu, 0);
+ }
+ 
+@@ -5949,8 +5954,12 @@
+ 	/*
+ 	 * exc_debug expects dr6 to be cleared after it runs, avoid that it sees
+ 	 * a stale dr6 from the guest.
++	 *
++	 * beemu: it was read a few lines up; a guest that is not debugging
++	 * leaves it at its reset value, and the write is then skipped.
+ 	 */
+-	set_debugreg(DR6_RESERVED, 6);
++	if (vcpu->arch.dr6 != DR6_RESERVED)
++		set_debugreg(DR6_RESERVED, 6);
+ }
+ 
+ void vmx_set_dr7(struct kvm_vcpu *vcpu, unsigned long val)
+@@ -7746,7 +7755,7 @@
+ 	vcpu->arch.regs_dirty = 0;
+ 
+ 	if (run_flags & KVM_RUN_LOAD_GUEST_DR6)
+-		set_debugreg(vcpu->arch.dr6, 6);
++		lab_load_debugreg(vcpu->arch.dr6, 6);
+ 
+ 	if (run_flags & KVM_RUN_LOAD_DEBUGCTL)
+ 		vmx_reload_guest_debugctl(vcpu);
+@@ -8443,6 +8452,19 @@
+ 		if (!nested_cpu_has2(vmcs12, SECONDARY_EXEC_DESC))
+ 			return X86EMUL_CONTINUE;
+ 
++		/*
++		 * beemu: the stores are executed in L0 for L2; the emulator
++		 * got here because nested_vmx_l1_wants_exit() kept the exit
++		 * from L1, and must not hand it back.
++		 */
++		if (lab_l2_desc_store && !vcpu->guest_debug &&
++		    vmx_get_cpl(vcpu) == 0 &&
++		    (info->intercept == x86_intercept_sgdt ||
++		     info->intercept == x86_intercept_sidt ||
++		     info->intercept == x86_intercept_sldt ||
++		     info->intercept == x86_intercept_str))
++			return X86EMUL_CONTINUE;
++
+ 		if (info->intercept == x86_intercept_lldt ||
+ 		    info->intercept == x86_intercept_ltr ||
+ 		    info->intercept == x86_intercept_sldt ||
+diff --color -ruN a/arch/x86/kvm/vmx/vmx.h b/arch/x86/kvm/vmx/vmx.h
+--- a/arch/x86/kvm/vmx/vmx.h	2026-12-03 10:09:04.000000000 +0100
++++ b/arch/x86/kvm/vmx/vmx.h	2026-12-03 13:04:57.935421000 +0100
+@@ -197,6 +197,38 @@
+ #endif
+ };
+ 
++/*
++ * beemu: what L1 answered to a CPUID its guest executed, kept so that the
++ * next one can be answered without the round trip through L1.
++ */
++#define LAB_CPUID_SLOTS	48
++#define LAB_CPUID_BAD	8
++
++struct lab_cpuid_ent {
++	u32 leaf, sub;
++	/* The L2 state the answer was given under; a different state misses. */
++	u64 ctx;
++	u32 out[4];
++	/* When L1 last gave this answer itself, in jiffies. */
++	unsigned long confirmed;
++	/* How many times in a row L1 has given it. */
++	u8 seen;
++};
++
++struct lab_cpuid {
++	struct lab_cpuid_ent ent[LAB_CPUID_SLOTS];
++	/* Leaves whose answer changed with nothing in ctx changing. */
++	u32 bad[LAB_CPUID_BAD];
++	u8 nr_bad;
++	u8 next;
++	/* A CPUID handed to L1, to be read back when L1 resumes L2. */
++	bool pending;
++	u32 p_leaf, p_sub;
++	u64 p_ctx;
++	u64 p_vmptr;
++	unsigned long p_rip;
++};
++
+ struct vcpu_vmx {
+ 	struct kvm_vcpu       vcpu;
+ 	struct vcpu_vt	      vt;
+@@ -289,6 +321,9 @@
+ 
+ 	/* ve_info must be page aligned. */
+ 	struct vmx_ve_information *ve_info;
++
++	/* beemu: L1's answers to L2's CPUID; see lab_l2_cpuid() in nested.c. */
++	struct lab_cpuid lab_cpuid;
+ };
+ 
+ struct kvm_vmx {
+diff --color -ruN a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+--- a/arch/x86/kvm/x86.c	2026-12-03 10:09:04.000000000 +0100
++++ b/arch/x86/kvm/x86.c	2026-12-03 13:02:30.009207205 +0100
+@@ -10977,11 +10977,22 @@
+ 
+ 	if (unlikely(vcpu->arch.switch_db_regs &&
+ 		     !(vcpu->arch.switch_db_regs & KVM_DEBUGREG_AUTO_SWITCH))) {
+-		set_debugreg(DR7_FIXED_1, 7);
+-		set_debugreg(vcpu->arch.eff_db[0], 0);
+-		set_debugreg(vcpu->arch.eff_db[1], 1);
+-		set_debugreg(vcpu->arch.eff_db[2], 2);
+-		set_debugreg(vcpu->arch.eff_db[3], 3);
++		/*
++		 * beemu: a guest that owns its debug registers from reset
++		 * (lab_db_passthrough) comes through here on every entry, and
++		 * between an exit and the next entry nothing has touched them
++		 * as a rule: they still hold what the guest left. A write to a
++		 * debug register serialises and costs ten times a read, and
++		 * five of them were 8% of a nested round trip. Read first, and
++		 * write only what differs; whoever did change one (a host
++		 * breakpoint, another vCPU, a migration) is caught by the
++		 * comparison itself, with no state to keep in step.
++		 */
++		lab_load_debugreg(DR7_FIXED_1, 7);
++		lab_load_debugreg(vcpu->arch.eff_db[0], 0);
++		lab_load_debugreg(vcpu->arch.eff_db[1], 1);
++		lab_load_debugreg(vcpu->arch.eff_db[2], 2);
++		lab_load_debugreg(vcpu->arch.eff_db[3], 3);
+ 		/* When KVM_DEBUGREG_WONT_EXIT, dr6 is accessible in guest. */
+ 		if (unlikely(vcpu->arch.switch_db_regs & KVM_DEBUGREG_WONT_EXIT))
+ 			run_flags |= KVM_RUN_LOAD_GUEST_DR6;
+diff --color -ruN a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
+--- a/arch/x86/kvm/x86.h	2026-12-03 10:09:04.000000000 +0100
++++ b/arch/x86/kvm/x86.h	2026-12-03 13:02:40.979194852 +0100
+@@ -9,9 +9,20 @@
+ #include "kvm_cache_regs.h"
+ #include "kvm_emulate.h"
+ #include "cpuid.h"
++#include <asm/debugreg.h>
+ 
+ #define KVM_MAX_MCE_BANKS 32
+ 
++/* beemu: load a debug register only if it does not already hold the value. */
++static __always_inline void lab_load_debugreg(unsigned long val, int reg)
++{
++	unsigned long cur;
++
++	get_debugreg(cur, reg);
++	if (cur != val)
++		set_debugreg(val, reg);
++}
++
+ struct kvm_caps {
+ 	/* control of guest tsc rate supported? */
+ 	bool has_tsc_control;
