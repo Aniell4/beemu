@@ -568,6 +568,37 @@ impl Vm {
         Ok(())
     }
 
+    /// Let the guest execute `MONITOR` and `MWAIT` on the processor. Must be
+    /// asked for before the first vCPU exists.
+    ///
+    /// Intercepted, the kernel completes `MWAIT` as a no-op: the guest is
+    /// told (CPUID shows the processor's own MONITOR bit) that it can wait
+    /// for a write to an address, and the wait returns at once, every time.
+    /// A probe that arms a monitor and times the wait against a second
+    /// processor's write saw 32 early returns in 32.
+    ///
+    /// What it costs the host: a vCPU waiting in `MWAIT` is, to the host's
+    /// scheduler, a thread that is running. Windows' hypervisor idles this
+    /// machine's processors with `HLT`, which still blocks the thread, so
+    /// that is paid only by a guest that waits with `MWAIT` itself.
+    pub fn let_guest_mwait(&self) -> io::Result<()> {
+        // SAFETY: KVM_CHECK_EXTENSION takes the capability number by value.
+        let allowed = unsafe {
+            ioctl(self.fd.as_raw_fd(), KVM_CHECK_EXTENSION, u64::from(KVM_CAP_X86_DISABLE_EXITS))?
+        };
+        if allowed as u64 & KVM_X86_DISABLE_EXITS_MWAIT == 0 {
+            return Err(io::Error::other("this host cannot leave MWAIT to a guest"));
+        }
+        let cap = KvmEnableCap {
+            cap: KVM_CAP_X86_DISABLE_EXITS,
+            args: [KVM_X86_DISABLE_EXITS_MWAIT, 0, 0, 0],
+            ..KvmEnableCap::default()
+        };
+        // SAFETY: the request takes a pointer to this structure.
+        unsafe { ioctl(self.fd.as_raw_fd(), KVM_ENABLE_CAP, &cap as *const _ as u64)? };
+        Ok(())
+    }
+
     /// Route accesses to model-specific registers the kernel has no model of
     /// out to userspace, instead of the kernel faulting the guest on its own.
     ///
@@ -593,8 +624,28 @@ impl Vm {
         //
         // The bitmaps are built here and outlive the call. Their length is
         // rounded to a whole `long`, which is how the kernel copies them.
+        //
+        // The branch-record registers are the exception among the modelled
+        // ones. Held here they are storage: `DEBUGCTL` reads back what was
+        // written and the processor never hears of it, so branch
+        // single-stepping traps on every instruction and the branch stack
+        // stays empty. A host module that can give the guest the
+        // processor's own (scripts/host-kvm, `lab_debugctl_raw`) is left to.
+        //
+        // The performance counters likewise. Held here they were registers
+        // that kept what was written and never counted: a fixed counter
+        // programmed and read back after a million instructions said zero.
+        // The kernel's virtual PMU counts.
+        let kernel_keeps = kernel_keeps_branch_records();
+        let kernel_counts = kernel_counts_for_the_guest();
+        let kernel_clocks = kernel_answers_aperf_mperf();
         let mut low = vec![0xFFu8; 0x1000 / 8];
-        for &msr in MSRS_ANSWERED_HERE.iter().filter(|&&m| m < 0x1000) {
+        for &msr in MSRS_ANSWERED_HERE.iter().filter(|&&m| {
+            m < 0x1000
+                && !(kernel_keeps && is_branch_record_msr(m))
+                && !(kernel_counts && is_performance_counter_msr(m))
+                && !(kernel_clocks && matches!(m, 0xE7 | 0xE8))
+        }) {
             low[(msr / 8) as usize] &= !(1u8 << (msr % 8));
         }
         static PARAVIRT: [u8; 0x100 / 8] = [0; 0x100 / 8];

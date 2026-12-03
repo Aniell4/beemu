@@ -119,6 +119,42 @@ pub const KVM_MSR_FILTER_WRITE: u32 = 1 << 1;
 /// other to the guest.
 pub const XEN_HYPERCALL_MSR: u32 = 0x4000_0F00;
 
+/// `DEBUGCTL` and the last-branch record stack it switches on: the stack's
+/// selector and top-of-stack, and its from, to and info registers.
+pub fn is_branch_record_msr(msr: u32) -> bool {
+    matches!(msr, 0x1D9 | 0x1C8 | 0x1C9 | 0x680..=0x69F | 0x6C0..=0x6DF | 0xDC0..=0xDDF)
+}
+
+/// Whether the host's KVM module gives a guest the processor's own
+/// `DEBUGCTL.BTF` and branch records. The stock module accepts the bits and
+/// drops them; beemu's patched one says so with this parameter.
+pub fn kernel_keeps_branch_records() -> bool {
+    std::fs::read_to_string("/sys/module/kvm_intel/parameters/lab_debugctl_raw")
+        .is_ok_and(|v| v.trim() == "Y")
+}
+
+/// Whether the host's KVM module answers `MPERF` and `APERF` itself, the way
+/// the machine does (from the timestamp counter). Windows' hypervisor reads
+/// the pair some 13,000 times a second; answered in the kernel that is an
+/// exit each, answered here it was a trip out to this process each.
+pub fn kernel_answers_aperf_mperf() -> bool {
+    std::fs::read_to_string("/sys/module/kvm_intel/parameters/lab_aperfmperf")
+        .is_ok_and(|v| v.trim() == "Y")
+}
+
+/// The performance counters and their controls: the general counters and
+/// their event selects, the fixed counters, and the global control block.
+pub fn is_performance_counter_msr(msr: u32) -> bool {
+    matches!(msr, 0xC1..=0xC8 | 0x186..=0x18D | 0x309..=0x30B | 0x38D..=0x392)
+}
+
+/// Whether the kernel counts for the guest. It does unless the module was
+/// loaded with its virtual PMU off.
+pub fn kernel_counts_for_the_guest() -> bool {
+    std::fs::read_to_string("/sys/module/kvm/parameters/enable_pmu")
+        .is_ok_and(|v| v.trim() == "Y")
+}
+
 /// Registers taken from the kernel and answered by the machine instead.
 ///
 /// A real processor does not have every register the kernel's model answers:
@@ -327,6 +363,10 @@ pub const KVM_CAP_SPLIT_IRQCHIP: u32 = 121;
 /// bits in the address's upper half; and a destination of 0xFF taken as an
 /// ordinary identifier in x2APIC mode, not as xAPIC's broadcast.
 pub const KVM_CAP_X2APIC_API: u32 = 129;
+/// Instructions the kernel may be told to stop intercepting. Checking the
+/// capability returns the ones this host allows; `MWAIT` is the first bit.
+pub const KVM_CAP_X86_DISABLE_EXITS: u32 = 143;
+pub const KVM_X86_DISABLE_EXITS_MWAIT: u64 = 1 << 0;
 pub const KVM_X2APIC_API_USE_32BIT_IDS: u64 = 1 << 0;
 pub const KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK: u64 = 1 << 1;
 /// A split-irqchip guest acknowledged a level-triggered vector that a route

@@ -74,15 +74,22 @@ fn the_kvm_wall_clock_register_reaches_userspace() {
     }
 }
 
-/// `DEBUGCTL` is a register the kernel knows and answers wrongly. It has to
-/// reach the machine, which stores it.
+/// `DEBUGCTL` is a register the stock kernel knows and answers wrongly: it
+/// takes the branch bits and drops them. There it has to reach the machine,
+/// which at least stores it. A host module that hands the bits to the
+/// processor keeps the register, and the machine must not take it away:
+/// stored here, branch single-stepping and the branch records do nothing.
 #[test]
-fn debugctl_reaches_userspace_for_both_directions() {
+fn debugctl_goes_to_whoever_can_honour_it() {
     // mov eax, 3; wrmsr (rcx = 0x1D9, edx = 0)
     let Some(exit) = run_with_rcx(&[0xB8, 0x03, 0x00, 0x00, 0x00, 0x0F, 0x30, 0xF4], 0x1D9)
     else {
         return;
     };
+    if beemu_kvm::ioctl::kernel_keeps_branch_records() {
+        assert!(matches!(exit, Exit::Hlt), "expected the kernel to keep it, got {exit:?}");
+        return;
+    }
     match exit {
         Exit::Wrmsr { index, data } => {
             assert_eq!(index, 0x1D9);

@@ -10,29 +10,38 @@ in the guest: 27,000 cycles, a ratio to RDTSC near 1,500 where a machine
 running the same hypervisor shows about 150. That is both a tell and plain
 slowness: Windows reached logon in 82 s with this, 170 to 250 s without.
 
-Five changes, each with its own comment in the code:
+Each change has its own comment in the code:
 
 - lab_l2_cpuid_cache (on): L0 answers L2's CPUID once L1 has given the same
   answer twice for that leaf and that guest state; asks L1 again every
   second; gives a leaf up for good if L1's answer ever changes.
-  27,000 -> 3,250 cycles, every value identical to L1's.
+  27,000 -> 3,250 cycles, every value identical to L1's. It steps over the
+  instruction as L1 does, which under TF is one trap late: probed, L1
+  resumes with no pending debug exception.
 - lab_l2_desc_store (on): L0 executes SGDT/SIDT/SLDT/STR for L2 in ring 0
-  when L1 intercepts descriptor-table access. Loads still go to L1, and so
-  do stores from user mode, which L1 answers with made-up bases.
+  when L1 intercepts descriptor-table access (46,000 -> 8,500 cycles).
+  Loads still go to L1, and so do stores from user mode, which L1 answers
+  with made-up bases.
 - lab_nested_ibpb (off): no IBPB on every L2-to-L1 exit. This removes L1's
   protection from branch-target injection by its own guest; set it to 1 for
   the stock behaviour.
 - debug registers are written on entry only when they differ (the cost of
   db-passthrough.patch on every entry).
 - L1's MSR bitmap is mapped through the lockless page lookup.
+- lab_debugctl_raw (on): DEBUGCTL.BTF reaches the processor; a DEBUGCTL
+  that L1 chose for L2 no longer fails the VM entry; KVM's LBR event is
+  created when L1 switches recording on through vmcs12.
+- lab_aperfmperf (on): MPERF and APERF are answered here from the
+  timestamp counter, as beemu answered them from userspace 26,000 times a
+  second.
 
-The last three are the general round trip: an exit that still goes to L1
-(SIDT from user mode) went from 38,000 to 21,000 cycles.
+IBPB, the debug registers and the bitmap are the general round trip: an
+exit that still goes to L1 went from 38,000 to 21,000 cycles.
 
 diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
 --- a/arch/x86/kvm/vmx/nested.c	2026-12-03 10:09:04.000000000 +0100
-+++ b/arch/x86/kvm/vmx/nested.c	2026-12-03 13:09:01.007362930 +0100
-@@ -26,6 +26,205 @@
++++ b/arch/x86/kvm/vmx/nested.c	2026-12-03 13:51:01.516490518 +0100
+@@ -26,6 +26,210 @@
  extern uint lab_cpuid_cost;
  extern bool lab_cpuid_compensate;
  
@@ -159,10 +168,15 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
 +		/* Nothing was reflected, so there is no round trip to hide. */
 +		vmx->l2_cpuid_tsc = 0;
 +		/*
-+		 * Skipping also raises the single-step trap a guest stepping
-+		 * over the instruction is owed.
++		 * Step over it as L1 does, which is not as a processor does:
++		 * probed at its VMRESUME after an instruction it emulated
++		 * under TF, Windows' hypervisor had advanced RIP and left no
++		 * pending debug exception, so the single-step trap comes one
++		 * instruction late. kvm_skip_emulated_instruction() would
++		 * raise it on time, and that would be the one place a guest
++		 * could tell this answer from L1's.
 +		 */
-+		kvm_skip_emulated_instruction(vcpu);
++		vmx_skip_emulated_instruction(vcpu);
 +		return true;
 +	}
 +
@@ -238,7 +252,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
  static bool __read_mostly enable_shadow_vmcs = 1;
  module_param_named(enable_shadow_vmcs, enable_shadow_vmcs, bool, S_IRUGO);
  
-@@ -749,7 +948,14 @@
+@@ -749,7 +953,14 @@
  			return true;
  	}
  
@@ -254,7 +268,24 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
  		return false;
  
  	msr_bitmap_l1 = (unsigned long *)map.hva;
-@@ -3856,6 +4062,9 @@
+@@ -2786,6 +2997,16 @@
+ 		kvm_set_dr(vcpu, 7, vmcs12->guest_dr7);
+ 		vmx_guest_debugctl_write(vcpu, vmcs12->guest_ia32_debugctl &
+ 					       vmx_get_supported_debugctl(vcpu, false));
++		/*
++		 * beemu: L1 switched branch recording on for L2 by writing
++		 * vmcs12, which no WRMSR handler saw. Without the perf event
++		 * that vmx_set_msr() creates for a direct write, the records
++		 * are not this vCPU's across a context switch, and every
++		 * entry logged "fail to passthrough LBR".
++		 */
++		if ((vmcs12->guest_ia32_debugctl & DEBUGCTLMSR_LBR) &&
++		    intel_pmu_lbr_is_enabled(vcpu) && !vmx->lbr_desc.event)
++			intel_pmu_create_guest_lbr_event(vcpu);
+ 	} else {
+ 		kvm_set_dr(vcpu, 7, vcpu->arch.dr7);
+ 		vmx_guest_debugctl_write(vcpu, vmx->nested.pre_vmenter_debugctl);
+@@ -3856,6 +4077,9 @@
  		copy_shadow_to_vmcs12(vmx);
  	}
  
@@ -264,7 +295,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
  	/*
  	 * The nested entry process starts with enforcing various prerequisites
  	 * on vmcs12 as required by the Intel SDM, and act appropriately when
-@@ -5184,7 +5393,8 @@
+@@ -5184,7 +5408,8 @@
  
  	vmx_switch_vmcs(vcpu, &vmx->vmcs01);
  
@@ -274,7 +305,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
  
  	/*
  	 * Update any VMCS fields that might have changed while vmcs02 was the
-@@ -6643,7 +6853,20 @@
+@@ -6643,7 +6868,20 @@
  	case EXIT_REASON_IO_INSTRUCTION:
  		return nested_vmx_exit_handled_io(vcpu, vmcs12);
  	case EXIT_REASON_GDTR_IDTR: case EXIT_REASON_LDTR_TR:
@@ -296,7 +327,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
  	case EXIT_REASON_MSR_READ:
  	case EXIT_REASON_MSR_WRITE:
  	case EXIT_REASON_MSR_READ_IMM:
-@@ -6747,6 +6970,10 @@
+@@ -6747,6 +6985,10 @@
  	if (nested_vmx_l0_wants_exit(vcpu, exit_reason))
  		return false;
  
@@ -320,22 +351,129 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.h b/arch/x86/kvm/vmx/nested.h
  #endif /* __KVM_X86_VMX_NESTED_H */
 diff --color -ruN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
 --- a/arch/x86/kvm/vmx/vmx.c	2026-12-03 10:09:04.000000000 +0100
-+++ b/arch/x86/kvm/vmx/vmx.c	2026-12-03 13:09:03.878371057 +0100
-@@ -5787,7 +5787,12 @@
++++ b/arch/x86/kvm/vmx/vmx.c	2026-12-03 14:03:31.364291685 +0100
+@@ -130,6 +130,27 @@
+ static bool __read_mostly lab_db_passthrough = true;
+ module_param(lab_db_passthrough, bool, 0444);
+ 
++/*
++ * beemu: give the guest the processor's own DEBUGCTL.BTF, and keep a nested
++ * hypervisor's choice of DEBUGCTL from failing its VM entry.
++ *
++ * Stock KVM accepts a write of BTF and drops the bit, so the write succeeds
++ * and nothing happens: single-stepping with BTF traps on every instruction
++ * instead of every branch, which a driver checks in a dozen instructions.
++ * With #DB delivered natively (lab_db_passthrough) the bit can simply go
++ * into the guest's DEBUGCTL in the VMCS, and the processor does the rest.
++ *
++ * The last-branch records need nothing new here: KVM's own virtualization
++ * of them works once userspace stops intercepting the registers, and
++ * prepare_vmcs02() is taught to start it for L2 as a write by L1 does.
++ */
++static bool __read_mostly lab_debugctl_raw = true;
++module_param(lab_debugctl_raw, bool, 0444);
++
++/* beemu: answer MPERF and APERF here; see vmx_get_msr(). */
++static bool __read_mostly lab_aperfmperf = true;
++module_param(lab_aperfmperf, bool, 0444);
++
+ module_param(enable_apicv, bool, 0444);
+ module_param(enable_ipiv, bool, 0444);
+ 
+@@ -2316,6 +2337,19 @@
+ 	case MSR_IA32_DEBUGCTLMSR:
+ 		msr_info->data = vmx_guest_debugctl_read();
+ 		break;
++	case MSR_IA32_MPERF:
++	case MSR_IA32_APERF:
++		/*
++		 * beemu: both from the timestamp counter, so they advance and
++		 * their ratio is one, the rated speed. beemu answered them so
++		 * itself; Windows' hypervisor reads each some 13,000 times a
++		 * second, and that was 26,000 exits a second to userspace for
++		 * one instruction's worth of answer.
++		 */
++		if (!lab_aperfmperf)
++			goto find_uret_msr;
++		msr_info->data = rdtsc();
++		break;
+ 	default:
+ 	find_uret_msr:
+ 		msr = vmx_find_uret_msr(vmx, msr_info->index);
+@@ -2355,6 +2389,10 @@
+ 	    (host_initiated || guest_cpu_cap_has(vcpu, X86_FEATURE_RTM)))
+ 		debugctl |= DEBUGCTLMSR_RTM_DEBUG;
+ 
++	/* beemu: the processor's own; see lab_debugctl_raw. */
++	if (lab_debugctl_raw)
++		debugctl |= DEBUGCTLMSR_BTF;
++
+ 	return debugctl;
+ }
+ 
+@@ -2362,6 +2400,15 @@
+ {
+ 	u64 invalid;
+ 
++	/*
++	 * beemu: a bit this cannot give the guest is dropped where the value
++	 * is used, not refused here. Refusing made a nested hypervisor's VM
++	 * entry fail on a DEBUGCTL its own guest had chosen (a freeze-on-PMI
++	 * bit is enough), and Windows' hypervisor does not survive that.
++	 */
++	if (lab_debugctl_raw)
++		return true;
++
+ 	invalid = data & ~vmx_get_supported_debugctl(vcpu, host_initiated);
+ 	if (invalid & (DEBUGCTLMSR_BTF | DEBUGCTLMSR_LBR)) {
+ 		kvm_pr_unimpl_wrmsr(vcpu, MSR_IA32_DEBUGCTLMSR, data);
+@@ -2438,6 +2485,15 @@
+ 		}
+ 		vmcs_writel(GUEST_SYSENTER_ESP, data);
+ 		break;
++	case MSR_IA32_MPERF:
++	case MSR_IA32_APERF:
++		/*
++		 * beemu: writable on the processor, and what software uses is
++		 * the difference between two reads; accepted and not kept.
++		 */
++		if (!lab_aperfmperf)
++			goto find_uret_msr;
++		break;
+ 	case MSR_IA32_DEBUGCTLMSR:
+ 		if (!vmx_is_valid_debugctl(vcpu, data, msr_info->host_initiated))
+ 			return 1;
+@@ -5787,6 +5843,29 @@
  	 */
  	BUILD_BUG_ON(KVM_POSSIBLE_CR4_GUEST_BITS & X86_CR4_UMIP);
  
--	WARN_ON_ONCE(!kvm_is_cr4_bit_set(vcpu, X86_CR4_UMIP));
 +	/*
 +	 * beemu: the other way here is a store L1 intercepted in L2, executed
 +	 * for it; see lab_l2_desc_store. UMIP has nothing to do with that one.
 +	 */
-+	WARN_ON_ONCE(!is_guest_mode(vcpu) &&
-+		     !kvm_is_cr4_bit_set(vcpu, X86_CR4_UMIP));
++	if (is_guest_mode(vcpu)) {
++		bool tf = vmx_get_rflags(vcpu) & X86_EFLAGS_TF;
++		int r = kvm_emulate_instruction(vcpu, 0);
++
++		/*
++		 * The emulator raises the single-step trap after the
++		 * instruction, as a processor does. L1 would not have: see
++		 * lab_l2_cpuid() in nested.c. Take back that #DB and no
++		 * other; a fault the instruction itself raised stays.
++		 */
++		if (tf &&
++		    ((vcpu->arch.exception.pending &&
++		      vcpu->arch.exception.vector == DB_VECTOR) ||
++		     (vcpu->arch.exception_vmexit.pending &&
++		      vcpu->arch.exception_vmexit.vector == DB_VECTOR)))
++			kvm_clear_exception_queue(vcpu);
++		return r;
++	}
++
+ 	WARN_ON_ONCE(!kvm_is_cr4_bit_set(vcpu, X86_CR4_UMIP));
  	return kvm_emulate_instruction(vcpu, 0);
  }
- 
-@@ -5949,8 +5954,12 @@
+@@ -5949,8 +6028,12 @@
  	/*
  	 * exc_debug expects dr6 to be cleared after it runs, avoid that it sees
  	 * a stale dr6 from the guest.
@@ -349,7 +487,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
  }
  
  void vmx_set_dr7(struct kvm_vcpu *vcpu, unsigned long val)
-@@ -7746,7 +7755,7 @@
+@@ -7746,7 +7829,7 @@
  	vcpu->arch.regs_dirty = 0;
  
  	if (run_flags & KVM_RUN_LOAD_GUEST_DR6)
@@ -358,7 +496,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
  
  	if (run_flags & KVM_RUN_LOAD_DEBUGCTL)
  		vmx_reload_guest_debugctl(vcpu);
-@@ -8443,6 +8452,19 @@
+@@ -8443,6 +8526,19 @@
  		if (!nested_cpu_has2(vmcs12, SECONDARY_EXEC_DESC))
  			return X86EMUL_CONTINUE;
  
@@ -380,7 +518,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
  		    info->intercept == x86_intercept_sldt ||
 diff --color -ruN a/arch/x86/kvm/vmx/vmx.h b/arch/x86/kvm/vmx/vmx.h
 --- a/arch/x86/kvm/vmx/vmx.h	2026-12-03 10:09:04.000000000 +0100
-+++ b/arch/x86/kvm/vmx/vmx.h	2026-12-03 13:04:57.935421000 +0100
++++ b/arch/x86/kvm/vmx/vmx.h	2026-12-03 13:50:02.879384110 +0100
 @@ -197,6 +197,38 @@
  #endif
  };

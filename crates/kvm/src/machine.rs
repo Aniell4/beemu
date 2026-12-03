@@ -55,6 +55,12 @@ pub const IOAPIC_EOI: u64 = 0xFEC0_0040;
 ///   shadowed too: a read returns whatever was last written rather than the
 ///   fault a kernel without LBR support raises.
 ///
+///   Storage is the fallback, not the goal: a shadowed `DEBUGCTL` reads back
+///   and does nothing, and shadowed counters never count. Where the host's
+///   KVM can do the real thing (branch records, the performance counters,
+///   `MPERF`/`APERF`) those registers are not routed here at all; see
+///   `Vm::route_unknown_msrs_to_userspace`.
+///
 /// A register in neither class faults, which is what a reserved register does
 /// on the processor. The previous default answered zero to everything, so any
 /// reserved register a detector picked succeeded and said "hypervisor".
@@ -244,8 +250,12 @@ fn seed(index: u32) -> Option<u64> {
         0x772 | 0x774 => 0x3408,
         0x773 => 0,
         0x606 => 0x000A_0E03,
+        // PERF_CAPABILITIES, which CPUID's PDCM bit says to read. It names
+        // the branch-record format (5 on this family), and a zero here
+        // beside a working branch stack is a format no processor has.
+        0x345 => 0x33C5,
         0x1B0 | 0x123 | 0x1A4 | 0x777 | 0xDB2 | 0x64D | 0x65C | 0xBC | 0xC80
-        | 0x345 | 0x1F2..=0x1F5 | 0x1FB | 0x610..=0x61C | 0x638..=0x642 => 0,
+        | 0x1F2..=0x1F5 | 0x1FB | 0x610..=0x61C | 0x638..=0x642 => 0,
         _ => return None,
     })
 }

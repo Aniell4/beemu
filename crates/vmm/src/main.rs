@@ -1078,6 +1078,19 @@ fn identify_cpu(leaves: &mut Vec<beemu_kvm::ioctl::KvmCpuidEntry2>, id: u8, coun
                 leaf.ecx = host.ecx & 0x9; // coordination feedback and energy bias
                 leaf.edx = 0;
             }
+            // Structured extended features: nothing the processor does not
+            // report itself. The kernel adds what it can emulate, and on
+            // Intel that is UMIP: this tenth-generation part has none, the
+            // guest was told it had, and Windows set CR4.UMIP, a bit that
+            // cannot be set on the real chip. A feature the model's own
+            // data sheet does not list is a mismatch for anything that
+            // knows the model, and here it could be read back from CR4 too.
+            7 if HOST_LEAVES && leaf.index == 0 => {
+                let host = core::arch::x86_64::__cpuid_count(7, 0);
+                leaf.ebx &= host.ebx;
+                leaf.ecx &= host.ecx;
+                leaf.edx &= host.edx;
+            }
             // Extended features: EAX is the processor's, EDX keeps the
             // kernel's support with the AMD-only aliases removed. A
             // tenth-generation Intel part does not advertise 3DNow.
@@ -1247,6 +1260,20 @@ mod host_leaf_tests {
         assert_eq!(find(&leaves, 0x15).eax, host15.eax);
         assert_eq!(find(&leaves, 0x16).eax, host16.eax);
         assert!(find(&leaves, 0).eax >= 0x16);
+    }
+
+    /// The kernel offers features it can emulate (UMIP, on Intel). The guest
+    /// is told only what the processor reports, so a guest cannot find a
+    /// feature the chip does not have, or switch one on and pay for it.
+    #[test]
+    fn no_extended_feature_the_processor_lacks() {
+        let mut leaves = sample();
+        let at = leaves.iter().position(|l| l.function > 7).expect("a later leaf");
+        leaves.insert(at, entry(7, 0, 0, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF));
+        identify_cpu(&mut leaves, 0, 4);
+        let host = core::arch::x86_64::__cpuid_count(7, 0);
+        let seven = find(&leaves, 7);
+        assert_eq!((seven.ebx, seven.ecx, seven.edx), (host.ebx, host.ecx, host.edx));
     }
 
     /// The kernel rejects leaves out of order, and the paravirtual range is
@@ -3735,6 +3762,11 @@ fn run_on_hardware(
     // it can survive one.
     if let Err(e) = vm.route_unknown_msrs_to_userspace() {
         eprintln!("beemu: kernel will fault unknown MSR reads itself: {e}");
+    }
+    // The guest is shown the processor's MONITOR bit; let it have the
+    // instruction that goes with it.
+    if let Err(e) = vm.let_guest_mwait() {
+        eprintln!("beemu: MWAIT will return at once in the guest: {e}");
     }
     // There is no hypervisor to call on real hardware, and asking for one
     // faults. Answered, the call says what the machine is.

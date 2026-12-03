@@ -36,8 +36,14 @@ reload() {
     # after modprobe returns. A VM started before it has run cannot switch
     # the compensation off, and a VBS guest then boots with it on: Windows'
     # hypervisor calibrates against the compensated TSC, and the guest's
-    # clock ran 2.6 times fast for the whole session.
-    sudo udevadm settle
+    # clock ran 2.6 times fast for the whole session. Waited for by its
+    # effect, and not for long: `udevadm settle` waits for the whole queue,
+    # which on a busy desktop did not empty in two minutes, and a host
+    # without the rule has nothing to wait for.
+    for _ in $(seq 50); do
+        [ "$(stat -c %G /sys/module/kvm_intel/parameters/lab_cpuid_compensate 2>/dev/null)" = kvm ] && break
+        sleep 0.1
+    done
     echo "kvm loaded from: $(modinfo -n kvm)"
 }
 
