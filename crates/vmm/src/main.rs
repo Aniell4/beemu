@@ -1894,6 +1894,11 @@ fn main() {
     // PIT (8253 timer at 0x40).
     let pit: Rc<RefCell<Pit>> = Rc::new(RefCell::new(Pit::new(pic.clone())));
     pio.register(0x40, 4, pit.clone());
+    // The PCH decodes the same timer a second time at 0x50 to 0x53 (the
+    // host lists it as "timer1"). With nothing there the four ports float
+    // at 0xFF, and a counter that reads back at 0x50 is one of the things a
+    // program that knows the chipset can look for.
+    pio.register(0x50, 4, pit.clone());
 
     // KBC (8042 keyboard controller). The real chip decodes only the data port
     // (0x60) and the command/status port (0x64) — 0x61 belongs to System Control

@@ -334,7 +334,9 @@ fn fadt(facs: u64, dsdt: u64) -> Vec<u8> {
     t.gas(0, 0, 0); // no second control block
     t.gas(0, 0, 0); // no PM2 control block
     t.gas(1, 32, u64::from(PM_TMR));
-    t.gas(1, u32::from(GPE0_LEN) as u8 * 8, u64::from(GPE0_BASE));
+    // The width is the status half's, as the board's own table has it (0x80
+    // for a 0x20-byte block); the whole block's would not fit the field.
+    t.gas(1, (GPE0_LEN / 2 * 8) as u8, u64::from(GPE0_BASE));
     t.gas(0, 0, 0); // no second GPE block
     t.build()
 }
@@ -786,7 +788,8 @@ fn isa_bridge(iommu: bool) -> aml::Aml {
     dev(
         "TMR",
         "PNP0100",
-        Template::new().io(0x40, 4).irq(&[0]).build(),
+        // Both decodes of the timer, as the board's own tables list it.
+        Template::new().io(0x40, 4).io(0x50, 4).irq(&[0]).build(),
     );
     dev(
         "RTC",
@@ -829,7 +832,7 @@ fn isa_bridge(iommu: bool) -> aml::Aml {
         "_CRS",
         buffer(
             &Template::new()
-                .io(acpi_pm::PM_BASE, 0x40)
+                .io(acpi_pm::PM_BASE, acpi_pm::PM_LEN as u8)
                 .memory32_fixed(LAPIC_BASE, 0x1000)
                 // The configuration space's window. Linux will not use one
                 // that is not claimed here: it takes an unclaimed window for

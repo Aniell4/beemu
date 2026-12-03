@@ -705,8 +705,9 @@ unsafe extern "efiapi" fn get_next_high_monotonic_count(out: *mut u32) -> Status
 unsafe extern "efiapi" fn reset_system(kind: u32, _status: Status, _size: usize, _data: *const c_void) -> ! {
     match kind {
         RESET_SHUTDOWN => {
-            // S5 through the chipset's power management block.
-            outw(0x604, 5 << 10 | 1 << 13);
+            // S5 through the chipset's power management block: PM1a_CNT,
+            // `beemu_devices::acpi_pm::PM1_CNT`.
+            outw(0x1804, 5 << 10 | 1 << 13);
         }
         _ => {
             // The reset control register: a full reset.

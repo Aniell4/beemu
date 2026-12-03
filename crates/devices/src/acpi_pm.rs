@@ -10,8 +10,8 @@
 //! is a promise those ports answer, and an operating system that finds them
 //! dead does not conclude the table was wrong — it concludes the machine is
 //! broken, usually several seconds into boot and with no message. The block is
-//! placed where a PIIX4 puts it, which is where every guest already expects to
-//! be told to look.
+//! laid out as the chipset this machine's other devices belong to lays it
+//! out: a 500-series PCH, at 0x1800.
 
 use std::cell::Cell;
 
@@ -19,10 +19,15 @@ use beemu_mem::Pio;
 
 use crate::Device;
 
-/// Where the block sits in I/O space. The FADT carries this, so the value is
-/// arbitrary — but a guest with a broken table falls back on the address its
-/// driver was written against, and this is that address.
-pub const PM_BASE: u16 = 0x600;
+/// Where the block sits in I/O space: where the PCH's ACPI base address
+/// register holds it on every board of this generation (the host's
+/// /proc/ioports shows PM1a_EVT at 1800, PM1a_CNT at 1804, PM_TMR at 1808,
+/// GPE0 at 1860 to 187f).
+///
+/// The FADT carries the address, so an operating system is content with any
+/// value. It was 0x600, which is where QEMU's Q35 machine puts its block and
+/// no Intel board does: one read of the FADT named the emulator.
+pub const PM_BASE: u16 = 0x1800;
 
 /// Offsets within the block.
 ///
@@ -36,9 +41,9 @@ const OFF_PM1_STS: u16 = 0x00;
 const OFF_PM1_EN: u16 = 0x02;
 const OFF_PM1_CNT: u16 = 0x04;
 const OFF_PM_TMR: u16 = 0x08;
-const OFF_GPE0: u16 = 0x20;
-/// How wide a span the block is registered over.
-pub const PM_LEN: u16 = 0x40;
+const OFF_GPE0: u16 = 0x60;
+/// How wide a span the block is registered over: the PCH's block is 0x80.
+pub const PM_LEN: u16 = 0x80;
 
 /// Status and enable for the fixed events, two 16-bit registers.
 pub const PM1_EVT: u16 = PM_BASE + OFF_PM1_STS;
@@ -50,8 +55,9 @@ pub const PM_TMR: u16 = PM_BASE + OFF_PM_TMR;
 pub const GPE0_BASE: u16 = PM_BASE + OFF_GPE0;
 /// How many bytes of general-purpose event register there are, status and
 /// enable together. The FADT reports this whole span and the halves are
-/// implied to be equal, so it must be even.
-pub const GPE0_LEN: u16 = 4;
+/// implied to be equal, so it must be even. The PCH has 128 event bits:
+/// sixteen bytes of status and sixteen of enable.
+pub const GPE0_LEN: u16 = 0x20;
 
 // The block has to be wide enough to reach every register it contains, or the
 // bus stops dispatching part way through it and the guest reads 0xFF from a

@@ -21,8 +21,12 @@ its own comment in the code:
   under TF is one trap late: probed, L1 resumes with no pending debug
   exception.
 - lab_l2_msr_cache (on): L2's RDMSR of a short list of registers with no
-  side effects (TSC, the SYSCALL registers, EFER, ...), once L1's answer
-  has matched the value L0 holds three times. 13,200 -> 3,200 cycles.
+  side effects. Those L0 holds a value for (TSC, the SYSCALL registers,
+  EFER, ...) once L1's answer has matched it three times; those that are
+  fixed and that L1 answers its own way (PERF_CAPABILITIES, ...) once L1
+  has given the same answer three times. 13,200 -> 3,200 cycles. The same
+  switch covers L2's read of port 0x61, once L1 has been seen three times
+  to read the port once itself and hand the byte on.
 - lab_l2_desc_store (on): SGDT/SIDT/SLDT/STR when L1 intercepts
   descriptor-table access. In ring 0 L0 executes them (46,000 -> 8,500).
   From user mode L1 answers with #GP(0), so L0 raises that, once it has
@@ -42,9 +46,16 @@ its own comment in the code:
 - lab_aperfmperf (on): MPERF and APERF are answered here, as beemu
   answered them from userspace 26,000 times a second: the processor's own,
   carried across a move to another CPU.
+- lab_port61 (on): a read of port 0x61 is answered in the kernel from
+  what userspace last said, while nothing can have changed it (no write to
+  the port or to the timer since, and timer channel 2's gate closed).
+  With the timers in userspace, on a machine whose devices live on one
+  thread, each read was 60,000 cycles and more; now 3,300.
 
 IBPB, the debug registers and the bitmap are the general round trip: an
-exit that still goes to L1 went from 38,000 to 21,000 cycles.
+exit that still goes to L1 went from 38,000 to 21,000 cycles. What is left
+of it is spread thin; the largest piece, re-mapping L1's APIC pages on
+every VMRESUME, is a tenth.
 
 And one change to KVM proper, in pmu.c:
 
@@ -223,8 +234,8 @@ diff --color -ruN a/arch/x86/kvm/pmu.h b/arch/x86/kvm/pmu.h
  bool kvm_need_perf_global_ctrl_intercept(struct kvm_vcpu *vcpu);
 diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
 --- a/arch/x86/kvm/vmx/nested.c	2026-12-03 10:09:04.000000000 +0100
-+++ b/arch/x86/kvm/vmx/nested.c	2026-12-03 14:27:12.585411686 +0100
-@@ -26,6 +26,406 @@
++++ b/arch/x86/kvm/vmx/nested.c	2026-12-03 15:56:54.459145812 +0100
+@@ -26,6 +26,501 @@
  extern uint lab_cpuid_cost;
  extern bool lab_cpuid_compensate;
  
@@ -453,15 +464,12 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
 +	case MSR_IA32_TSC:
 +	case MSR_IA32_APICBASE:
 +	case MSR_IA32_SPEC_CTRL:
-+	case MSR_PLATFORM_INFO:
-+	case MSR_IA32_ARCH_CAPABILITIES:
 +	case MSR_IA32_SYSENTER_CS:
 +	case MSR_IA32_SYSENTER_ESP:
 +	case MSR_IA32_SYSENTER_EIP:
 +	case MSR_IA32_MISC_ENABLE:
 +	case MSR_IA32_DEBUGCTLMSR:
 +	case MSR_IA32_CR_PAT:
-+	case MSR_IA32_PERF_CAPABILITIES:
 +	case MSR_EFER:
 +	case MSR_STAR:
 +	case MSR_LSTAR:
@@ -471,6 +479,27 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
 +	case MSR_GS_BASE:
 +	case MSR_KERNEL_GS_BASE:
 +	case MSR_TSC_AUX:
++		return true;
++	}
++	return false;
++}
++
++/*
++ * Registers whose value is fixed for the life of the machine, and that L1
++ * answers with a value of its own making (PERF_CAPABILITIES comes back
++ * masked, for one). L0 has nothing to compare, so the rule is CPUID's: the
++ * same answer three times running is the answer, re-asked every second.
++ */
++static bool lab_msr_static(u32 index)
++{
++	switch (index) {
++	case MSR_IA32_PLATFORM_ID:
++	case MSR_IA32_FEAT_CTL:
++	case MSR_PLATFORM_INFO:
++	case MSR_MTRRcap:
++	case MSR_IA32_ARCH_CAPABILITIES:
++	case MSR_IA32_MCG_CAP:
++	case MSR_IA32_PERF_CAPABILITIES:
 +		return true;
 +	}
 +	return false;
@@ -495,19 +524,26 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
 +	struct vcpu_vmx *vmx = to_vmx(vcpu);
 +	struct lab_l1 *l = &vmx->lab_l1;
 +	u32 index = kvm_rcx_read(vcpu);
++	bool fixed = lab_msr_static(index);
 +	struct lab_msr_ent *e;
-+	u64 val;
++	u64 val = 0;
 +
-+	if (!lab_l2_msr_cache || vcpu->guest_debug || !lab_msr_listed(index))
++	if (!lab_l2_msr_cache || vcpu->guest_debug ||
++	    (!fixed && !lab_msr_listed(index)))
 +		return false;
 +
 +	e = lab_msr_find(l, index, vmx->nested.current_vmptr);
 +	if (e && e->bad)
 +		return false;
 +
-+	/* What L0 would say: the value in effect for L2 right now. */
-+	if (kvm_emulate_msr_read(vcpu, index, &val))
++	if (fixed) {
++		/* L1's own answer, if it has settled on one. */
++		if (e)
++			val = e->val;
++	} else if (kvm_emulate_msr_read(vcpu, index, &val)) {
++		/* What L0 would say: the value in effect for L2 right now. */
 +		return false;
++	}
 +
 +	if (e && e->seen >= 3 && time_before(jiffies, e->confirmed + HZ)) {
 +		kvm_rax_write(vcpu, (u32)val);
@@ -564,6 +600,48 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
 +	return false;
 +}
 +
++/*
++ * L2 read port 0x61 and L1 intercepts the port. Windows' hypervisor reads
++ * the port once itself and gives its guest what it read; once it has been
++ * seen to do exactly that three times, the read is L0's (lab_pio() in vmx.c
++ * then answers it, usually without leaving the kernel). True if L0 should
++ * handle this exit itself.
++ *
++ * Only this port, and only reads. A write may be something L1 keeps track
++ * of (the interrupt controllers, the sleep control), and other ports may be
++ * ones it answers differently by what was written before (PCI
++ * configuration, where it hides devices of its own).
++ */
++static bool lab_l2_io(struct kvm_vcpu *vcpu)
++{
++	struct vcpu_vmx *vmx = to_vmx(vcpu);
++	struct lab_l1 *l = &vmx->lab_l1;
++	unsigned long qual = vmx_get_exit_qual(vcpu);
++
++	/* A one-byte, non-string IN from port 0x61. */
++	if (!lab_l2_msr_cache || vcpu->guest_debug ||
++	    (qual & 0x1f) != 8 || (qual >> 16) != 0x61)
++		return false;
++
++	if (l->io_vmptr != vmx->nested.current_vmptr) {
++		l->io_vmptr = vmx->nested.current_vmptr;
++		l->io_seen = 0;
++		l->io_bad = false;
++	}
++	if (l->io_bad)
++		return false;
++
++	if (l->io_seen >= 3 && time_before(jiffies, l->io_confirmed + HZ))
++		return true;
++
++	l->pend = LAB_PEND_IO;
++	l->io_l1 = 0;
++	l->io_l1_other = 0;
++	l->p_vmptr = vmx->nested.current_vmptr;
++	l->p_rip = kvm_rip_read(vcpu) + vmcs_read32(VM_EXIT_INSTRUCTION_LEN);
++	return false;
++}
++
 +/* L1 is resuming L2: compare what it did with what L0 expected of it. */
 +static void lab_l1_learn(struct kvm_vcpu *vcpu, struct vmcs12 *vmcs12)
 +{
@@ -596,19 +674,46 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
 +		return;
 +	}
 +
++	if (pend == LAB_PEND_IO) {
++		/*
++		 * One read of the port by L1, nothing else, and L2 resumed past
++		 * its IN holding the byte that read returned (still in the PIO
++		 * page, wherever it was answered).
++		 */
++		same = vmcs12->guest_rip == l->p_rip &&
++		       !(inj & INTR_INFO_VALID_MASK) &&
++		       l->io_l1 == 1 && l->io_l1_other == 0 &&
++		       (u8)kvm_rax_read(vcpu) == *(u8 *)vcpu->arch.pio_data;
++		if (same) {
++			if (l->io_seen < U8_MAX)
++				l->io_seen++;
++			l->io_confirmed = jiffies;
++		} else {
++			l->io_seen = 0;
++			l->io_bad = true;
++		}
++		return;
++	}
++
 +	{
 +		u64 got = (kvm_rdx_read(vcpu) << 32) | (u32)kvm_rax_read(vcpu);
 +		struct lab_msr_ent *e;
++
++		e = lab_msr_find(l, l->p_msr, l->p_vmptr);
 +
 +		same = vmcs12->guest_rip == l->p_rip && !(inj & INTR_INFO_VALID_MASK);
 +		if (same && l->p_msr == MSR_IA32_TSC)
 +			/* L1 read the clock a little after L0 did. */
 +			same = got >= l->p_val &&
 +			       got - l->p_val <= 2 * (rdtsc() - l->p_tsc);
++		else if (same && lab_msr_static(l->p_msr))
++			/* Against L1's own last answer, if it gave one. */
++			same = !e || !e->seen || got == e->val;
 +		else if (same)
 +			same = got == l->p_val;
 +
-+		e = lab_msr_find(l, l->p_msr, l->p_vmptr);
++		if (e)
++			e->val = got;
 +		if (!e) {
 +			e = &l->msr[l->msr_next];
 +			l->msr_next = (l->msr_next + 1) % LAB_MSR_SLOTS;
@@ -616,6 +721,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
 +			e->vmptr = l->p_vmptr;
 +			e->seen = 0;
 +			e->bad = false;
++			e->val = got;
 +		}
 +		if (same) {
 +			if (e->seen < U8_MAX)
@@ -631,7 +737,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
  static bool __read_mostly enable_shadow_vmcs = 1;
  module_param_named(enable_shadow_vmcs, enable_shadow_vmcs, bool, S_IRUGO);
  
-@@ -749,7 +1149,14 @@
+@@ -749,7 +1244,14 @@
  			return true;
  	}
  
@@ -647,7 +753,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
  		return false;
  
  	msr_bitmap_l1 = (unsigned long *)map.hva;
-@@ -2786,6 +3193,16 @@
+@@ -2786,6 +3288,16 @@
  		kvm_set_dr(vcpu, 7, vmcs12->guest_dr7);
  		vmx_guest_debugctl_write(vcpu, vmcs12->guest_ia32_debugctl &
  					       vmx_get_supported_debugctl(vcpu, false));
@@ -664,7 +770,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
  	} else {
  		kvm_set_dr(vcpu, 7, vcpu->arch.dr7);
  		vmx_guest_debugctl_write(vcpu, vmx->nested.pre_vmenter_debugctl);
-@@ -3856,6 +4273,10 @@
+@@ -3856,6 +4368,10 @@
  		copy_shadow_to_vmcs12(vmx);
  	}
  
@@ -675,7 +781,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
  	/*
  	 * The nested entry process starts with enforcing various prerequisites
  	 * on vmcs12 as required by the Intel SDM, and act appropriately when
-@@ -5184,7 +5605,8 @@
+@@ -5184,7 +5700,8 @@
  
  	vmx_switch_vmcs(vcpu, &vmx->vmcs01);
  
@@ -685,7 +791,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
  
  	/*
  	 * Update any VMCS fields that might have changed while vmcs02 was the
-@@ -6643,7 +7065,20 @@
+@@ -6643,7 +7160,20 @@
  	case EXIT_REASON_IO_INSTRUCTION:
  		return nested_vmx_exit_handled_io(vcpu, vmcs12);
  	case EXIT_REASON_GDTR_IDTR: case EXIT_REASON_LDTR_TR:
@@ -707,7 +813,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
  	case EXIT_REASON_MSR_READ:
  	case EXIT_REASON_MSR_WRITE:
  	case EXIT_REASON_MSR_READ_IMM:
-@@ -6747,6 +7182,20 @@
+@@ -6747,6 +7277,25 @@
  	if (nested_vmx_l0_wants_exit(vcpu, exit_reason))
  		return false;
  
@@ -724,6 +830,11 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
 +	     exit_reason.basic == EXIT_REASON_LDTR_TR) &&
 +	    lab_l2_desc_user(vcpu))
 +		return true;
++	/* Not reflected and not done yet: handle_io() takes it from here. */
++	if (exit_reason.basic == EXIT_REASON_IO_INSTRUCTION &&
++	    nested_vmx_exit_handled_io(vcpu, get_vmcs12(vcpu)) &&
++	    lab_l2_io(vcpu))
++		return false;
 +
  	/* If L1 doesn't want the exit, handle it in L0. */
  	if (!nested_vmx_l1_wants_exit(vcpu, exit_reason))
@@ -741,7 +852,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.h b/arch/x86/kvm/vmx/nested.h
  #endif /* __KVM_X86_VMX_NESTED_H */
 diff --color -ruN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
 --- a/arch/x86/kvm/vmx/vmx.c	2026-12-03 10:09:04.000000000 +0100
-+++ b/arch/x86/kvm/vmx/vmx.c	2026-12-03 15:37:16.163508929 +0100
++++ b/arch/x86/kvm/vmx/vmx.c	2026-12-03 15:55:55.344188724 +0100
 @@ -130,6 +130,216 @@
  static bool __read_mostly lab_db_passthrough = true;
  module_param(lab_db_passthrough, bool, 0444);
@@ -1054,7 +1165,107 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
  	find_uret_msr:
  		msr = vmx_find_uret_msr(vmx, msr_index);
  		if (msr)
-@@ -5787,6 +6045,29 @@
+@@ -5704,6 +5962,89 @@
+ 	return 0;
+ }
+ 
++/*
++ * beemu: answer a read of port 0x61 in the kernel when its value cannot
++ * have changed since userspace last gave it.
++ *
++ * Port 0x61 is the one port a program reads just to see what a port read
++ * costs: it is always there and reading it does nothing. With the timers
++ * in userspace every read went there, on a machine whose devices live on
++ * one thread: 60,000 cycles and more, against a couple of thousand.
++ *
++ * What the port shows: bit 0 the gate of timer channel 2, bit 1 the speaker
++ * enable, bit 4 a refresh bit that toggles every 15 microseconds, bit 5
++ * channel 2's output. Bits 0 and 1 change only by a write to the port. Bit
++ * 5 changes on its own only while channel 2 counts, which it does only with
++ * the gate open, and otherwise by a write to the timer (0x42, 0x43, or
++ * their aliases at 0x52, 0x53). So: any such write forgets the value; a
++ * read that goes to userspace is remembered if no such write came since;
++ * and a remembered value with the gate closed is good, with bit 4 taken
++ * from the clock. A guest calibrating against channel 2, gate open, always
++ * reaches userspace.
++ *
++ * Returns true if the access was completed here.
++ */
++static bool __read_mostly lab_port61 = true;
++module_param(lab_port61, bool, 0644);
++
++static bool lab_pio(struct kvm_vcpu *vcpu, int size, unsigned int port, int in)
++{
++	struct kvm_vmx *kvmx = to_kvm_vmx(vcpu->kvm);
++	struct lab_l1 *l = &to_vmx(vcpu)->lab_l1;
++	u8 *data = vcpu->arch.pio_data;
++	u32 v;
++
++	/* For lab_l2_io(): what L1 does itself while a read of L2's waits. */
++	if (!is_guest_mode(vcpu) && l->pend == LAB_PEND_IO) {
++		if (in && size == 1 && port == 0x61)
++			l->io_l1++;
++		else
++			l->io_l1_other++;
++	}
++
++	/* This vCPU's last read came back from userspace into the PIO page. */
++	if (l->p61_capture) {
++		l->p61_capture = false;
++		/* Only if that read is still the last thing the page held. */
++		if (l->p61_gen == READ_ONCE(kvmx->lab_p61_gen) &&
++		    vcpu->arch.pio.in && vcpu->arch.pio.port == 0x61 &&
++		    vcpu->arch.pio.size == 1 && vcpu->arch.pio.count == 0)
++			WRITE_ONCE(kvmx->lab_p61, 0x100 | data[0]);
++	}
++
++	if (!in) {
++		if (port == 0x61 || port == 0x42 || port == 0x43 ||
++		    port == 0x52 || port == 0x53) {
++			WRITE_ONCE(kvmx->lab_p61_gen, kvmx->lab_p61_gen + 1);
++			WRITE_ONCE(kvmx->lab_p61, 0);
++		}
++		return false;
++	}
++
++	if (!lab_port61 || size != 1 || port != 0x61 || vcpu->guest_debug)
++		return false;
++
++	v = READ_ONCE(kvmx->lab_p61);
++	if (!(v & 0x100) || (v & 1)) {
++		l->p61_capture = true;
++		l->p61_gen = READ_ONCE(kvmx->lab_p61_gen);
++		return false;
++	}
++
++	v &= 0xef;
++	if (div_u64(ktime_get_ns(), 15085) & 1)
++		v |= 0x10;
++	/* Where a read that went to userspace would have left it. */
++	data[0] = v;
++	kvm_rax_write(vcpu, (kvm_rax_read(vcpu) & ~0xffull) | v);
++	if (is_guest_mode(vcpu))
++		/* As L1 steps over it; see lab_l2_cpuid() in nested.c. */
++		vmx_skip_emulated_instruction(vcpu);
++	else
++		kvm_skip_emulated_instruction(vcpu);
++	return true;
++}
++
+ static int handle_io(struct kvm_vcpu *vcpu)
+ {
+ 	unsigned long exit_qualification;
+@@ -5722,6 +6063,9 @@
+ 	size = (exit_qualification & 7) + 1;
+ 	in = (exit_qualification & 8) != 0;
+ 
++	if (lab_pio(vcpu, size, port, in))
++		return 1;
++
+ 	return kvm_fast_pio(vcpu, size, port, in);
+ }
+ 
+@@ -5787,6 +6131,29 @@
  	 */
  	BUILD_BUG_ON(KVM_POSSIBLE_CR4_GUEST_BITS & X86_CR4_UMIP);
  
@@ -1084,7 +1295,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
  	WARN_ON_ONCE(!kvm_is_cr4_bit_set(vcpu, X86_CR4_UMIP));
  	return kvm_emulate_instruction(vcpu, 0);
  }
-@@ -5949,8 +6230,12 @@
+@@ -5949,8 +6316,12 @@
  	/*
  	 * exc_debug expects dr6 to be cleared after it runs, avoid that it sees
  	 * a stale dr6 from the guest.
@@ -1098,7 +1309,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
  }
  
  void vmx_set_dr7(struct kvm_vcpu *vcpu, unsigned long val)
-@@ -7746,7 +8031,7 @@
+@@ -7746,7 +8117,7 @@
  	vcpu->arch.regs_dirty = 0;
  
  	if (run_flags & KVM_RUN_LOAD_GUEST_DR6)
@@ -1107,7 +1318,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
  
  	if (run_flags & KVM_RUN_LOAD_DEBUGCTL)
  		vmx_reload_guest_debugctl(vcpu);
-@@ -8443,6 +8728,19 @@
+@@ -8443,6 +8814,19 @@
  		if (!nested_cpu_has2(vmcs12, SECONDARY_EXEC_DESC))
  			return X86EMUL_CONTINUE;
  
@@ -1127,7 +1338,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
  		if (info->intercept == x86_intercept_lldt ||
  		    info->intercept == x86_intercept_ltr ||
  		    info->intercept == x86_intercept_sldt ||
-@@ -8797,6 +9095,18 @@
+@@ -8797,6 +9181,18 @@
  	store_idt(&dt);
  	host_idt_base = dt.address;
  
@@ -1148,8 +1359,8 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
  	if (boot_cpu_has(X86_FEATURE_MPX)) {
 diff --color -ruN a/arch/x86/kvm/vmx/vmx.h b/arch/x86/kvm/vmx/vmx.h
 --- a/arch/x86/kvm/vmx/vmx.h	2026-12-03 10:09:04.000000000 +0100
-+++ b/arch/x86/kvm/vmx/vmx.h	2026-12-03 15:27:31.987958279 +0100
-@@ -197,6 +197,93 @@
++++ b/arch/x86/kvm/vmx/vmx.h	2026-12-03 15:55:28.784207887 +0100
+@@ -197,6 +197,108 @@
  #endif
  };
  
@@ -1219,9 +1430,11 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.h b/arch/x86/kvm/vmx/vmx.h
 +	u8 seen;
 +	/* L1 answered differently once: its register, for good. */
 +	bool bad;
++	/* For a register L0 has no value of its own for: L1's answer. */
++	u64 val;
 +};
 +
-+enum { LAB_PEND_NONE, LAB_PEND_MSR, LAB_PEND_GP };
++enum { LAB_PEND_NONE, LAB_PEND_MSR, LAB_PEND_GP, LAB_PEND_IO };
 +
 +struct lab_l1 {
 +	struct lab_msr_ent msr[LAB_MSR_SLOTS];
@@ -1233,6 +1446,19 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.h b/arch/x86/kvm/vmx/vmx.h
 +	u8 gp_seen;
 +	bool gp_bad;
 +
++	/*
++	 * A read of port 0x61 by L2: L1 reads the port once itself and hands
++	 * the value on. io_l1 counts L1's own port reads while one is pending.
++	 */
++	u64 io_vmptr;
++	unsigned long io_confirmed;
++	u8 io_seen;
++	bool io_bad;
++	u8 io_l1, io_l1_other;
++	/* This vCPU's last read of port 0x61 went to userspace. */
++	bool p61_capture;
++	u32 p61_gen;
++
 +	/* What was handed to L1 last, to be checked when it resumes L2. */
 +	u8 pend;
 +	u32 p_msr;
@@ -1243,7 +1469,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.h b/arch/x86/kvm/vmx/vmx.h
  struct vcpu_vmx {
  	struct kvm_vcpu       vcpu;
  	struct vcpu_vt	      vt;
-@@ -289,6 +376,22 @@
+@@ -289,6 +391,22 @@
  
  	/* ve_info must be page aligned. */
  	struct vmx_ve_information *ve_info;
@@ -1266,7 +1492,21 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.h b/arch/x86/kvm/vmx/vmx.h
  };
  
  struct kvm_vmx {
-@@ -409,6 +512,10 @@
+@@ -299,6 +417,13 @@
+ 	gpa_t ept_identity_map_addr;
+ 	/* Posted Interrupt Descriptor (PID) table for IPI virtualization */
+ 	u64 *pid_table;
++
++	/*
++	 * beemu: port 0x61 as userspace last answered it (bit 8: valid), and
++	 * a count of the writes that can change it; see lab_pio() in vmx.c.
++	 */
++	u32 lab_p61;
++	u32 lab_p61_gen;
+ };
+ 
+ static __always_inline struct vcpu_vt *to_vt(struct kvm_vcpu *vcpu)
+@@ -409,6 +534,10 @@
  
  	val |= vcpu->arch.host_debugctl & VMX_HOST_OWNED_DEBUGCTL_BITS;
  	vmcs_write64(GUEST_IA32_DEBUGCTL, val);

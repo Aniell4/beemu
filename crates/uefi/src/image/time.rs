@@ -5,8 +5,10 @@ use crate::arch::{inb, inl, outb, rdtsc};
 use crate::efi::{Time, UNSPECIFIED_TIMEZONE};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// The chipset's ACPI timer, 3.579545 MHz, 32 bits wide.
-const PM_TIMER: u16 = 0x608;
+/// The chipset's ACPI timer, 3.579545 MHz, 32 bits wide. The address is
+/// `beemu_devices::acpi_pm::PM_TMR`; this image is built without that crate,
+/// and a wrong port here reads 0xFFFFFFFF and calibrates the clock to nothing.
+const PM_TIMER: u16 = 0x1808;
 const PM_TIMER_HZ: u64 = 3_579_545;
 
 static TSC_HZ: AtomicU64 = AtomicU64::new(1_000_000_000);
