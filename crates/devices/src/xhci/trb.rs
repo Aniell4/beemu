@@ -38,10 +38,26 @@ pub const TRB_SIZE: u64 = 16;
 
 impl Trb {
     pub fn read(bus: &dyn Bus, at: u64) -> Self {
+        // The mirror of `write`: the control field, with the cycle bit, is
+        // read *first*. Software fills an entry in while the controller is
+        // running, parameter first and cycle bit last, so a reader that takes
+        // the parameter first can get last lap's parameter alongside this
+        // lap's cycle bit, and act on a block that was never written.
+        //
+        // Windows' driver hands a transfer ring fresh segments as it goes,
+        // retargeting the Link at a segment's end each lap. A torn read of
+        // that Link sent the mouse's endpoint into a segment already freed and
+        // reused for code; the mouse froze for good while the keyboard kept
+        // working. Nested under Windows' hypervisor a vCPU can be preempted
+        // between the two writes, which made the window wide enough to hit
+        // within the hour.
+        let control = bus.read32(at + 12);
+        // x86 keeps loads in order; this keeps the compiler from undoing it.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
         Self {
             parameter: u64::from(bus.read32(at)) | (u64::from(bus.read32(at + 4)) << 32),
             status: bus.read32(at + 8),
-            control: bus.read32(at + 12),
+            control,
         }
     }
 
@@ -244,6 +260,7 @@ impl ConsumerRing {
             }
             if trb.kind() == kind::LINK {
                 self.dequeue = trb.parameter & !0xF;
+                super::trace(|| format!("link {at:#x} -> {:#x}", self.dequeue));
                 if trb.toggles_cycle() {
                     self.cycle = !self.cycle;
                 }
@@ -370,6 +387,55 @@ mod tests {
             t.set_cycle(*cycle);
             t.write(bus, at + i as u64 * TRB_SIZE);
         }
+    }
+
+    /// Memory that records the order it was read in.
+    struct Watched {
+        ram: PhysBus,
+        reads: std::cell::RefCell<Vec<u64>>,
+    }
+
+    impl Bus for Watched {
+        fn read8(&self, a: u64) -> u8 {
+            self.reads.borrow_mut().push(a);
+            self.ram.read8(a)
+        }
+        fn read16(&self, a: u64) -> u16 {
+            self.reads.borrow_mut().push(a);
+            self.ram.read16(a)
+        }
+        fn read32(&self, a: u64) -> u32 {
+            self.reads.borrow_mut().push(a);
+            self.ram.read32(a)
+        }
+        fn write8(&mut self, a: u64, v: u8) {
+            self.ram.write8(a, v)
+        }
+        fn write16(&mut self, a: u64, v: u16) {
+            self.ram.write16(a, v)
+        }
+        fn write32(&mut self, a: u64, v: u32) {
+            self.ram.write32(a, v)
+        }
+        fn read_bytes(&self, a: u64, dst: &mut [u8]) {
+            self.reads.borrow_mut().push(a);
+            self.ram.read_bytes(a, dst)
+        }
+        fn write_bytes(&mut self, a: u64, src: &[u8]) {
+            self.ram.write_bytes(a, src)
+        }
+    }
+
+    /// The cycle bit is read before anything it vouches for. Read the other
+    /// way round, a block software was halfway through writing passes as
+    /// complete with last lap's address in it — what froze the mouse.
+    #[test]
+    fn the_cycle_bit_is_read_before_the_rest_of_the_block() {
+        let bus = Watched { ram: PhysBus::new(1 << 16), reads: Default::default() };
+        Trb::read(&bus, 0x1000);
+        let reads = bus.reads.borrow();
+        assert_eq!(reads.first(), Some(&0x100C), "read order {reads:x?}");
+        assert_eq!(reads.len(), 4, "each field read once: {reads:x?}");
     }
 
     /// A consumer stops at the first entry software has not produced, rather
