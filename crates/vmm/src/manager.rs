@@ -276,9 +276,9 @@ pub fn launch_command(exe: &Path, c: &MachineConfig) -> Vec<String> {
     v.push("--tpm".into());
     v.push(if c.tpm { "on" } else { "off" }.into());
     v.push("--secure-boot".into());
+    v.push(if c.secure_boot { "on" } else { "off" }.into());
     v.push("--vbs".into());
     v.push(if c.vbs { "on" } else { "off" }.into());
-    v.push(if c.secure_boot { "on" } else { "off" }.into());
     v.push("--resolution".into());
     v.push(resolution_text(c.resolution));
     v.push("--passthrough".into());
