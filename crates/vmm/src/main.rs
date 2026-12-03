@@ -1693,6 +1693,22 @@ fn main() {
     // see that same memory. Everything downstream of here is identical either
     // way: the same devices, the same firmware, the same boot path.
     let kvm_requested = env::var("BEEMU_KVM").is_ok();
+    // A guest that runs the hypervisor (VBS/HVCI) is timed differently: the
+    // secure kernel's TSC synchronisation does not survive the compensated
+    // clock. The host module takes the switch; a stock kernel has no such
+    // parameter and keeps its ordinary timing.
+    if kvm_requested {
+        let vbs = env::var("BEEMU_VBS").is_ok_and(|v| v == "on" || v == "1");
+        let setting = if vbs { "N" } else { "Y" };
+        match std::fs::write("/sys/module/kvm_intel/parameters/lab_cpuid_compensate", setting)
+        {
+            Ok(()) if vbs => eprintln!(
+                "beemu: VBS guest: CPUID timing compensation off on the host module"
+            ),
+            Ok(()) => {}
+            Err(e) => eprintln!("beemu: CPUID timing compensation not set: {e}"),
+        }
+    }
     // How many processors: `BEEMU_CPUS`, four if it is not given, never more
     // than the host can run at once. One is a machine nobody has bought in
     // fifteen years, and the count every check for a virtual machine looks at

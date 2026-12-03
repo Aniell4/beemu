@@ -80,6 +80,10 @@ pub struct MachineConfig {
     pub tpm: bool,
     /// Secure Boot switched on in the firmware's settings (UEFI only).
     pub secure_boot: bool,
+    /// The guest runs the hypervisor for VBS/HVCI. The host's CPUID timing
+    /// compensation is switched off for it: the secure kernel's TSC
+    /// synchronisation does not survive the compensated clock.
+    pub vbs: bool,
     /// The monitor's preferred mode, which the firmware starts the display
     /// in; `None` for the host's own monitor's.
     pub resolution: Option<(u32, u32)>,
@@ -111,6 +115,7 @@ impl Default for MachineConfig {
             // the host has a platform key to enroll; a host in setup mode
             // leaves the machine in setup mode too.
             secure_boot: true,
+            vbs: false,
             resolution: None,
             passthrough: None,
             boot_image: None,
@@ -158,6 +163,7 @@ impl MachineConfig {
         }
         c.tpm = var("BEEMU_TPM").is_none_or(|v| v != "off" && v != "0");
         c.secure_boot = var("BEEMU_SECUREBOOT").is_some_and(|v| v == "on" || v == "1");
+        c.vbs = var("BEEMU_VBS").is_some_and(|v| v == "on" || v == "1");
         c.resolution = var("BEEMU_RESOLUTION").and_then(|v| parse_resolution(&v));
         c.passthrough = var("BEEMU_PASSTHROUGH").filter(|v| !v.is_empty());
         if var("BEEMU_NETWORK").is_some_and(|v| v == "none") {
@@ -218,6 +224,7 @@ impl MachineConfig {
                 },
                 "--tpm" => self.tpm = it.next().as_deref() != Some("off"),
                 "--secure-boot" => self.secure_boot = it.next().as_deref() == Some("on"),
+                "--vbs" => self.vbs = it.next().as_deref() == Some("on"),
                 // `WxH`, or `host` for the host's monitor's.
                 "--resolution" => self.resolution = it.next().and_then(|v| parse_resolution(&v)),
                 // A PCI address, or `none`.
@@ -311,6 +318,7 @@ impl MachineConfig {
         );
         put("BEEMU_TPM", if self.tpm { "on" } else { "off" });
         put("BEEMU_SECUREBOOT", if self.secure_boot { "on" } else { "off" });
+        put("BEEMU_VBS", if self.vbs { "on" } else { "off" });
         match self.resolution {
             Some((w, h)) => put("BEEMU_RESOLUTION", format!("{w}x{h}")),
             None => std::env::remove_var("BEEMU_RESOLUTION"),
