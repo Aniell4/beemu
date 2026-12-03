@@ -28,6 +28,12 @@ pub enum Stop {
     Failed(&'static str),
 }
 
+/// The I/O APIC's EOI register. A broadcast EOI the kernel hands back
+/// (`Exit::IoapicEoi`) is delivered as a write of the vector here: it is
+/// exactly what the register means, and what the guest writes itself when it
+/// suppresses the broadcast and acknowledges the I/O APIC directly.
+pub const IOAPIC_EOI: u64 = 0xFEC0_0040;
+
 /// The registers the machine answers for itself.
 ///
 /// The kernel's model of these is wrong in both directions. Values it answers
@@ -366,6 +372,10 @@ impl Machine {
                     }
                     serviced(bus);
                 }
+                Exit::IoapicEoi { vector } => {
+                    bus.write32(IOAPIC_EOI, u32::from(vector));
+                    serviced(bus);
+                }
                 Exit::Rdmsr { index } => {
                     let value = self
                         .msrs
@@ -647,6 +657,14 @@ pub mod processors {
                             if !write {
                                 // SAFETY: as above.
                                 unsafe { vcpu.mmio_data(len as usize) }.copy_from_slice(&answer);
+                            }
+                        }
+                        // See `IOAPIC_EOI`.
+                        Exit::IoapicEoi { vector } => {
+                            let data = u32::from(vector).to_le_bytes().to_vec();
+                            let eoi = Access::Mmio { addr: IOAPIC_EOI, len: 4, write: true };
+                            if ask(eoi, data).is_none() {
+                                return;
                             }
                         }
                         Exit::Rdmsr { index } => {

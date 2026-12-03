@@ -57,17 +57,36 @@ const FEDATA: u64 = 0x3C;
 const FEADDR: u64 = 0x40;
 const FEUADDR: u64 = 0x48;
 const PMEN: u64 = 0x64;
+const PLMBASE: u64 = 0x68;
+const PLMLIMIT: u64 = 0x6C;
+const PHMBASE: u64 = 0x70;
+const PHMBASE_HI: u64 = PHMBASE + 4;
+const PHMLIMIT: u64 = 0x78;
+const PHMLIMIT_HI: u64 = PHMLIMIT + 4;
+/// PMEN: enable protected memory (written), and its status (read).
+const PMEN_EPM: u32 = 1 << 31;
+const PMEN_PRS: u32 = 1 << 0;
+/// Protected regions are programmed in megabytes.
+const PMR_GRANULE: u64 = 0xF_FFFF;
 const IQH: u64 = 0x80;
 const IQT: u64 = 0x88;
 const IQA: u64 = 0x90;
 const ICS: u64 = 0x9C;
 const IRTA: u64 = 0xB8;
 const PQA: u64 = 0xC0;
-const IVA: u64 = 0x100;
-const IOTLB: u64 = 0x108;
-// The fault-recording registers, which read as empty: a recorded fault is
-// reported through FSTS and the fault-event registers only.
-const FAULT_RECORDS: u64 = 0x200;
+// The IOTLB and fault-recording registers sit where the board's unit has
+// them, clear of 0x100-0x21F: that block is the unit's memory-type
+// registers, which Windows' hypervisor programs whether or not they are
+// implemented (on the board they read zero, as here). At 0x100 and 0x200
+// its writes landed on the IOTLB and fault registers.
+const IVA: u64 = 0x500;
+const IOTLB: u64 = 0x508;
+/// The one fault-recording register, 128 bits: the faulting page, then the
+/// source, reason and type, with the Fault bit at the top.
+const FAULT_RECORDS: u64 = 0x400;
+const FAULT_RECORD_PAGE_HI: u64 = FAULT_RECORDS + 4;
+const FAULT_RECORD_HI: u64 = FAULT_RECORDS + 8;
+const FAULT_RECORD_TOP: u64 = FAULT_RECORDS + 12;
 
 // The high halves of the 64-bit registers. A match pattern cannot be an
 // arithmetic expression, and the machine may deliver either half.
@@ -106,14 +125,30 @@ const GSTS_SRS: u32 = 1 << 30;
 const GSTS_SIRTPS: u32 = 1 << 24;
 const GSTS_CFIS: u32 = 1 << 23;
 
-// Fault status: a fault happened, and why (the reason is bits 4:3).
-const FSTS_FAULT: u32 = 1 << 0;
-const FECTL_CLEAR: u32 = 1 << 31;
+// Fault status. PPF says a fault record holds a fault and follows the
+// record's Fault bit; PFO says one arrived while it was full. The
+// queue-error bits (IQE, ICE, ITE) are cleared by writing one, as PFO is.
+//
+// A fault used to be reported as PFO with its details written into
+// FEADDR, the address the fault *interrupt* is sent to: the hypervisor that
+// had just programmed that address read back an overflow and a different
+// address.
+const FSTS_PFO: u32 = 1 << 0;
+const FSTS_PPF: u32 = 1 << 1;
+const FSTS_W1C: u32 = FSTS_PFO | (1 << 4) | (1 << 5) | (1 << 6);
+// Fault event control: the interrupt mask, and the pending bit the unit
+// sets when a fault is recorded.
+const FECTL_IM: u32 = 1 << 31;
+const FECTL_IP: u32 = 1 << 30;
 
-/// Fault reasons, in the encoding the status register uses.
-pub const FAULT_PRESENT: u32 = 1; // a table entry was not present
-pub const FAULT_WRITE: u32 = 2; // a write to a read-only page
-pub const FAULT_CONTEXT: u32 = 4; // no present context entry for the device
+/// Fault reasons, in the architecture's encoding.
+pub const FAULT_ROOT: u32 = 0x1; // the root entry is not present
+pub const FAULT_CONTEXT: u32 = 0x2; // the context entry is not present
+pub const FAULT_WRITE: u32 = 0x5; // a write to a page without write permission
+pub const FAULT_PRESENT: u32 = 0x6; // a read through a page that is not present
+const FAULT_IRT_INDEX: u32 = 0x21; // a remapped interrupt's index is past the table
+const FAULT_IRTE_ABSENT: u32 = 0x22; // its table entry is not present
+const FAULT_COMPAT_BLOCKED: u32 = 0x25; // a compatibility-format interrupt, not allowed
 
 // The invalidation queue. Head and tail are byte offsets of 128-bit
 // descriptors (bits 18:4); the queue is 2^QS pages long.
@@ -124,6 +159,7 @@ const IQA_BASE: u64 = 0x000F_FFFF_FFFF_F000;
 // The invalidation wait descriptor: type 5, with "write the status data to
 // the status address" (SW) and "raise the completion" (IF) flags.
 const INV_WAIT: u64 = 5;
+const INV_IEC: u64 = 4;
 const INV_WAIT_IF: u64 = 1 << 4;
 const INV_WAIT_SW: u64 = 1 << 5;
 // Invalidation completion status: a wait descriptor with IF completed.
@@ -139,6 +175,8 @@ pub struct Iommu {
     gcmd: u32,
     fsts: u32,
     fectl: u32,
+    /// The fault-recording register, low and high halves.
+    fault_record: (u64, u64),
     root: u64,
     irta: u64,
     iqa: u64,
@@ -150,6 +188,9 @@ pub struct Iommu {
     ics: u32,
     pqa: u64,
     pmen: u64,
+    /// The protected low and high memory regions, as base and limit.
+    plm: (u32, u32),
+    phm: (u64, u64),
     feedata: u32,
     feaddr: u64,
     feuaddr: u32,
@@ -161,6 +202,16 @@ pub struct Iommu {
     srs: bool,
     sirtps: bool,
     cfis: bool,
+    /// The interrupt remapping table in force: IRTA as it was when software
+    /// last set the table pointer.
+    irt: u64,
+    /// Whether the unit offers interrupt remapping. Only a machine whose I/O
+    /// APIC is beemu's can honour it; see `crate::ioapic`.
+    remapping: bool,
+    /// Something a remapped interrupt depends on changed — the table, the
+    /// enables, or an invalidation of the interrupt entry cache — and the
+    /// routes built from it must be built again.
+    irq_routes_stale: bool,
 }
 
 impl Default for Iommu {
@@ -174,7 +225,9 @@ impl Iommu {
         Self {
             gcmd: 0,
             fsts: 0,
-            fectl: 0,
+            // The fault event starts masked, as the unit comes out of reset.
+            fectl: FECTL_IM,
+            fault_record: (0, 0),
             root: 0,
             irta: 0,
             iqa: 0,
@@ -184,6 +237,8 @@ impl Iommu {
             ics: 0,
             pqa: 0,
             pmen: 0,
+            plm: (0, 0),
+            phm: (0, 0),
             feedata: 0,
             feaddr: 0,
             feuaddr: 0,
@@ -191,11 +246,96 @@ impl Iommu {
             srs: false,
             sirtps: false,
             cfis: false,
+            irt: 0,
+            remapping: false,
+            irq_routes_stale: false,
         }
     }
 
     fn enabled(&self) -> bool {
         self.gcmd & GCMD_TE != 0
+    }
+
+    /// Offer interrupt remapping. Only for a machine whose I/O APIC is
+    /// beemu's and which delivers every interrupt message through
+    /// [`Iommu::remap`].
+    pub fn offer_interrupt_remapping(&mut self) {
+        self.remapping = true;
+    }
+
+    /// Whether interrupt remapping is offered.
+    pub fn remaps_interrupts(&self) -> bool {
+        self.remapping
+    }
+
+    /// Whether the routes built from remapped messages need building again,
+    /// and clear the mark.
+    pub fn take_irq_routes_stale(&mut self) -> bool {
+        std::mem::take(&mut self.irq_routes_stale)
+    }
+
+    /// Turn an interrupt message, as a device or the I/O APIC writes it, into
+    /// the one the processors receive. `None` means the unit blocked it, and
+    /// the reason is in the fault record.
+    ///
+    /// Remapping off, the message goes through as it is. On, a remappable
+    /// message names an entry in the table (its index in the address, plus
+    /// the data's sub-handle when the address says so), and the entry holds
+    /// the destination, vector, delivery and trigger mode; a compatibility
+    /// message goes through only if software allowed them (GCMD.CFI).
+    ///
+    /// The destination comes back as KVM's x2APIC form takes it: low eight
+    /// bits where an xAPIC message has them, the rest in the address's upper
+    /// half. With extended interrupt mode off only the eight bits exist.
+    ///
+    /// Source validation is not done: every message here comes from the
+    /// device it says, so the check could only ever pass.
+    pub fn remap(&mut self, bus: &dyn Bus, address: u64, data: u32, source: u16) -> Option<(u64, u32)> {
+        const FORMAT_REMAPPABLE: u64 = 1 << 4;
+        const SUB_HANDLE_VALID: u64 = 1 << 3;
+        const EIME: u64 = 1 << 11;
+        if !self.remapping || self.gcmd & GCMD_IRE == 0 {
+            return Some((address, data));
+        }
+        if address & FORMAT_REMAPPABLE == 0 {
+            if self.cfis {
+                return Some((address, data));
+            }
+            self.record(source, FAULT_COMPAT_BLOCKED, 0, true);
+            return None;
+        }
+        let mut index = ((address >> 5) & 0x7FFF) | (((address >> 2) & 1) << 15);
+        if address & SUB_HANDLE_VALID != 0 {
+            index += u64::from(data & 0xFFFF);
+        }
+        let entries = 1u64 << ((self.irt & 0xF) + 1);
+        if index >= entries {
+            self.record(source, FAULT_IRT_INDEX, index << 48, true);
+            return None;
+        }
+        let at = (self.irt & ADDR) + index * 16;
+        let entry = self.read_table(bus, at);
+        if entry & 1 == 0 {
+            self.record(source, FAULT_IRTE_ABSENT, index << 48, true);
+            return None;
+        }
+        let dest_mode = (entry >> 2) & 1;
+        let hint = (entry >> 3) & 1;
+        let level = (entry >> 4) & 1;
+        let delivery = ((entry >> 5) & 0x7) as u32;
+        let vector = ((entry >> 16) & 0xFF) as u32;
+        let dest = if self.irt & EIME != 0 {
+            entry >> 32
+        } else {
+            (entry >> 40) & 0xFF
+        };
+        let address = 0xFEE0_0000
+            | ((dest & 0xFF) << 12)
+            | (hint << 3)
+            | (dest_mode << 2)
+            | ((dest & 0xFFFF_FF00) << 32);
+        let trigger = if level != 0 { (1 << 15) | (1 << 14) } else { 0 };
+        Some((address, vector | (delivery << 8) | trigger))
     }
 
     /// Descriptors were queued and have not been carried out yet.
@@ -236,13 +376,19 @@ impl Iommu {
                     self.ics |= ICS_IWC;
                 }
             }
+            // An interrupt entry cache invalidation: software changed the
+            // remapping table and says so. Nothing here caches entries, but
+            // the routes the kernel holds were built from them.
+            if lo & 0xF == INV_IEC {
+                self.irq_routes_stale = true;
+            }
             head = (head + IQ_DESCRIPTOR) % len;
         }
         self.iqh = head;
     }
 
-    fn fault(&mut self, requester: u16, reason: u32, iova: u64) -> Option<u64> {
-        self.record(requester, reason, iova);
+    fn fault(&mut self, requester: u16, reason: u32, iova: u64, write: bool) -> Option<u64> {
+        self.record(requester, reason, iova, write);
         None
     }
 
@@ -250,18 +396,43 @@ impl Iommu {
     /// operating system programs the unit, so the access is let through
     /// unchanged rather than dropped; the fault is still recorded, as the
     /// hardware would record it.
-    fn untranslated(&mut self, requester: u16, reason: u32, iova: u64) -> Option<u64> {
-        self.record(requester, reason, iova);
+    fn untranslated(&mut self, requester: u16, reason: u32, iova: u64, write: bool) -> Option<u64> {
+        self.record(requester, reason, iova, write);
         Some(iova)
     }
 
-    fn record(&mut self, requester: u16, reason: u32, iova: u64) {
-        self.fsts = FSTS_FAULT | (reason << 3);
-        self.feaddr = (iova & ADDR) | (u64::from(requester) << 8);
-        self.feuaddr = (iova >> 32) as u32;
+    /// Fill the fault-recording register, or note the overflow if it still
+    /// holds a fault software has not cleared. A recorded fault raises the
+    /// fault event's pending bit; the interrupt itself is not sent, so
+    /// software sees faults by reading the status, as it does with the
+    /// event masked.
+    fn record(&mut self, requester: u16, reason: u32, iova: u64, write: bool) {
+        const FAULT: u64 = 1 << 63;
+        const READ: u64 = 1 << 62;
+        if self.fault_record.1 & FAULT != 0 {
+            self.fsts |= FSTS_PFO;
+        } else {
+            let kind = if write { 0 } else { READ };
+            self.fault_record = (
+                iova & ADDR,
+                FAULT | kind | (u64::from(reason) << 32) | u64::from(requester),
+            );
+            self.fectl |= FECTL_IP;
+        }
         if beemu_mem::debug_flag!("BEEMU_IOMMUDBG") {
             eprintln!("beemu: iommu fault {reason} rid={requester:#06x} at {iova:#x}");
         }
+    }
+
+    /// Whether an untranslated access falls in an enabled protected region.
+    /// A region whose limit is below its base is empty.
+    fn protected(&self, addr: u64) -> bool {
+        if self.pmen as u32 & PMEN_EPM == 0 {
+            return false;
+        }
+        let low = (u64::from(self.plm.0), u64::from(self.plm.1) | PMR_GRANULE);
+        let high = (self.phm.0, self.phm.1 | PMR_GRANULE);
+        [low, high].iter().any(|&(base, limit)| base <= limit && (base..=limit).contains(&addr))
     }
 
     fn read_table(&self, bus: &dyn Bus, at: u64) -> u64 {
@@ -278,6 +449,13 @@ impl Iommu {
         write: bool,
     ) -> Option<u64> {
         if !self.enabled() {
+            // Untranslated DMA is still kept out of the protected regions:
+            // that is what lets a hypervisor shield its own memory before it
+            // has built any page tables. The access is blocked without a
+            // fault record, as the unit blocks it.
+            if self.protected(iova) {
+                return None;
+            }
             return Some(iova);
         }
         let bus_no = (requester >> 8) as u64;
@@ -285,12 +463,12 @@ impl Iommu {
 
         let root = self.read_table(bus, self.root + bus_no * 16);
         if root & PRESENT == 0 {
-            return self.untranslated(requester, FAULT_PRESENT, iova);
+            return self.untranslated(requester, FAULT_ROOT, iova, write);
         }
         let context_base = root & ADDR;
         let context_lo = self.read_table(bus, context_base + devfn * 16);
         if context_lo & PRESENT == 0 {
-            return self.untranslated(requester, FAULT_CONTEXT, iova);
+            return self.untranslated(requester, FAULT_CONTEXT, iova, write);
         }
         // Translation type 2 is pass-through: the device sees physical
         // addresses directly.
@@ -320,10 +498,11 @@ impl Iommu {
             let index = (iova >> shift) & 0x1FF;
             let entry = self.read_table(bus, table + index * 8);
             if entry & PRESENT == 0 {
-                return self.fault(requester, FAULT_PRESENT, iova);
+                let reason = if write { FAULT_WRITE } else { FAULT_PRESENT };
+                return self.fault(requester, reason, iova, write);
             }
             if write && entry & WRITABLE == 0 {
-                return self.fault(requester, FAULT_WRITE, iova);
+                return self.fault(requester, FAULT_WRITE, iova, write);
             }
             if level == 1 || entry & LARGE != 0 {
                 let mask = (1u64 << shift) - 1;
@@ -336,28 +515,69 @@ impl Iommu {
     }
 
     fn cap(&self) -> u64 {
-        // 256 domains (ND=2), second-level widths 39 and 48 bits (SAGAW bits
-        // 9 and 10), a 46-bit guest address (MGAW 45), zero-length reads, and
-        // one fault-recording register at FAULT_RECORDS. The fault-recording
-        // offset used to be 0x10 — the ECAP register — and the widths were
-        // one bit low. Caching mode is deliberately clear: chipsets do not
-        // set it, and nothing here caches.
-        2 | (1 << 9) | (1 << 10) | (45 << 16) | (1 << 22) | ((FAULT_RECORDS / 16) << 24)
+        // What this board's own unit reports (cap d2008c40660462 on the
+        // B560 host), less nothing: 256 domains, protected low and high
+        // memory, four-level tables only, a 39-bit guest address, zero-length
+        // reads, 2 MiB and 1 GiB pages, page-selective invalidation up to
+        // 2^18 pages, and read and write draining. Only the fault-recording
+        // offset is this model's own; its place is the unit's to choose.
+        //
+        // The first model offered far less, and Windows' hypervisor read CAP
+        // and ECAP once and never touched the unit again: "I/O remapping:
+        // hardware present, enabled false", so no DMA protection and no VBS.
+        //
+        // Caching mode stays clear: chipsets do not set it, and nothing here
+        // caches. Large pages are walked (`walk` stops at any LARGE entry);
+        // invalidations of any size are complete at once, for the same
+        // reason; draining has nothing in flight to wait for.
+        const ND_256: u64 = 2;
+        const PLMR: u64 = 1 << 5;
+        const PHMR: u64 = 1 << 6;
+        const SAGAW_48: u64 = 1 << 10;
+        const MGAW_39: u64 = 38 << 16;
+        const ZLR: u64 = 1 << 22;
+        const SLLPS_2M_1G: u64 = 3 << 34;
+        const PSI: u64 = 1 << 39;
+        const MAMV_18: u64 = 18 << 48;
+        const DWD_DRD: u64 = 3 << 54;
+        ND_256
+            | PLMR
+            | PHMR
+            | SAGAW_48
+            | MGAW_39
+            | ZLR
+            | ((FAULT_RECORDS / 16) << 24)
+            | SLLPS_2M_1G
+            | PSI
+            | MAMV_18
+            | DWD_DRD
     }
 
     fn ecap(&self) -> u64 {
-        // Queued invalidation, device IOTLB, pass-through, and the IOTLB
-        // registers' offset (IRO, in 16-byte units) — which was zero, sending
-        // a register-based IOTLB flush to the version register.
+        // As the board's unit (ecap f050da): queued invalidation,
+        // pass-through, snoop control, the IOTLB registers' offset (IRO, in
+        // 16-byte units — zero once sent a register-based IOTLB flush to the
+        // version register), and handle masks up to 15. No device IOTLB: the
+        // board's unit has none, and no device here asks for translations.
+        // Snoop control is honoured by construction: every access here is
+        // coherent.
         //
-        // Interrupt remapping is NOT advertised. Windows 11 turns it on as
-        // soon as it is offered and then programs the I/O APIC's entries in
-        // the remappable format, which KVM's in-kernel I/O APIC reads as
-        // ordinary ones: the SATA controller's interrupt went astray and
-        // Setup came up saying a media driver was missing, with its own DVD
-        // in the drive. Offering it needs the I/O APIC in user space, where
-        // its entries can be looked up in the remapping table.
-        (1 << 1) | (1 << 2) | (1 << 6) | ((IVA / 16) << 8)
+        // Interrupt remapping only where the I/O APIC is beemu's (see
+        // `offer_interrupt_remapping`). Windows 11 turns it on as soon as it
+        // is offered and then programs the I/O APIC's entries in the
+        // remappable format; KVM's in-kernel I/O APIC read those as ordinary
+        // ones, the SATA controller's interrupt went astray, and Setup came
+        // up saying a media driver was missing with its own DVD in the
+        // drive. Without it, Windows' hypervisor reported internal
+        // information 0x200000002 — bit 1 is "no interrupt remapping" — and
+        // would not offer DMA protection. Extended interrupt mode goes with
+        // it (bit 4), as on the board.
+        let ir = if self.remapping { (1 << 3) | (1 << 4) } else { 0 };
+        const QI: u64 = 1 << 1;
+        const PT: u64 = 1 << 6;
+        const SC: u64 = 1 << 7;
+        const MHMV_15: u64 = 15 << 20;
+        QI | ir | PT | SC | ((IVA / 16) << 8) | MHMV_15
     }
 
     fn gsts(&self) -> u32 {
@@ -396,8 +616,15 @@ impl Iommu {
             GSTS => self.gsts(),
             RTADDR => pair(self.root),
             RTADDR_HI => high(self.root),
-            FSTS => self.fsts,
+            FSTS => {
+                let pending = self.fault_record.1 >> 63 != 0;
+                self.fsts | if pending { FSTS_PPF } else { 0 }
+            }
             FECTL => self.fectl,
+            FAULT_RECORDS => pair(self.fault_record.0),
+            FAULT_RECORD_PAGE_HI => high(self.fault_record.0),
+            FAULT_RECORD_HI => pair(self.fault_record.1),
+            FAULT_RECORD_TOP => high(self.fault_record.1),
             FEDATA => self.feedata,
             FEADDR => pair(self.feaddr),
             FEADDR_HI => high(self.feaddr),
@@ -411,7 +638,17 @@ impl Iommu {
             IRTA_HI => high(self.irta),
             PQA => pair(self.pqa),
             PQA_HI => high(self.pqa),
-            PMEN => self.pmen as u32,
+            // The status bit follows the enable: nothing is in flight.
+            PMEN => {
+                let epm = self.pmen as u32 & PMEN_EPM;
+                epm | if epm != 0 { PMEN_PRS } else { 0 }
+            }
+            PLMBASE => self.plm.0,
+            PLMLIMIT => self.plm.1,
+            PHMBASE => pair(self.phm.0),
+            PHMBASE_HI => high(self.phm.0),
+            PHMLIMIT => pair(self.phm.1),
+            PHMLIMIT_HI => high(self.phm.1),
             // The completion status is the high half of an invalidation
             // register. Nothing is cached, so a written invalidation is
             // already complete and says so.
@@ -433,28 +670,46 @@ impl Iommu {
         let high = |old: u64, v: u32| (old & 0x0000_0000_FFFF_FFFF) | (u64::from(v) << 32);
         match offset {
             GCMD => {
-                // Only the three enables are state; the rest are commands
-                // that complete and read back clear.
-                let want = value & (GCMD_TE | GCMD_IRE | GCMD_QIE);
+                // The enables and the compatibility-format switch are state;
+                // the rest are commands that complete and read back clear.
+                let state = GCMD_TE | GCMD_IRE | GCMD_QIE | GCMD_CFI;
+                let want = value & state;
                 if value & GCMD_SRTP != 0 {
                     self.root &= ADDR;
                     self.srs = true;
                 }
                 if value & GCMD_SIRTP != 0 {
+                    self.irt = self.irta;
                     self.sirtps = true;
+                    self.irq_routes_stale = true;
                 }
-                if value & GCMD_CFI != 0 {
-                    self.cfis = true;
+                self.cfis = value & GCMD_CFI != 0;
+                if (self.gcmd ^ want) & (GCMD_IRE | GCMD_CFI) != 0 {
+                    self.irq_routes_stale = true;
                 }
-                self.gcmd = (self.gcmd & !(GCMD_TE | GCMD_IRE | GCMD_QIE)) | want;
+                self.gcmd = (self.gcmd & !state) | want;
                 if beemu_mem::debug_flag!("BEEMU_IOMMUDBG") {
                     eprintln!("beemu: iommu gcmd {value:#x} -> {:#x}", self.gcmd);
                 }
             }
+            // Only the mask is software's; the pending bit is the unit's,
+            // and drops once no fault is left to report.
             FECTL => {
-                self.fectl = value & !FECTL_CLEAR;
-                if value & FECTL_CLEAR != 0 {
-                    self.fsts = 0;
+                self.fectl = (value & FECTL_IM) | (self.fectl & FECTL_IP);
+            }
+            FSTS => {
+                self.fsts &= !(value & FSTS_W1C);
+                if self.fault_record.1 >> 63 == 0 && self.fsts & FSTS_PFO == 0 {
+                    self.fectl &= !FECTL_IP;
+                }
+            }
+            // Writing one to the Fault bit releases the record.
+            FAULT_RECORD_TOP => {
+                if value & (1 << 31) != 0 {
+                    self.fault_record.1 &= !(1 << 63);
+                    if self.fsts & FSTS_PFO == 0 {
+                        self.fectl &= !FECTL_IP;
+                    }
                 }
             }
             FEDATA => self.feedata = value,
@@ -467,7 +722,14 @@ impl Iommu {
             }
             // Write one to clear, as the status registers are.
             ICS => self.ics &= !value,
-            PMEN => self.pmen = u64::from(value),
+            PMEN => self.pmen = u64::from(value & PMEN_EPM),
+            // Megabyte granularity: the low twenty bits are not writable.
+            PLMBASE => self.plm.0 = value & !(PMR_GRANULE as u32),
+            PLMLIMIT => self.plm.1 = value & !(PMR_GRANULE as u32),
+            PHMBASE => self.phm.0 = low(self.phm.0, value) & !PMR_GRANULE,
+            PHMBASE_HI => self.phm.0 = high(self.phm.0, value) & !PMR_GRANULE,
+            PHMLIMIT => self.phm.1 = low(self.phm.1, value) & !PMR_GRANULE,
+            PHMLIMIT_HI => self.phm.1 = high(self.phm.1, value) & !PMR_GRANULE,
             FEUADDR => self.feuaddr = value,
             RTADDR => self.root = low(self.root, value) & ADDR,
             RTADDR_HI => self.root = high(self.root, value) & ADDR,
@@ -492,7 +754,7 @@ impl Iommu {
 
 impl Mmio for Iommu {
     fn mmio_read(&self, offset: u64, len: u8) -> u64 {
-        if beemu_mem::debug_flag!("BEEMU_IOMMUDBG") && matches!(offset, GCMD | GSTS | IQH | IQT) {
+        if beemu_mem::debug_flag!("BEEMU_IOMMUDBG") {
             eprintln!("beemu: iommu read {offset:#x} ({len})");
         }
         match len {
@@ -667,7 +929,82 @@ mod tests {
         let (mut iommu, bus) = mapped(0x4000_0000, 0x8000, false);
         assert_eq!(iommu.translate(&bus, 0x10, 0x4000_0000, true), None);
         assert_ne!(iommu.gsts() & GSTS_TES, 0, "the unit stays enabled");
-        assert_ne!(iommu.fsts & FSTS_FAULT, 0, "a fault is recorded");
+        assert_ne!(iommu.read32(FSTS) & FSTS_PPF, 0, "a fault is recorded");
+    }
+
+    /// A fault goes in the fault-recording register — source, reason, read
+    /// or write, page — and leaves the fault-event address alone; writing
+    /// the Fault bit back releases it. It used to be written into FEADDR
+    /// and reported as an overflow.
+    #[test]
+    fn a_fault_is_recorded_where_software_reads_it() {
+        let (mut iommu, bus) = mapped(0x4000_0000, 0x8000, false);
+        iommu.write32(FEADDR, 0xFEE0_0000);
+        assert_eq!(iommu.translate(&bus, 0x10, 0x4000_0123, true), None);
+        assert_eq!(iommu.read32(FEADDR), 0xFEE0_0000, "the event address is untouched");
+        assert_eq!(iommu.read32(FSTS) & (FSTS_PPF | FSTS_PFO), FSTS_PPF);
+        assert_eq!(iommu.read64(FAULT_RECORDS), 0x4000_0000);
+        let hi = iommu.read64(FAULT_RECORD_HI);
+        assert_eq!(hi & 0xFFFF, 0x10, "the source");
+        assert_eq!((hi >> 32) & 0xFF, u64::from(FAULT_WRITE), "the reason");
+        assert_eq!(hi >> 62, 0b10, "a fault, on a write");
+        assert_ne!(iommu.read32(FECTL) & FECTL_IP, 0);
+
+        // A second fault before the first is released overflows.
+        iommu.translate(&bus, 0x10, 0x4000_0000, true);
+        assert_ne!(iommu.read32(FSTS) & FSTS_PFO, 0);
+
+        iommu.write32(FAULT_RECORD_TOP, 1 << 31);
+        iommu.write32(FSTS, FSTS_PFO);
+        assert_eq!(iommu.read32(FSTS), 0, "released and cleared");
+        assert_eq!(iommu.read32(FECTL) & FECTL_IP, 0);
+    }
+
+    /// A remappable message is looked up in the table: index from the
+    /// address, vector, delivery, trigger and destination from the entry —
+    /// an x2APIC destination's high bits in the address's upper half. An
+    /// absent entry and a compatibility message (with CFI off) are blocked.
+    #[test]
+    fn interrupts_are_remapped_through_the_table() {
+        let mut bus = PhysBus::new(0x10_0000);
+        let mut iommu = Iommu::new();
+        iommu.offer_interrupt_remapping();
+        let table = 0x8000u64;
+        // Entry 3: present, logical, level, fixed, vector 0x51, dest 0x10002.
+        let entry = 1 | (1 << 2) | (1 << 4) | (0x51 << 16) | (0x0001_0002u64 << 32);
+        bus.load_ram(table + 3 * 16, &entry.to_le_bytes());
+        iommu.write64(IRTA, table | (1 << 11) | 3); // x2APIC mode, 16 entries
+        iommu.write32(GCMD, GCMD_SIRTP);
+        iommu.write32(GCMD, GCMD_IRE);
+        assert!(iommu.take_irq_routes_stale());
+
+        let message = 0xFEE0_0000 | (3 << 5) | (1 << 4);
+        let (address, data) = iommu.remap(&bus, message, 0, 0xF7).expect("remapped");
+        assert_eq!(address & 0xFFFF_FFFF, 0xFEE0_0000 | (2 << 12) | (1 << 2));
+        assert_eq!(address >> 32, 0x0001_0000, "the destination's high bits");
+        assert_eq!(data, 0x51 | (1 << 15) | (1 << 14));
+
+        let absent = 0xFEE0_0000 | (4 << 5) | (1 << 4);
+        assert_eq!(iommu.remap(&bus, absent, 0, 0xF7), None);
+        assert_ne!(iommu.read32(FSTS) & FSTS_PPF, 0, "recorded");
+        assert_eq!(iommu.remap(&bus, 0xFEE0_1000, 0x41, 0xF7), None, "compatibility blocked");
+        iommu.write32(GCMD, GCMD_IRE | GCMD_CFI);
+        assert_eq!(iommu.remap(&bus, 0xFEE0_1000, 0x41, 0xF7), Some((0xFEE0_1000, 0x41)));
+    }
+
+    /// Untranslated DMA into an enabled protected region is blocked.
+    #[test]
+    fn protected_memory_is_kept_from_untranslated_dma() {
+        let mut iommu = Iommu::new();
+        let bus = PhysBus::new(0x1000);
+        iommu.write32(PLMBASE, 0x0100_0000);
+        iommu.write32(PLMLIMIT, 0x01F0_0000);
+        assert_eq!(iommu.translate(&bus, 0x10, 0x0180_0000, true), Some(0x0180_0000), "not yet enabled");
+        iommu.write32(PMEN, PMEN_EPM);
+        assert_ne!(iommu.read32(PMEN) & PMEN_PRS, 0);
+        assert_eq!(iommu.translate(&bus, 0x10, 0x0180_0000, true), None);
+        assert_eq!(iommu.translate(&bus, 0x10, 0x01FF_FFFF, false), None, "the limit's whole megabyte");
+        assert_eq!(iommu.translate(&bus, 0x10, 0x0200_0000, false), Some(0x0200_0000));
     }
 
     /// A device with no context entry is let through unchanged: DMA can be in
@@ -676,7 +1013,7 @@ mod tests {
     fn an_unprogrammed_device_is_let_through() {
         let (mut iommu, bus) = mapped(0x4000_0000, 0x8000, true);
         assert_eq!(iommu.translate(&bus, 0x00A0, 0x1234_5000, false), Some(0x1234_5000));
-        assert_ne!(iommu.fsts & FSTS_FAULT, 0, "the miss is recorded");
+        assert_ne!(iommu.read32(FSTS) & FSTS_PPF, 0, "the miss is recorded");
     }
 
     /// Once a context exists, an address it does not map is a real fault.
@@ -684,7 +1021,7 @@ mod tests {
     fn an_unmapped_page_in_a_present_context_faults() {
         let (mut iommu, bus) = mapped(0x4000_0000, 0x8000, true);
         assert_eq!(iommu.translate(&bus, 0x10, 0x5000_0000, false), None);
-        assert_ne!(iommu.fsts & FSTS_FAULT, 0);
+        assert_ne!(iommu.read32(FSTS) & FSTS_PPF, 0);
     }
 
     #[test]

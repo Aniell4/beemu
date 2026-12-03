@@ -751,10 +751,112 @@ fn machine_command_line(args: Vec<String>) -> Vec<String> {
 /// Do what a passed-through card has asked for since the last round: map
 /// its memory, route its MSI. It needs the virtual machine, which only the
 /// run loop has.
+/// The source identifier the I/O APIC's interrupts carry, 00:1E.7, as the
+/// DMAR names it.
+const IOAPIC_SOURCE: u16 = (0x1E << 3) | 7;
+/// The passed-through card's requester identifier, behind its root port.
+const CARD_SOURCE: u16 = 0x0400;
+/// Who drives an I/O APIC pin: beemu's own devices, through the line sink,
+/// and the passed-through card's line.
+const PIN_DEVICES: u8 = 0;
+const PIN_CARD: u8 = 1;
+
+/// Interrupt delivery on a machine whose I/O APIC is beemu's (a KVM split
+/// irqchip, for interrupt remapping).
+///
+/// A pin or a device only records a message; this delivers it, with the bus
+/// in hand, because a remapped message names an entry in a table in guest
+/// memory. It also keeps the kernel's routing table in step: the kernel
+/// reports the EOI of a level-triggered vector only if a route for an I/O
+/// APIC pin names it, so the routes are rebuilt — before anything is
+/// delivered — whenever a redirection entry, the remapping table, or the
+/// card's MSI changes. Delivered first, a level interrupt acknowledged before
+/// its route arrived left its pin's remote IRR set for good.
+struct SplitIrq {
+    ioapic: Rc<RefCell<beemu::ioapic::IoApic>>,
+    irq: beemu_kvm::IrqHandle,
+    /// The card's MSI as it programmed it, before remapping.
+    card_msi: Option<(u64, u32)>,
+    card_msi_stale: bool,
+    /// The card's line: its pin, the eventfd the host signals when it fires
+    /// (and masks it), and the one that unmasks it again.
+    card_line: Option<(usize, std::os::fd::RawFd, std::os::fd::RawFd)>,
+}
+
+impl SplitIrq {
+    /// Deliver what the I/O APIC has raised, re-arm the card's line after
+    /// its EOI, and rebuild the routes first if they are stale.
+    fn deliver(&mut self, bus: &dyn beemu_mem::Bus, iommu: &RefCell<beemu::iommu::Iommu>) {
+        let stale = self.ioapic.borrow_mut().take_routes_stale()
+            | iommu.borrow_mut().take_irq_routes_stale()
+            | std::mem::take(&mut self.card_msi_stale);
+        if stale {
+            self.rebuild_routes(bus, iommu);
+        }
+        let messages = self.ioapic.borrow_mut().take_messages();
+        for m in messages {
+            let remapped = iommu.borrow_mut().remap(bus, m.address, m.data, IOAPIC_SOURCE);
+            if beemu_mem::debug_flag!("BEEMU_IRQDBG") {
+                eprintln!(
+                    "beemu: pin {} {:#x}/{:#x} -> {remapped:x?}",
+                    m.pin, m.address, m.data
+                );
+            }
+            if let Some((address, data)) = remapped {
+                if let Err(e) = self.irq.signal_msi(address, data) {
+                    eprintln!("beemu: pin {} could not interrupt: {e}", m.pin);
+                }
+            }
+        }
+        let resampled = self.ioapic.borrow_mut().take_resampled();
+        for (pin, source) in resampled {
+            if let Some((card_pin, _, unmask)) = self.card_line {
+                if source == PIN_CARD && pin == card_pin {
+                    let one = 1u64.to_ne_bytes();
+                    // SAFETY: writing eight bytes to an eventfd we own.
+                    unsafe { libc::write(unmask, one.as_ptr().cast(), 8) };
+                }
+            }
+        }
+    }
+
+    /// The card's line fired: hold its pin until the guest acknowledges it.
+    fn poll_card_line(&mut self) {
+        let Some((pin, trigger, _)) = self.card_line else { return };
+        let mut count = [0u8; 8];
+        // SAFETY: a non-blocking read of eight bytes from an eventfd we own.
+        let n = unsafe { libc::read(trigger, count.as_mut_ptr().cast(), 8) };
+        if n == 8 {
+            self.ioapic.borrow_mut().set_line(pin, PIN_CARD, true);
+        }
+    }
+
+    fn rebuild_routes(&mut self, bus: &dyn beemu_mem::Bus, iommu: &RefCell<beemu::iommu::Iommu>) {
+        let mut routes = Vec::new();
+        for m in self.ioapic.borrow().routes() {
+            if let Some((a, d)) = iommu.borrow_mut().remap(bus, m.address, m.data, IOAPIC_SOURCE) {
+                routes.push((u32::from(m.pin), a, d));
+            }
+        }
+        if let Some((address, data)) = self.card_msi {
+            if let Some((a, d)) = iommu.borrow_mut().remap(bus, address, data, CARD_SOURCE) {
+                routes.push((beemu::passthrough::Passthrough::msi_gsi(), a, d));
+            }
+        }
+        if beemu_mem::debug_flag!("BEEMU_IRQDBG") {
+            eprintln!("beemu: routes {routes:x?}");
+        }
+        if let Err(e) = self.irq.set_split_routes(&routes) {
+            eprintln!("beemu: interrupt routes not installed: {e}");
+        }
+    }
+}
+
 fn serve_passthrough(
     vm: &mut beemu_kvm::Vm,
     p: &Rc<RefCell<beemu::passthrough::Passthrough>>,
     msi_wired: &mut bool,
+    split: Option<&RefCell<SplitIrq>>,
 ) {
     use beemu::passthrough::{Need, Passthrough};
     for need in p.borrow_mut().take_needs() {
@@ -767,7 +869,14 @@ fn serve_passthrough(
                 }
             }
             Need::Msi(Some((address, data))) => {
-                if let Err(e) = vm.set_msi_routes(&[(Passthrough::msi_gsi(), address, data)]) {
+                // With remapping, the message may name a remapping table
+                // entry: it is routed as translated, when interrupts are
+                // next delivered with the bus in hand.
+                if let Some(s) = split {
+                    let mut s = s.borrow_mut();
+                    s.card_msi = Some((address, data));
+                    s.card_msi_stale = true;
+                } else if let Err(e) = vm.set_msi_routes(&[(Passthrough::msi_gsi(), address, data)]) {
                     eprintln!("beemu: passthrough: cannot route the MSI: {e}");
                     continue;
                 }
@@ -785,6 +894,11 @@ fn serve_passthrough(
             Need::Msi(None) => {
                 p.borrow_mut().msi_off();
                 *msi_wired = false;
+                if let Some(s) = split {
+                    let mut s = s.borrow_mut();
+                    s.card_msi = None;
+                    s.card_msi_stale = true;
+                }
             }
         }
     }
@@ -1223,6 +1337,7 @@ fn machine_description(
     pio: &mut PioBusImpl,
     tpm: bool,
     iommu: bool,
+    remapping: bool,
     cpus: u32,
 ) -> beemu::acpi::Machine {
     let mut pci_irqs = Vec::new();
@@ -1304,10 +1419,11 @@ fn machine_description(
         pci_irqs,
         tpm,
         iommu,
+        interrupt_remapping: remapping,
         // The cards that do DMA and sit on the root bus. The network card
         // is behind the chipset's root port, so the port's whole hierarchy
-        // is the scope. The passed-through GPU is not here: the host resolved
-        // its DMA already.
+        // is the scope. The passed-through GPU is not here (see
+        // `acpi::dmar`).
         dma_devices: vec![
             beemu::acpi::DmaDevice { devfn: 0x10, behind_bridge: false }, // 00:02.0 display
             beemu::acpi::DmaDevice { devfn: 0xA0, behind_bridge: false }, // 00:14.0 xHCI
@@ -1846,6 +1962,13 @@ fn main() {
         eprintln!("beemu: the UEFI firmware needs BEEMU_KVM");
         std::process::exit(1);
     }
+    // Interrupt remapping, and with it beemu's own I/O APIC in place of the
+    // kernel's (see `beemu::ioapic`). Only with UEFI: a BIOS machine boots
+    // through real mode, where interrupts come from the 8259 through the
+    // processor's ExtINT, and that stays with the kernel's PIC.
+    if iommu_fitted && uefi {
+        iommu.borrow_mut().offer_interrupt_remapping();
+    }
     let tpm_fitted = env::var("BEEMU_TPM").map_or(true, |v| v != "off" && v != "0");
     let mut tpm_log = None;
     if tpm_fitted {
@@ -2238,9 +2361,15 @@ fn main() {
     let lapic: Rc<RefCell<Lapic>> = Rc::new(RefCell::new(Lapic::new()));
     bus.register_mmio(Lapic::BASE, 0x1000, lapic.clone());
 
-    // IOAPIC (MMIO at 0xFEC00000).
+    // IOAPIC (MMIO at 0xFEC00000), the interpreter's. A machine with
+    // interrupt remapping has beemu's own chipset part there instead (see
+    // `beemu::ioapic`), and the bus answers with the first region that
+    // matches: registered regardless, this one took every access, and the
+    // real one never saw Windows program a single pin.
     let ioapic: Rc<RefCell<IoApic>> = Rc::new(RefCell::new(IoApic::new(lapic.clone())));
-    bus.register_mmio(IoApic::BASE, 0x1000, ioapic.clone());
+    if !iommu.borrow().remaps_interrupts() {
+        bus.register_mmio(IoApic::BASE, 0x1000, ioapic.clone());
+    }
 
     // HPET (MMIO at 0xFED00000).
     let hpet: Rc<RefCell<Hpet>> = Rc::new(RefCell::new(Hpet::new(pic.clone())));
@@ -2430,7 +2559,8 @@ fn main() {
         // assembled above rather than from a constant, because their whole
         // purpose is to carry the facts that differ between machines — which
         // line a card's interrupt pin reaches, where the memory window starts.
-        let machine = machine_description(&mut pio, tpm_fitted, iommu_fitted, cpus);
+        let remapping = iommu.borrow().remaps_interrupts();
+        let machine = machine_description(&mut pio, tpm_fitted, iommu_fitted, remapping, cpus);
         let routed: Vec<String> = machine
             .pci_irqs
             .iter()
@@ -2741,6 +2871,7 @@ fn main() {
             hpet.clone(),
             pci_hb.clone(),
             iommu.clone(),
+            pit.clone(),
             cpus,
             flash,
             passthrough,
@@ -3550,6 +3681,7 @@ fn run_on_hardware(
     hpet: Rc<RefCell<Hpet>>,
     pci_hb: Rc<RefCell<PciHostBridge>>,
     iommu: Rc<RefCell<beemu::iommu::Iommu>>,
+    pit: Rc<RefCell<Pit>>,
     cpus: u32,
     flash: Option<beemu_kvm::GuestMemory>,
     passthrough: Option<Rc<RefCell<beemu::passthrough::Passthrough>>>,
@@ -3564,8 +3696,23 @@ fn run_on_hardware(
         }
     };
     let mut vm = kvm.create_vm().expect("create vm");
-    vm.create_irqchip().expect("in-kernel irqchip");
-    vm.create_pit().expect("in-kernel timer");
+    // With interrupt remapping the I/O APIC is beemu's (see `beemu::ioapic`),
+    // and so is the interval timer: the kernel's can only deliver through
+    // the kernel's I/O APIC. Without it, all three are the kernel's.
+    let split = iommu.borrow().remaps_interrupts();
+    let ioapic = Rc::new(RefCell::new(beemu::ioapic::IoApic::new()));
+    if split {
+        vm.create_split_irqchip().expect("split irqchip");
+        bus.register_mmio(
+            beemu::ioapic::BASE,
+            beemu::ioapic::LEN,
+            ioapic.clone() as Rc<RefCell<dyn beemu_mem::Mmio>>,
+        );
+        pit.borrow_mut().use_host_clock();
+    } else {
+        vm.create_irqchip().expect("in-kernel irqchip");
+        vm.create_pit().expect("in-kernel timer");
+    }
     // The chipset's registers are the machine's to answer, not the host
     // kernel's to refuse. Without this, a read of any register the kernel has
     // no model of is answered with a fault — and Windows reads several before
@@ -3633,16 +3780,33 @@ fn run_on_hardware(
     // A passed-through card: its memory into the guest, and its line
     // interrupt to the guest's line, held until the guest acknowledges it.
     let mut msi_wired = false;
+    let split_irq = split.then(|| {
+        Rc::new(RefCell::new(SplitIrq {
+            ioapic: ioapic.clone(),
+            irq: vm.irq_handle(),
+            card_msi: None,
+            card_msi_stale: false,
+            card_line: None,
+        }))
+    });
     if let Some(p) = &passthrough {
         if let Err(e) = p.borrow_mut().start() {
             eprintln!("beemu: passthrough: cannot start the card: {e}");
             std::process::exit(1);
         }
-        serve_passthrough(&mut vm, p, &mut msi_wired);
+        serve_passthrough(&mut vm, p, &mut msi_wired, split_irq.as_deref());
         let pb = p.borrow();
         if let Some((trigger, resample)) = &pb.intx {
             use std::os::fd::AsRawFd;
-            if let Err(e) = vm.irqfd(trigger.as_raw_fd(), u32::from(pb.line), Some(resample.as_raw_fd())) {
+            if let Some(s) = &split_irq {
+                // The kernel resamples a line only on its own I/O APIC.
+                // Here the pin is held when the host signals the card's
+                // line, and let go — and the host told to unmask it — on
+                // the pin's EOI.
+                let pin = usize::from(pb.line);
+                ioapic.borrow_mut().resample_on_eoi(pin, PIN_CARD);
+                s.borrow_mut().card_line = Some((pin, trigger.as_raw_fd(), resample.as_raw_fd()));
+            } else if let Err(e) = vm.irqfd(trigger.as_raw_fd(), u32::from(pb.line), Some(resample.as_raw_fd())) {
                 eprintln!("beemu: passthrough: line irqfd: {e}");
             }
         }
@@ -3671,6 +3835,7 @@ fn run_on_hardware(
     let lines = Rc::new(Cell::new(0u32));
     let held = lines.clone();
     let irq_view = vm.irq_handle();
+    let sink_ioapic = split.then(|| ioapic.clone());
     pic.borrow_mut().set_line_sink(Box::new(move |line, level| {
         let bit = 1u32 << u32::from(line & 31);
         held.set(if level {
@@ -3678,7 +3843,14 @@ fn run_on_hardware(
         } else {
             held.get() & !bit
         });
-        let _ = irq.set_level(u32::from(line), level);
+        // Interrupt n is the I/O APIC's input n: the board has no override,
+        // the MADT says none (see `acpi::madt`).
+        match &sink_ioapic {
+            Some(io) => io.borrow_mut().set_line(usize::from(line), PIN_DEVICES, level),
+            None => {
+                let _ = irq.set_level(u32::from(line), level);
+            }
+        }
     }));
 
     // The window runs beside the guest, not inside its loop. What crosses is
@@ -3774,6 +3946,9 @@ fn run_on_hardware(
                 }
             }
             vcpu.set_cpuid2(&leaves).expect("set cpuid");
+            if let Err(e) = vcpu.setup_machine_check() {
+                eprintln!("beemu: could not set the machine-check capabilities on processor {id}: {e}");
+            }
             // Firmware on a board with virtualization switched on locks it on.
             // Without that, Hyper-V sees VMX in CPUID and still will not
             // launch, so VBS reports the hypervisor unavailable.
@@ -3820,6 +3995,16 @@ fn run_on_hardware(
     if let Err(e) = vcpu.allow_wakeups() {
         eprintln!("beemu: could not arrange vCPU wakeups: {e}");
     }
+    // The passed-through card's line wakes the machine as the wire does, so
+    // its interrupt costs the microseconds the host takes to signal it, not
+    // the wait for the next periodic wakeup.
+    let card_trigger = split_irq.as_ref().and_then(|s| s.borrow().card_line).map(|(_, t, _)| t);
+    let card_waker = card_trigger.and_then(|fd| {
+        beemu_kvm::VcpuWaker::for_current_thread()
+            .wake_on_readable(fd)
+            .map_err(|e| eprintln!("beemu: could not watch the card's line: {e}"))
+            .ok()
+    });
     let net_waker = nic.borrow().tap_fd().and_then(|fd| {
         beemu_kvm::VcpuWaker::for_current_thread()
             .wake_on_readable(fd)
@@ -4237,6 +4422,11 @@ fn run_on_hardware(
         rtc.borrow_mut().tick(elapsed);
         hpet.borrow_mut().tick(elapsed);
         acpi_pm.borrow_mut().tick(elapsed);
+        // With the kernel's timer gone, the interval timer is beemu's, and
+        // keeps the host's time (see `Pit::use_host_clock`).
+        if split {
+            pit.borrow_mut().sync();
+        }
         if acpi_pm.borrow_mut().take_request() == beemu_devices::PowerRequest::PowerOff {
             println!("beemu: the guest asked to be powered off");
             break;
@@ -4258,6 +4448,17 @@ fn run_on_hardware(
                     let held: Vec<String> =
                         (0..24).filter(|i| h & (1 << i) != 0).map(|i| i.to_string()).collect();
                     eprintln!("beemu: irq lines held [{}]", held.join(" "));
+                    if split {
+                        let io = ioapic.borrow();
+                        for (pin, sources) in io.held().iter().enumerate() {
+                            let e = io.entry(pin);
+                            if e & (1 << 16) == 0 || *sources != 0 {
+                                eprintln!(
+                                    "beemu: ioapic pin {pin}: entry {e:#018x} held by {sources:#04b}"
+                                );
+                            }
+                        }
+                    }
                     if let Ok((irr, table)) = irq_view.ioapic_state() {
                         eprintln!("beemu: ioapic irr={irr:#x}");
                         for (pin, e) in table.iter().enumerate().filter(|(_, e)| **e != 1 << 16) {
@@ -4320,6 +4521,13 @@ fn run_on_hardware(
         let ahci_for_service = std::rc::Rc::clone(&ahci);
         let hda_for_service = std::rc::Rc::clone(&hda);
         let iommu_for_service = iommu.clone();
+        let split_for_service = split_irq.clone();
+        // The timers above, the SCI and anything else this round raised are
+        // delivered before the guest runs again: a halted guest makes no exit
+        // that would deliver them.
+        if let Some(s) = &split_irq {
+            s.borrow_mut().deliver(bus, &iommu);
+        }
         let mut serviced = move |bus: &mut dyn beemu_mem::Bus| {
             // The remapping unit's invalidation queue, first: a guest that
             // queued a wait descriptor is spinning on memory for its status
@@ -4370,6 +4578,11 @@ fn run_on_hardware(
                     beemu::iommu::RID_HDA,
                 );
                 hda_for_service.borrow_mut().service(&mut dma);
+            }
+            // Whatever this access raised, or acknowledged, delivered now
+            // with the bus in hand (see `SplitIrq`).
+            if let Some(s) = &split_for_service {
+                s.borrow_mut().deliver(bus, &iommu_for_service);
             }
         };
         // What the other processors have been waiting on, before and after
@@ -4537,7 +4750,7 @@ fn run_on_hardware(
         // thread may touch it.
         beemu::screen::deliver_input(&key_rx, &kbc, &usb);
         if let Some(p) = &passthrough {
-            serve_passthrough(&mut vm, p, &mut msi_wired);
+            serve_passthrough(&mut vm, p, &mut msi_wired, split_irq.as_deref());
         }
         // Send what the guest has queued and take in what has arrived. The
         // register write that queues a frame cannot do this itself: it
@@ -4555,6 +4768,15 @@ fn run_on_hardware(
         }
         // The wire has been drained, so whoever is watching it may wait again.
         if let Some(t) = &net_waker {
+            t.unpark();
+        }
+        // The card's line, likewise: taken up into its pin, delivered, and
+        // its watcher let go.
+        if let Some(s) = &split_irq {
+            s.borrow_mut().poll_card_line();
+            s.borrow_mut().deliver(bus, &iommu);
+        }
+        if let Some(t) = &card_waker {
             t.unpark();
         }
         if dbg && rounds.is_multiple_of(16) {

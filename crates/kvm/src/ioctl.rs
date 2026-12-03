@@ -300,6 +300,37 @@ pub struct KvmIrqRoutingEntry {
     /// For a pin: chip, pin. For an MSI: address low, address high, data.
     pub u: [u32; 8],
 }
+/// Set a vCPU's machine-check capabilities (MCG_CAP): its bank count and
+/// which optional features it has.
+pub const KVM_X86_SETUP_MCE: u64 = iow(0x9C, 8);
+
+/// A message-signalled interrupt to deliver once, now.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct KvmMsi {
+    pub address_lo: u32,
+    pub address_hi: u32,
+    pub data: u32,
+    pub flags: u32,
+    pub devid: u32,
+    pub pad: [u8; 12],
+}
+const _: () = assert!(std::mem::size_of::<KvmMsi>() == 32);
+pub const KVM_SIGNAL_MSI: u64 = iow(0xA5, std::mem::size_of::<KvmMsi>());
+
+/// The local APICs in the kernel, the I/O APIC and PIC left to userspace.
+/// The argument is how many GSIs are reserved for the I/O APIC's pins.
+pub const KVM_CAP_SPLIT_IRQCHIP: u32 = 121;
+/// Destinations as 32-bit x2APIC identifiers in MSIs and routes, the high
+/// bits in the address's upper half; and a destination of 0xFF taken as an
+/// ordinary identifier in x2APIC mode, not as xAPIC's broadcast.
+pub const KVM_CAP_X2APIC_API: u32 = 129;
+pub const KVM_X2APIC_API_USE_32BIT_IDS: u64 = 1 << 0;
+pub const KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK: u64 = 1 << 1;
+/// A split-irqchip guest acknowledged a level-triggered vector that a route
+/// for an I/O APIC pin names.
+pub const KVM_EXIT_IOAPIC_EOI: u32 = 26;
+
 pub const KVM_IRQ_ROUTING_IRQCHIP: u32 = 1;
 pub const KVM_IRQ_ROUTING_MSI: u32 = 2;
 pub const KVM_IRQCHIP_PIC_MASTER: u32 = 0;

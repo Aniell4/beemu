@@ -295,7 +295,12 @@ impl EventRing {
     /// written is where software has read up to. One slot always stays
     /// empty, so that a full ring and an empty one are told apart.
     pub fn is_full(&self, bus: &dyn Bus) -> bool {
-        if self.segments == 0 || self.table == 0 || self.dequeue == 0 {
+        // An empty segment table is a ring not set up. Address zero is not:
+        // behind a translating IOMMU it is an I/O address like any other,
+        // and Windows puts rings there. Taken for "no ring", it lost the
+        // interrupt owed for events that landed after an acknowledgement — a
+        // key's release never arrived and the key repeated for ever.
+        if self.segments == 0 {
             return false;
         }
         let (base, size) = self.segment_at(bus, self.segment);
@@ -314,7 +319,8 @@ impl EventRing {
     /// Whether there are events software has not read: it has not caught up
     /// with where the next one would be written.
     pub fn has_unread(&self, bus: &dyn Bus) -> bool {
-        if self.segments == 0 || self.table == 0 || self.dequeue == 0 {
+        // See `is_full` for why address zero counts.
+        if self.segments == 0 {
             return false;
         }
         let (base, _) = self.segment_at(bus, self.segment);
@@ -326,7 +332,7 @@ impl EventRing {
     /// Returns `None` when the ring has no table yet, which is what it looks
     /// like before software has set one up.
     pub fn push(&mut self, bus: &mut dyn Bus, mut event: Trb) -> Option<u64> {
-        if self.segments == 0 || self.table == 0 {
+        if self.segments == 0 {
             return None;
         }
         let (base, size) = self.segment_at(bus, self.segment);

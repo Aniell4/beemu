@@ -173,6 +173,7 @@ impl Kvm {
             fd: std::rc::Rc::new(fd),
             vcpu_mmap_size: self.vcpu_mmap_size,
             slots: 0,
+            split: false,
         })
     }
 }
@@ -182,12 +183,15 @@ pub struct Vm {
     fd: std::rc::Rc<OwnedFd>,
     vcpu_mmap_size: usize,
     slots: u32,
+    /// The I/O APIC and PIC are userspace's: no route may name them.
+    split: bool,
 }
 
 /// The routing table KVM starts with — lines 0 to 15 to both the PIC and the
 /// IOAPIC pin of the same number, 16 to 23 to the IOAPIC alone — followed by
-/// the given message-signalled routes.
-fn routing_table(msi: &[(u32, u64, u32)]) -> Vec<KvmIrqRoutingEntry> {
+/// the given message-signalled routes. With a split irqchip there are no
+/// kernel controllers to name, and the table is the messages alone.
+fn routing_table(msi: &[(u32, u64, u32)], legacy: bool) -> Vec<KvmIrqRoutingEntry> {
     let mut t = Vec::new();
     let pin = |gsi: u32, chip: u32, pin: u32| KvmIrqRoutingEntry {
         gsi,
@@ -195,7 +199,7 @@ fn routing_table(msi: &[(u32, u64, u32)]) -> Vec<KvmIrqRoutingEntry> {
         u: [chip, pin, 0, 0, 0, 0, 0, 0],
         ..Default::default()
     };
-    for gsi in 0..24 {
+    for gsi in (0..24).filter(|_| legacy) {
         t.push(pin(gsi, KVM_IRQCHIP_IOAPIC, gsi));
         if gsi < 16 {
             let chip = if gsi < 8 { KVM_IRQCHIP_PIC_MASTER } else { KVM_IRQCHIP_PIC_SLAVE };
@@ -221,7 +225,7 @@ mod routing_tests {
     /// about the legacy lines.
     #[test]
     fn the_table_keeps_every_legacy_line() {
-        let t = routing_table(&[(24, 0xFEE0_0000, 0x41)]);
+        let t = routing_table(&[(24, 0xFEE0_0000, 0x41)], true);
         assert_eq!(t.len(), 24 + 16 + 1);
         let ioapic = |g: u32| t.iter().any(|e| e.gsi == g && e.u[0] == KVM_IRQCHIP_IOAPIC && e.u[1] == g);
         assert!((0..24).all(ioapic), "every line to its IOAPIC pin");
@@ -241,7 +245,51 @@ mod routing_tests {
 #[derive(Clone)]
 pub struct IrqHandle(std::rc::Rc<OwnedFd>);
 
+/// Replace the whole interrupt routing table.
+fn set_gsi_routes(fd: RawFd, entries: &[KvmIrqRoutingEntry]) -> io::Result<()> {
+    let mut buf = vec![0u8; 8 + std::mem::size_of_val(entries)];
+    buf[..4].copy_from_slice(&(entries.len() as u32).to_ne_bytes());
+    for (i, e) in entries.iter().enumerate() {
+        let at = 8 + i * std::mem::size_of::<KvmIrqRoutingEntry>();
+        // SAFETY: a plain-old-data structure copied into a byte buffer of
+        // the right size.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                e as *const _ as *const u8,
+                std::mem::size_of::<KvmIrqRoutingEntry>(),
+            )
+        };
+        buf[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+    // SAFETY: the request takes the header followed by its entries.
+    unsafe { ioctl(fd, KVM_SET_GSI_ROUTING, buf.as_ptr() as u64)? };
+    Ok(())
+}
+
 impl IrqHandle {
+    /// Deliver a message-signalled interrupt now, as a device's write to the
+    /// interrupt window would. `address` carries the destination's high bits
+    /// in its upper half (see `Vm::create_split_irqchip`).
+    pub fn signal_msi(&self, address: u64, data: u32) -> io::Result<()> {
+        let msi = KvmMsi {
+            address_lo: address as u32,
+            address_hi: (address >> 32) as u32,
+            data,
+            ..KvmMsi::default()
+        };
+        // SAFETY: the request reads this structure.
+        unsafe { ioctl(self.0.as_raw_fd(), KVM_SIGNAL_MSI, &msi as *const _ as u64)? };
+        Ok(())
+    }
+
+    /// With a split irqchip: replace the routing table with `msi` alone, as
+    /// (gsi, address, data). Routes on GSIs 0 to 23 stand for the I/O
+    /// APIC's pins; the kernel exits on the EOI of any level-triggered
+    /// vector they name.
+    pub fn set_split_routes(&self, msi: &[(u32, u64, u32)]) -> io::Result<()> {
+        set_gsi_routes(self.0.as_raw_fd(), &routing_table(msi, false))
+    }
+
     /// Pulse a legacy interrupt line: up, then down.
     ///
     /// The devices that use this model edge-triggered interrupts — a raise is
@@ -456,23 +504,41 @@ impl Vm {
     /// are written out here: leaving them out would disconnect every legacy
     /// interrupt the moment one MSI was routed.
     pub fn set_msi_routes(&self, msi: &[(u32, u64, u32)]) -> io::Result<()> {
-        let entries = routing_table(msi);
-        let mut buf = vec![0u8; 8 + entries.len() * std::mem::size_of::<KvmIrqRoutingEntry>()];
-        buf[..4].copy_from_slice(&(entries.len() as u32).to_ne_bytes());
-        for (i, e) in entries.iter().enumerate() {
-            let at = 8 + i * std::mem::size_of::<KvmIrqRoutingEntry>();
-            // SAFETY: a plain-old-data structure copied into a byte buffer
-            // of the right size.
-            let bytes = unsafe {
-                std::slice::from_raw_parts(
-                    e as *const _ as *const u8,
-                    std::mem::size_of::<KvmIrqRoutingEntry>(),
-                )
-            };
-            buf[at..at + bytes.len()].copy_from_slice(bytes);
-        }
-        // SAFETY: the request takes the header followed by its entries.
-        unsafe { ioctl(self.fd.as_raw_fd(), KVM_SET_GSI_ROUTING, buf.as_ptr() as u64)? };
+        set_gsi_routes(self.fd.as_raw_fd(), &routing_table(msi, !self.split))
+    }
+
+    /// Keep the local APICs in the kernel and leave the I/O APIC and PIC to
+    /// userspace, with the I/O APIC's 24 pins reserved as GSIs 0 to 23.
+    /// Must come before any vCPU is created.
+    ///
+    /// The kernel's I/O APIC cannot carry what interrupt remapping needs: it
+    /// reads every redirection entry in the compatibility format, and it is a
+    /// version 0x11 part with no EOI register, where the chipset's is 0x20.
+    /// Windows' hypervisor would not enable remapping on it, and without
+    /// remapping there is no DMA protection and no VBS.
+    pub fn create_split_irqchip(&mut self) -> io::Result<()> {
+        let cap = KvmEnableCap {
+            cap: KVM_CAP_SPLIT_IRQCHIP,
+            args: [24, 0, 0, 0],
+            ..KvmEnableCap::default()
+        };
+        // SAFETY: the request takes a pointer to this structure.
+        unsafe { ioctl(self.fd.as_raw_fd(), KVM_ENABLE_CAP, &cap as *const _ as u64)? };
+        self.split = true;
+        // x2APIC destinations in full. A remapped interrupt can name any
+        // 32-bit APIC identifier, and xAPIC's eight bits cannot carry it.
+        let cap = KvmEnableCap {
+            cap: KVM_CAP_X2APIC_API,
+            args: [
+                KVM_X2APIC_API_USE_32BIT_IDS | KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK,
+                0,
+                0,
+                0,
+            ],
+            ..KvmEnableCap::default()
+        };
+        // SAFETY: as above.
+        unsafe { ioctl(self.fd.as_raw_fd(), KVM_ENABLE_CAP, &cap as *const _ as u64)? };
         Ok(())
     }
 
@@ -811,6 +877,9 @@ impl Vcpu {
                 write: self.field::<u8>(u + run::MMIO_IS_WRITE) != 0,
             },
             KVM_EXIT_HLT => Exit::Hlt,
+            KVM_EXIT_IOAPIC_EOI => Exit::IoapicEoi {
+                vector: self.field::<u8>(u),
+            },
             KVM_EXIT_SHUTDOWN => Exit::Shutdown,
             KVM_EXIT_IRQ_WINDOW_OPEN => Exit::IrqWindowOpen,
             KVM_EXIT_FAIL_ENTRY => Exit::FailEntry,
@@ -912,6 +981,24 @@ impl Vcpu {
         }
         // SAFETY: the request reads the header and that many entries.
         unsafe { ioctl(self.fd.as_raw_fd(), KVM_SET_CPUID2, buf.as_ptr() as u64)? };
+        Ok(())
+    }
+
+    /// Give the processor the machine-check capabilities this family has:
+    /// sixteen banks and corrected-error interrupts (CMCI), with its local
+    /// APIC's CMCI entry.
+    ///
+    /// Left to the kernel's default there was no CMCI, and so no CMCI entry
+    /// in the local APIC. In xAPIC mode Windows' write to it was a store the
+    /// kernel ignored; once interrupt remapping let Windows switch to x2APIC
+    /// mode the same write became WRMSR 0x82F, which faulted, and the machine
+    /// reset a second into every boot.
+    pub fn setup_machine_check(&self) -> io::Result<()> {
+        const BANKS: u64 = 16;
+        const CMCI_P: u64 = 1 << 10;
+        let cap = BANKS | CMCI_P;
+        // SAFETY: the request reads one u64.
+        unsafe { ioctl(self.fd.as_raw_fd(), KVM_X86_SETUP_MCE, &cap as *const u64 as u64)? };
         Ok(())
     }
 
@@ -1055,6 +1142,10 @@ pub enum Exit {
     /// The guest ran `VMCALL`, at privilege level `cpl`. Answer with
     /// [`Vcpu::refuse_hypercall`] before re-entering.
     Hypercall { cpl: u32 },
+    /// With the I/O APIC in userspace: the guest acknowledged a
+    /// level-triggered interrupt whose vector an I/O APIC route names. The
+    /// I/O APIC clears that pin's remote IRR, as it does on a broadcast EOI.
+    IoapicEoi { vector: u8 },
     /// A signal took the CPU back before the guest stopped for a reason of
     /// its own. Nothing happened; the caller may look around and re-enter.
     Interrupted,

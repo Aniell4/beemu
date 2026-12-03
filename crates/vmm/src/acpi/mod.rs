@@ -140,8 +140,10 @@ pub struct Machine {
     pub tpm: bool,
     /// Whether a DMA remapping unit is fitted and described in a DMAR.
     pub iommu: bool,
+    /// Whether it remaps interrupts (see `iommu::Iommu::remaps_interrupts`).
+    pub interrupt_remapping: bool,
     /// The devices it guards. A card passed through from the host is left
-    /// out: its DMA is resolved by the host's unit before beemu sees it.
+    /// out (see `dmar`).
     pub dma_devices: Vec<DmaDevice>,
     /// What the machine is made of, as one number: the FACS hardware
     /// signature. An operating system resuming from hibernation compares it
@@ -460,30 +462,34 @@ fn mcfg() -> Vec<u8> {
     t.build()
 }
 
-/// The DMAR table: where the remapping unit is, and which requesters it
-/// guards.
+/// The DMAR table: where the remapping unit is, and what it guards.
 ///
-/// The scopes are what tell an operating system that those devices must be
-/// translated before they touch memory. A device left out — a passed-through
-/// card — keeps addressing memory as the host's own unit resolved it. The
-/// I/O APIC is scoped so interrupt delivery can be described, even though
-/// this machine's devices use its legacy lines rather than MSI.
+/// The emulated devices are listed one by one, with the I/O APIC and the
+/// HPET named at the board's source identifiers. A passed-through card is
+/// left out, and has to be: its DMA goes through the host's IOMMU, which maps
+/// guest physical addresses one to one and knows nothing of the guest's
+/// tables. Covered (the unit was briefly INCLUDE_PCI_ALL), Windows gave the
+/// NVIDIA driver I/O virtual addresses, the card wrote to them as though
+/// they were physical, and the kernel heap was corrupted:
+/// IRQL_NOT_LESS_OR_EQUAL in RtlpHpSegContextCompact a minute after logon.
 fn dmar(m: &Machine) -> Vec<u8> {
     let mut t = Table::new(b"DMAR", 1);
-    t.u8(47); // host address width, in bits
+    // Host address width, less one: 39 bits, the unit's MGAW (see
+    // `iommu::Iommu::cap`), as the board's own table says.
+    t.u8(38);
     // Flags: the platform opts into DMA control (bit 2). Without it Windows
     // has a unit it can drive but never offers Kernel DMA Protection, and a
     // VBS policy that requires it refuses to start.
     //
-    // Interrupt remapping (bit 0) stays clear, matching the unit's ECAP (see
-    // `iommu::Iommu::ecap`): KVM's in-kernel I/O APIC cannot read remappable
-    // entries, and Windows 11 Setup lost its SATA interrupt when it was on.
-    t.u8(4);
+    // Interrupt remapping (bit 0) only when the unit offers it (see
+    // `iommu::Iommu::ecap`), which needs the I/O APIC to be beemu's.
+    t.u8(4 | u8::from(m.interrupt_remapping));
     for _ in 0..10 {
         t.u8(0);
     }
     // A scope is eight bytes: type, length, two reserved, enumeration
     // identifier, start bus, slot and function.
+    let unit_at = t.body.len();
     t.u16(0); // DRHD
     let length_at = t.body.len();
     t.u16(0); // length, filled once the scopes are known
@@ -491,8 +497,12 @@ fn dmar(m: &Machine) -> Vec<u8> {
     t.u8(0); // reserved
     t.u16(0); // segment
     t.u64(crate::iommu::BASE);
-    // The I/O APIC: type three, enumeration identifier one, on bus zero.
-    t.bytes(&[3, 8, 0, 0, 1, 0, 0, 0]);
+    // The I/O APIC: type three, its MADT identifier, and the source
+    // identifier its interrupts carry, 00:1E.7 as on the board. It was
+    // 00:00.0, the host bridge's own identifier.
+    t.bytes(&[3, 8, 0, 0, 1, 0, 0x1E, 7]);
+    // The HPET, at the source identifier the board gives it (00:1E.6).
+    t.bytes(&[4, 8, 0, 0, 0, 0, 0x1E, 6]);
     for d in &m.dma_devices {
         t.bytes(&[
             if d.behind_bridge { 2 } else { 1 },
@@ -505,12 +515,13 @@ fn dmar(m: &Machine) -> Vec<u8> {
             d.devfn & 7,
         ]);
     }
-    let length = (t.body.len() - length_at) as u16;
+    // The structure's whole length, from its type field. It was measured
+    // from the length field, two bytes short, so every reader found the
+    // last scope cut off.
+    let length = (t.body.len() - unit_at) as u16;
     t.body[length_at..length_at + 2].copy_from_slice(&length.to_le_bytes());
-    // A root-port ATS capability structure: type two, eight bytes, every
-    // port, segment zero. The unit advertises device IOTLB support, and an
-    // operating system looks for this alongside it.
-    t.bytes(&[2, 0, 8, 0, 1, 0, 0, 0]);
+    // No root-port ATS structure: the unit has no device IOTLB, as the
+    // board's has none.
     t.build()
 }
 
@@ -928,12 +939,33 @@ mod tests {
             pci_irqs: vec![(2, [10, 11, 10, 11]), (3, [11, 10, 11, 10])],
             tpm: true,
             iommu: true,
+            interrupt_remapping: true,
             dma_devices: vec![DmaDevice {
                 devfn: 0xA0,
                 behind_bridge: false,
             }],
             hardware_signature: 0x1234_5678,
         }
+    }
+
+    /// One unit with exhaustive scopes: the I/O APIC and HPET at the board's
+    /// source identifiers, then the listed devices; interrupt remapping and
+    /// DMA opt-in flagged; and a length that covers the whole structure.
+    #[test]
+    fn the_dmar_describes_the_unit_and_its_scopes() {
+        let d = dmar(&machine());
+        let body = &d[36..];
+        assert_eq!(body[0], 38, "39-bit host address width");
+        assert_eq!(body[1], 0b101, "interrupt remapping and DMA opt-in");
+        let unit = &body[12..];
+        assert_eq!(u16::from_le_bytes([unit[0], unit[1]]), 0, "a DRHD");
+        assert_eq!(unit[4] & 1, 0, "exhaustive scopes");
+        let scopes = &unit[16..];
+        assert_eq!(&scopes[..8], &[3, 8, 0, 0, 1, 0, 0x1E, 7], "the I/O APIC");
+        assert_eq!(&scopes[8..16], &[4, 8, 0, 0, 0, 0, 0x1E, 6], "the HPET");
+        assert_eq!(&scopes[16..24], &[1, 8, 0, 0, 0, 0, 0x14, 0], "the xHCI");
+        assert_eq!(u16::from_le_bytes([unit[2], unit[3]]) as usize, 16 + 24, "the whole unit");
+        assert_eq!(unit.len(), 16 + 24, "nothing after it");
     }
 
     /// Hibernation is offered, and the FACS carries the machine's signature

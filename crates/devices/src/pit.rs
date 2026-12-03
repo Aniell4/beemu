@@ -116,6 +116,8 @@ pub struct Pit {
     pic: Rc<RefCell<Pic>>,
     /// Fractional PIT ticks carried over from the last tick() call.
     frac: u64,
+    /// When the counters were last brought up to date, in host-clock mode.
+    host_clock: Option<std::time::Instant>,
 }
 
 impl Pit {
@@ -124,7 +126,27 @@ impl Pit {
             channels: [Channel::new(), Channel::new(), Channel::new()],
             pic,
             frac: 0,
+            host_clock: None,
         }
+    }
+
+    /// Count in step with the host's clock: every access first catches up
+    /// with the time that has passed, and so does [`Pit::sync`].
+    ///
+    /// For a machine whose run loop wakes only every tenth of a second. A
+    /// counter advanced only then would read the same value for a tenth of a
+    /// second and then jump, and a guest timing anything against it would
+    /// measure nonsense.
+    pub fn use_host_clock(&mut self) {
+        self.host_clock = Some(std::time::Instant::now());
+    }
+
+    /// Catch up with the host's clock, in host-clock mode.
+    pub fn sync(&mut self) {
+        let Some(then) = self.host_clock else { return };
+        let now = std::time::Instant::now();
+        self.host_clock = Some(now);
+        self.tick(now.duration_since(then).as_nanos() as u64);
     }
 
     /// Advance the PIT by `elapsed_nanos` of wall-clock time. If channel 0's
@@ -179,6 +201,7 @@ impl Pit {
 
 impl Pio for Pit {
     fn pio_read(&mut self, port: u16, _len: u8) -> u64 {
+        self.sync();
         let ch = match port {
             CH0 => 0,
             CH1 => 1,
@@ -206,6 +229,7 @@ impl Pio for Pit {
     }
 
     fn pio_write(&mut self, port: u16, _len: u8, val: u64) {
+        self.sync();
         let v = val as u8;
         match port {
             MODE_CMD => {

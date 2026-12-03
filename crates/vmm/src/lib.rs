@@ -28,6 +28,8 @@ pub mod uefi;
 
 /// The chipset's DMA remapping unit and the ACPI table that describes it.
 pub mod iommu;
+/// The chipset's I/O APIC, for a machine with interrupt remapping.
+pub mod ioapic;
 
 /// The tables that describe the parts of the machine nothing can be asked
 /// about: interrupt routing, the power controls, where the APICs are.
