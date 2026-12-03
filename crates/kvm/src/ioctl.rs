@@ -78,6 +78,10 @@ pub const KVM_SET_SREGS: u64 = iow(0x84, std::mem::size_of::<KvmSregs>());
 pub const KVM_INTERRUPT: u64 = iow(0x86, 4);
 pub const KVM_SET_CPUID2: u64 = iow(0x90, std::mem::size_of::<KvmCpuid2Header>());
 pub const KVM_GET_SUPPORTED_CPUID: u64 = iowr(0x05, std::mem::size_of::<KvmCpuid2Header>());
+/// Write registers the kernel keeps itself. The argument is a `struct
+/// kvm_msrs`: a count and padding, then that many 16-byte entries (index,
+/// reserved, data). The answer is how many were written.
+pub const KVM_SET_MSRS: u64 = iow(0x89, 8);
 
 /// Turn a capability on, for capabilities that are switches rather than
 /// facts. The argument names the capability and gives it four words of
@@ -130,6 +134,14 @@ pub const MSRS_ANSWERED_HERE: &[u32] = &[
     // Platform and power management.
     0x17, 0x35, 0xCE, 0xE2, 0xE7, 0xE8, 0xFE, 0x10A, 0x123, 0x1A0, 0x1A2, 0x1A4, 0x1AA,
     0x1AD, 0x1B1, 0x345, 0x606, 0x64D, 0x65C, 0xC80,
+    // IA32_MISC_PACKAGE_CTLS, which ARCH_CAPABILITIES says exists. Left to
+    // the kernel it faulted, and Windows' hypervisor treats that fault as
+    // fatal: it reset the machine a second into every boot, before Windows
+    // could log anything, until recovery took over.
+    0xBC,
+    // Variable MTRR pairs 8 and 9, which MTRRcap promises and the kernel
+    // does not keep.
+    0x210, 0x211, 0x212, 0x213,
     // Machine-check and SMRR/PRMRR.
     0x1F2, 0x1F3, 0x1F4, 0x1F5, 0x1FB,
     // RAPL limits and counters.
@@ -507,6 +519,7 @@ mod tests {
         // the count. Encoding this as read-only had the kernel refuse it.
         assert_eq!(KVM_GET_SUPPORTED_CPUID, 0xC008_AE05);
         assert_eq!(KVM_SET_CPUID2, 0x4008_AE90);
+        assert_eq!(KVM_SET_MSRS, 0x4008_AE89);
         assert_eq!(KVM_GET_VCPU_EVENTS, 0x8040_AE9F);
         assert_eq!(KVM_SET_VCPU_EVENTS, 0x4040_AEA0);
         assert_eq!(KVM_XEN_HVM_CONFIG, 0x4038_AE7A);

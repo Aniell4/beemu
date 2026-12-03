@@ -260,6 +260,9 @@ pub unsafe extern "efiapi" fn locate_handle(
         Err(e) => return e,
     };
     if found.is_empty() {
+        if !guid.is_null() {
+            crate::log!("no handle with {:x?}", *guid);
+        }
         return NOT_FOUND;
     }
     let need = found.len() * core::mem::size_of::<Handle>();
@@ -291,6 +294,9 @@ pub unsafe extern "efiapi" fn locate_handle_buffer(
     };
     if found.is_empty() {
         *count = 0;
+        if !guid.is_null() {
+            crate::log!("no handle with {:x?}", *guid);
+        }
         return NOT_FOUND;
     }
     let p = crate::mem::pool_alloc(
@@ -330,6 +336,9 @@ pub unsafe extern "efiapi" fn locate_protocol(
         }
         None => {
             *out = core::ptr::null_mut();
+            // What a loader looked for and did not find is what it then
+            // quietly does without — Windows' hypervisor loader among them.
+            crate::log!("no protocol {:x?}", *guid);
             NOT_FOUND
         }
     }

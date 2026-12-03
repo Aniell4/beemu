@@ -73,6 +73,46 @@ pub const EBDA_BASE: u64 = 0x9_F000;
 /// rather than written down twice.
 pub const PCI_HOLE: u64 = 0xC000_0000;
 
+/// The memory-type registers as firmware leaves them on every processor:
+/// write-back by default, the video window and the device hole
+/// uncacheable.
+///
+/// Nothing used to program them, so every processor started with
+/// MTRRdefType zero: MTRRs off, all memory uncacheable, which no board
+/// ships. Windows' hypervisor loader read that, gave up without logging
+/// anything, and VBS reported "the hypervisor being unavailable".
+///
+/// `phys_bits` is the guest's MAXPHYADDR: a variable range's mask covers
+/// every address bit, and a mask cut short matches aliases above it.
+pub fn mtrrs(phys_bits: u8) -> Vec<(u32, u64)> {
+    const UC: u64 = 0;
+    const WB: u64 = 6;
+    const VALID: u64 = 1 << 11;
+    const DEF_TYPE_ENABLED: u64 = 1 << 11;
+    const DEF_TYPE_FIXED_ENABLED: u64 = 1 << 10;
+    // Eight types in a register, one per fixed range.
+    let all = |kind: u64| (0..8).fold(0, |v, i| v | (kind << (i * 8)));
+    let address_mask = (1u64 << phys_bits) - 1;
+    let hole_size = (1u64 << 32) - PCI_HOLE;
+    let mut regs = vec![
+        // 0 to 512 KiB in 64 KiB pieces, then to 640 KiB in 16 KiB pieces.
+        (0x250, all(WB)),
+        (0x258, all(WB)),
+        // The legacy video window, 640 KiB to 768 KiB.
+        (0x259, all(UC)),
+    ];
+    // The option ROM and firmware area, 768 KiB to 1 MiB in 4 KiB pieces.
+    regs.extend((0x268..=0x26F).map(|index| (index, all(WB))));
+    regs.extend([
+        // The 32-bit device hole, up to 4 GiB. One range: it is 1 GiB,
+        // aligned to its size.
+        (0x200, PCI_HOLE | UC),
+        (0x201, (address_mask & !(hole_size - 1)) | VALID),
+        (0x2FF, DEF_TYPE_ENABLED | DEF_TYPE_FIXED_ENABLED | WB),
+    ]);
+    regs
+}
+
 /// Describe a machine with `ram_bytes` of RAM.
 ///
 /// The VMM authors this rather than the firmware deriving it, because the VMM
@@ -531,5 +571,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// MTRRs on, write-back by default, and exactly the device hole
+    /// uncacheable: an address matches a variable range when its bits under
+    /// the mask equal the base's.
+    #[test]
+    fn memory_types_are_on_and_the_hole_is_uncacheable() {
+        let regs = mtrrs(39);
+        let get = |i: u32| regs.iter().find(|r| r.0 == i).unwrap().1;
+        assert_eq!(get(0x2FF), 0xC06, "enabled, fixed ranges on, default WB");
+        assert_eq!(get(0x259), 0, "the video window is uncacheable");
+        let (base, mask) = (get(0x200), get(0x201));
+        assert_ne!(mask & (1 << 11), 0, "the range is valid");
+        let matches = |a: u64| a & mask & !0xFFF == base & mask & !0xFFF;
+        assert!(matches(PCI_HOLE) && matches(0xFFFF_FFFF));
+        assert!(!matches(PCI_HOLE - 1) && !matches(1 << 32) && !matches(PCI_HOLE + (1 << 32)));
+        assert_eq!(base & 0xFF, 0, "uncacheable");
     }
 }

@@ -471,9 +471,14 @@ fn mcfg() -> Vec<u8> {
 fn dmar(m: &Machine) -> Vec<u8> {
     let mut t = Table::new(b"DMAR", 1);
     t.u8(47); // host address width, in bits
-    // Flags: no interrupt remapping, matching the unit's ECAP (see
-    // `iommu::Iommu::ecap` for why it is not offered).
-    t.u8(0);
+    // Flags: the platform opts into DMA control (bit 2). Without it Windows
+    // has a unit it can drive but never offers Kernel DMA Protection, and a
+    // VBS policy that requires it refuses to start.
+    //
+    // Interrupt remapping (bit 0) stays clear, matching the unit's ECAP (see
+    // `iommu::Iommu::ecap`): KVM's in-kernel I/O APIC cannot read remappable
+    // entries, and Windows 11 Setup lost its SATA interrupt when it was on.
+    t.u8(4);
     for _ in 0..10 {
         t.u8(0);
     }

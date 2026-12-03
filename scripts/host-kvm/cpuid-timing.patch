@@ -28,7 +28,7 @@ no nested guest at all.
  	 * non-nested (L1) guest, it always points to vmcs01. For a nested
 --- a/arch/x86/kvm/vmx/vmx.c
 +++ b/arch/x86/kvm/vmx/vmx.c
-@@ -6399,7 +6399,32 @@ static int handle_vmptrst(struct kvm_vcpu *vcpu)
+@@ -6399,7 +6399,38 @@ static int handle_vmptrst(struct kvm_vcpu *vcpu)
   * The exit handlers return 1 if the exit was handled fully and guest execution
   * may resume.  Otherwise they set the kvm_run parameter to indicate what needs
   * to be done to userspace and return 0.
@@ -40,9 +40,15 @@ no nested guest at all.
 + */
 +uint lab_cpuid_cost = 1500;
 +module_param(lab_cpuid_cost, uint, 0644);
++/* Off for a VBS guest: the secure kernel's TSC sync does not like it. */
++static bool lab_cpuid_compensate = true;
++module_param(lab_cpuid_compensate, bool, 0644);
 +
 +static int lab_emulate_cpuid(struct kvm_vcpu *vcpu)
 +{
++	if (!lab_cpuid_compensate)
++		return kvm_emulate_cpuid(vcpu);
++
 +	u64 start = rdtsc();
 +	int ret = kvm_emulate_cpuid(vcpu);
 +
@@ -79,7 +85,7 @@ no nested guest at all.
 +		 * L2's CPUID is about to be reflected. Remember when, so the
 +		 * round trip can be taken out of L2's TSC on the next entry.
 +		 */
-+		if (exit_reason.basic == EXIT_REASON_CPUID)
++		if (lab_cpuid_compensate && exit_reason.basic == EXIT_REASON_CPUID)
 +			vmx->l2_cpuid_tsc = rdtsc();
 +
  		if (nested_vmx_reflect_vmexit(vcpu))
@@ -87,12 +93,13 @@ no nested guest at all.
  	}
 --- a/arch/x86/kvm/vmx/nested.c
 +++ b/arch/x86/kvm/vmx/nested.c
-@@ -24,5 +24,8 @@
+@@ -24,5 +24,9 @@
  #include "smm.h"
  #include "x86_ops.h"
  
 +/* Defined in vmx.c: the measured part of a CPUID round trip. */
 +extern uint lab_cpuid_cost;
++extern bool lab_cpuid_compensate;
 +
  static bool __read_mostly enable_shadow_vmcs = 1;
  module_param_named(enable_shadow_vmcs, enable_shadow_vmcs, bool, S_IRUGO);

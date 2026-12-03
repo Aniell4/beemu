@@ -198,6 +198,10 @@ fn is_shadow(index: u32) -> bool {
             | 0x38D..=0x392
             | 0x1C8
             | 0x1C9
+            // Variable MTRR pairs 8 and 9. MTRRcap says ten, as this
+            // processor family has; the kernel keeps eight, and an OS that
+            // copies every pair to each processor faulted on the ninth.
+            | 0x210..=0x213
             | 0x1D9
             | 0x1DB..=0x1DE
             | 0x1E0
@@ -831,6 +835,19 @@ mod tests {
         assert_eq!(ratio_in("Intel(R) Xeon(R) CPU @ 2.2GHz"), 22);
         assert_eq!(ratio_in("AMD Ryzen 7 5800X 8-Core Processor"), 32, "none stated");
         assert_eq!(ratio_in(""), 32);
+    }
+
+    /// A register modelled here is answered here only if the kernel hands
+    /// it over. One that was modelled and not routed was answered by the
+    /// kernel with a fault, and Windows' hypervisor reset the machine on it.
+    #[test]
+    fn every_modelled_register_reaches_the_machine() {
+        let routed = crate::ioctl::MSRS_ANSWERED_HERE;
+        for index in 0..0x2000u32 {
+            if is_live(index) || is_shadow(index) || index == 0xE7 || index == 0xE8 {
+                assert!(routed.contains(&index), "MSR {index:#x} is modelled but never routed");
+            }
+        }
     }
 
     /// Windows takes the clock speed from how far APERF moved against MPERF.

@@ -51,6 +51,9 @@ pub enum Command {
     Reset,
     /// Cut the power, without asking the guest.
     PowerOff,
+    /// Write the interrupt controllers' state to the log: what to look at
+    /// when the guest has stopped answering a device it is still running.
+    Interrupts,
 }
 
 /// Where every running machine keeps its controls.
@@ -180,6 +183,7 @@ fn request(line: &str) -> Result<Request, String> {
         "power" => Request::Command(Command::PowerButton),
         "reset" => Request::Command(Command::Reset),
         "off" => Request::Command(Command::PowerOff),
+        "irqchip" => Request::Command(Command::Interrupts),
         "kbd" => {
             let n = nums(words, 10)?;
             let (&mods, held) = n.split_first().ok_or("kbd needs the modifiers")?;

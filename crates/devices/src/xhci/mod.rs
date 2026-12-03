@@ -265,9 +265,11 @@ pub struct Xhci {
 
     pic: Option<std::rc::Rc<std::cell::RefCell<crate::pic::Pic>>>,
     irq: u8,
-    /// Set while the line is raised, so it is raised once per batch of events
-    /// rather than once per event.
+    /// Set while an interrupt is owed and not yet acknowledged, so a batch of
+    /// events is one interrupt rather than one each.
     interrupt_pending: bool,
+    /// The level the pin is being driven at; see `drive_line`.
+    line: bool,
     /// Ports whose change has not been reported to the driver yet.
     ///
     /// A change in `PORTSC` is not enough on its own: the root hub driver
@@ -329,6 +331,7 @@ impl Xhci {
             pic: None,
             irq: DEFAULT_IRQ,
             interrupt_pending: false,
+            line: false,
             // Both ports have something on them from the start, so both owe
             // the driver an event the moment it is listening.
             port_changed: [true; NUM_PORTS],
@@ -402,6 +405,7 @@ impl Xhci {
         for d in &mut self.devices {
             *d = HidDevice::new(d.kind());
         }
+        self.drive_line();
     }
 
     /// Post an event and, if the driver is listening, raise the line.
@@ -433,10 +437,30 @@ impl Xhci {
     fn signal_event(&mut self) {
         self.usbsts |= STS_EVENT_INTERRUPT;
         self.iman |= 1; // interrupt pending
-        if self.usbcmd & CMD_INTE != 0 && self.iman & 2 != 0 && !self.interrupt_pending {
+        if self.usbcmd & CMD_INTE != 0 && self.iman & 2 != 0 {
             self.interrupt_pending = true;
+        }
+        self.drive_line();
+    }
+
+    /// Hold the interrupt pin while an interrupt is owed and both enables
+    /// are on, and release it when the driver acknowledges, as the
+    /// controller's INTx pin does.
+    ///
+    /// It used to be a pulse. The line is a level-triggered PCI line shared
+    /// with the passed-through graphics card, and a pulse that arrives while
+    /// the card's interrupt is still in service (remote IRR set) is ignored
+    /// by the I/O APIC, then over by the time the card's EOI comes. The
+    /// controller went on believing it had interrupted and never did again:
+    /// once Windows' NVIDIA driver started interrupting on that line, mouse
+    /// and keyboard died for good a few dozen keystrokes into any typing.
+    fn drive_line(&mut self) {
+        let level =
+            self.interrupt_pending && self.usbcmd & CMD_INTE != 0 && self.iman & 2 != 0;
+        if level != self.line {
+            self.line = level;
             if let Some(p) = &self.pic {
-                p.borrow_mut().raise(self.irq);
+                p.borrow_mut().set_line(self.irq, level);
             }
         }
     }
@@ -1143,6 +1167,37 @@ impl Xhci {
         self.port_changed.iter().any(|&c| c) || self.devices.iter().any(|d| d.has_report())
     }
 
+    /// One line of what the controller is holding, for the log: whether it
+    /// runs and may interrupt, whether it is asserting, what is waiting, and
+    /// where each device's endpoints have got to.
+    pub fn summary(&self) -> String {
+        let mut s = format!(
+            "usbcmd={:#x} usbsts={:#x} iman={:#x} asserting={} held={} erdp={:#x} \
+             doorbells={}",
+            self.usbcmd,
+            self.usbsts,
+            self.iman,
+            self.interrupt_pending,
+            self.held_events.len(),
+            self.erdp,
+            self.pending.len(),
+        );
+        for (i, slot) in self.slots.iter().enumerate() {
+            let Some(slot) = slot else { continue };
+            let device = &self.devices[slot.port.min(self.devices.len() - 1)];
+            s += &format!(" | slot {} {:?} report-waiting={}", i + 1, device.kind(), device.has_report());
+            for (dci, ep) in slot.endpoints.iter().enumerate() {
+                if let Some(ep) = ep {
+                    s += &format!(
+                        " ep{dci} deq={:#x} cycle={} stalled={}",
+                        ep.ring.dequeue, ep.ring.cycle, ep.stalled
+                    );
+                }
+            }
+        }
+        s
+    }
+
     /// Act on the doorbells rung since the last call, and deliver anything the
     /// devices have to say.
     pub fn service(&mut self, bus: &mut dyn Bus) {
@@ -1293,7 +1348,14 @@ impl Mmio for Xhci {
     }
 
     fn mmio_write(&mut self, offset: u64, _len: u8, val: u64) {
-        let v = val as u32;
+        self.write_register(offset, val as u32);
+        // An acknowledgement, or a change to either enable, moves the pin.
+        self.drive_line();
+    }
+}
+
+impl Xhci {
+    fn write_register(&mut self, offset: u64, v: u32) {
         if offset >= DOORBELL_OFFSET {
             // Noted rather than acted on; see `pending`. A ring that has piled
             // up more than this is one the machine has not serviced in a very
@@ -1788,6 +1850,40 @@ mod tests {
         c.service(&mut bus);
         assert!(!c.interrupt_pending, "all read: nothing owed");
         assert!(!c.wants_service());
+    }
+
+    /// The pin is a level: up from the event until the driver acknowledges,
+    /// and only then down. A pulse was lost whenever the shared line's other
+    /// interrupt was still in service, and the controller never interrupted
+    /// again.
+    #[test]
+    fn the_interrupt_is_held_until_it_is_acknowledged() {
+        use std::{cell::RefCell, rc::Rc};
+        let pic = Rc::new(RefCell::new(crate::pic::Pic::new()));
+        let levels = Rc::new(RefCell::new(Vec::new()));
+        let seen = levels.clone();
+        pic.borrow_mut().set_line_sink(Box::new(move |irq, level| {
+            if irq == 10 {
+                seen.borrow_mut().push(level);
+            }
+        }));
+        let mut bus = PhysBus::new(1 << 20);
+        let mut c = started(&mut bus).with_irq(pic, 10);
+        c.mmio_write(CAP_LENGTH, 4, u64::from(CMD_RUN | CMD_INTE));
+        c.mmio_write(RUNTIME_OFFSET + 0x20, 4, 2);
+        addressed(&mut bus, &mut c, 1);
+        assert_eq!(*levels.borrow(), [true], "raised once, and held");
+
+        // Acknowledged: released. Nothing left unread, nothing owed.
+        let end = 0x9000 + u64::from(c.events.index) * 16;
+        c.mmio_write(RUNTIME_OFFSET + 0x20, 4, 3);
+        c.mmio_write(RUNTIME_OFFSET + 0x38, 4, end | 8);
+        assert_eq!(*levels.borrow(), [true, false]);
+
+        // The driver turning the interrupter off takes the pin down too.
+        c.signal_event();
+        c.mmio_write(RUNTIME_OFFSET + 0x20, 4, 0);
+        assert_eq!(*levels.borrow(), [true, false, true, false]);
     }
 
     /// A report taken with nowhere to put it is a keystroke lost for good.

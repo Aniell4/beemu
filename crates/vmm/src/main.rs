@@ -3774,6 +3774,24 @@ fn run_on_hardware(
                 }
             }
             vcpu.set_cpuid2(&leaves).expect("set cpuid");
+            // Firmware on a board with virtualization switched on locks it on.
+            // Without that, Hyper-V sees VMX in CPUID and still will not
+            // launch, so VBS reports the hypervisor unavailable.
+            let vmx = leaves.iter().any(|l| l.function == 1 && l.ecx & (1 << 5) != 0);
+            if vmx {
+                if let Err(e) = vcpu.enable_vmx() {
+                    eprintln!("beemu: could not enable VMX on processor {id}: {e}");
+                }
+            }
+            // Firmware programs the memory types on every processor before
+            // any loader runs; see `firmware::mtrrs`.
+            let phys_bits = leaves
+                .iter()
+                .find(|l| l.function == 0x8000_0008)
+                .map_or(36, |l| l.eax as u8);
+            if let Err(e) = vcpu.set_msrs(&beemu::firmware::mtrrs(phys_bits)) {
+                eprintln!("beemu: could not set the memory types on processor {id}: {e}");
+            }
         }
         Err(e) => eprintln!("beemu: could not read supported CPUID: {e}"),
     };
@@ -4234,6 +4252,41 @@ fn run_on_hardware(
                 beemu::control::Command::PowerOff => {
                     println!("beemu: switched off at the wall");
                     break 'run;
+                }
+                beemu::control::Command::Interrupts => {
+                    let h = lines.get();
+                    let held: Vec<String> =
+                        (0..24).filter(|i| h & (1 << i) != 0).map(|i| i.to_string()).collect();
+                    eprintln!("beemu: irq lines held [{}]", held.join(" "));
+                    if let Ok((irr, table)) = irq_view.ioapic_state() {
+                        eprintln!("beemu: ioapic irr={irr:#x}");
+                        for (pin, e) in table.iter().enumerate().filter(|(_, e)| **e != 1 << 16) {
+                            eprintln!(
+                                "beemu: ioapic pin {pin}: vector {} dest {:#x}{}{}{}{}",
+                                e & 0xFF,
+                                e >> 56,
+                                if e & (1 << 15) != 0 { " level" } else { " edge" },
+                                if e & (1 << 16) != 0 { " masked" } else { "" },
+                                if e & (1 << 14) != 0 { " remote-irr" } else { "" },
+                                if e & (1 << 12) != 0 { " send-pending" } else { "" },
+                            );
+                        }
+                    }
+                    for (chip, name) in [(0, "master"), (1, "slave")] {
+                        if let Ok((irr, imr, isr, elcr, base)) = irq_view.pic_state(chip) {
+                            eprintln!(
+                                "beemu: pic {name} irr={irr:#04x} imr={imr:#04x} \
+                                 isr={isr:#04x} elcr={elcr:#04x} vectors from {base:#04x}"
+                            );
+                        }
+                    }
+                    // Keyboard and mouse both reach Windows over USB, so a
+                    // guest that has stopped taking input is usually a
+                    // controller waiting on something.
+                    eprintln!("beemu: xhci {}", usb.borrow().summary());
+                    if std::env::var("BEEMU_USBDBG").is_ok() {
+                        eprintln!("beemu: usb {}", beemu_devices::xhci::trace_text());
+                    }
                 }
             }
         }

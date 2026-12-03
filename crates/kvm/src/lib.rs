@@ -283,6 +283,30 @@ impl IrqHandle {
         Ok((raw[8 + 1], raw[8 + 2], raw[8 + 3], raw[8 + 14], raw[8 + 5]))
     }
 
+    /// The kernel's I/O APIC: its pending lines, a bit per pin, and the 24
+    /// redirection entries as the guest last wrote them, with the
+    /// remote-IRR and delivery-status bits the kernel keeps in them.
+    ///
+    /// The kernel refuses this request from any process but the one that
+    /// made the machine, so a stuck line cannot be looked at from outside.
+    pub fn ioapic_state(&self) -> io::Result<(u32, [u64; 24])> {
+        const KVM_IRQCHIP_IOAPIC: u32 = 2;
+        let mut raw = [0u8; 520];
+        raw[..4].copy_from_slice(&KVM_IRQCHIP_IOAPIC.to_ne_bytes());
+        // SAFETY: the request reads and fills exactly this structure.
+        unsafe { ioctl(self.0.as_raw_fd(), KVM_GET_IRQCHIP, raw.as_mut_ptr() as u64)? };
+        // `struct kvm_ioapic_state`: base address, ioregsel, id, irr,
+        // padding, then the table.
+        let state = &raw[8..];
+        let irr = u32::from_ne_bytes(state[16..20].try_into().unwrap());
+        let mut table = [0u64; 24];
+        for (i, e) in table.iter_mut().enumerate() {
+            let at = 24 + 8 * i;
+            *e = u64::from_ne_bytes(state[at..at + 8].try_into().unwrap());
+        }
+        Ok((irr, table))
+    }
+
     pub fn pulse(&self, irq: u32) -> io::Result<()> {
         for level in [1u32, 0] {
             let l = KvmIrqLevel { irq, level };
@@ -889,6 +913,45 @@ impl Vcpu {
         // SAFETY: the request reads the header and that many entries.
         unsafe { ioctl(self.fd.as_raw_fd(), KVM_SET_CPUID2, buf.as_ptr() as u64)? };
         Ok(())
+    }
+
+    /// Lock IA32_FEATURE_CONTROL with VMX enabled outside SMX, as firmware
+    /// does on a board with virtualization switched on. Call it after
+    /// [`Vcpu::set_cpuid2`]: the kernel only accepts the VMX bit once the
+    /// processor it describes has VMX.
+    ///
+    /// The kernel must hold this value, not the machine. Its `VMXON` checks
+    /// its own copy, so a value answered from userspace reads as enabled
+    /// while `VMXON` would still fault. Left at zero, Windows logs
+    /// "Hypervisor launch failed; Either VMX not present or not enabled in
+    /// BIOS".
+    pub fn enable_vmx(&self) -> io::Result<()> {
+        const IA32_FEATURE_CONTROL: u32 = 0x3A;
+        const LOCKED_VMX_OUTSIDE_SMX: u64 = 0x5;
+        self.set_msrs(&[(IA32_FEATURE_CONTROL, LOCKED_VMX_OUTSIDE_SMX)])
+    }
+
+    /// Write registers the kernel keeps itself, as `(index, value)` pairs.
+    /// Fails unless the kernel took every one: it stops at the first it
+    /// refuses and reports how many it got through.
+    pub fn set_msrs(&self, entries: &[(u32, u64)]) -> io::Result<()> {
+        // `struct kvm_msrs`: count and padding, then 16-byte entries of
+        // index, reserved and data.
+        let mut buf = vec![0u8; 8 + 16 * entries.len()];
+        buf[0..4].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (i, &(index, data)) in entries.iter().enumerate() {
+            let at = 8 + 16 * i;
+            buf[at..at + 4].copy_from_slice(&index.to_le_bytes());
+            buf[at + 8..at + 16].copy_from_slice(&data.to_le_bytes());
+        }
+        // SAFETY: the request reads the header and that many entries.
+        let written = unsafe { ioctl(self.fd.as_raw_fd(), KVM_SET_MSRS, buf.as_ptr() as u64)? };
+        match entries.get(written as usize) {
+            None => Ok(()),
+            Some(&(index, data)) => {
+                Err(io::Error::other(format!("the kernel refused MSR {index:#x} = {data:#x}")))
+            }
+        }
     }
 
     /// Answer the `VMCALL` the last exit reported the way a processor with no
