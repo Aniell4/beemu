@@ -1,0 +1,104 @@
+KVM: VMX: deliver the guest's #DB natively
+
+KVM intercepts #DB unconditionally, so every single-step trap in the guest
+is a VM exit and a reinjection. VMAware's timing check single-steps a NOP
+and compares its cost with a software-raised exception: on bare metal the
+two are close, here the trap was 6.8 times the other (limit 2.5).
+
+With the interception off the processor writes DR6 itself, so the guest's
+debug registers are made the real ones from reset instead of being loaded
+lazily on the first MOV DR, and kept that way.
+
+Under Windows' own hypervisor the root partition's #DB was intercepted by
+L1 (Hyper-V), which only reinjected it; nested, that round trip kept the
+ratio at 6.5. It is delivered natively in L2 too.
+
+The interception was added against CVE-2015-8104, a guest wedging a host
+core in a #DB that re-triggers itself. This host runs only its owner's
+guests. lab_db_passthrough=0 restores the stock behaviour, and it is
+ignored while userspace debugs the guest.
+
+--- a/arch/x86/kvm/vmx/vmx.c
++++ b/arch/x86/kvm/vmx/vmx.c
+@@ -114,6 +114,19 @@
+ static bool __read_mostly fasteoi = 1;
+ module_param(fasteoi, bool, 0444);
+
++/*
++ * beemu: deliver the guest's #DB natively and give it its debug registers
++ * from the start, as a processor with no hypervisor under it does.
++ * Intercepting #DB put a VM exit into every single-step trap, several
++ * times the cost of a software-raised exception: VMAware's timing check
++ * compares exactly those two. The interception exists so that a hostile
++ * guest cannot wedge a host core in a #DB that re-triggers itself
++ * (CVE-2015-8104); this host runs only its owner's guests. Ignored while
++ * userspace debugs the guest.
++ */
++static bool __read_mostly lab_db_passthrough = true;
++module_param(lab_db_passthrough, bool, 0444);
++
+ module_param(enable_apicv, bool, 0444);
+ module_param(enable_ipiv, bool, 0444);
+
+@@ -931,6 +944,9 @@
+
+ 	eb = (1u << PF_VECTOR) | (1u << UD_VECTOR) | (1u << MC_VECTOR) |
+ 	     (1u << DB_VECTOR) | (1u << AC_VECTOR);
++	/* beemu: see lab_db_passthrough. L1's own bitmap still applies below. */
++	if (lab_db_passthrough && !vcpu->guest_debug)
++		eb &= ~(1u << DB_VECTOR);
+ 	/*
+ 	 * #VE isn't used for VMX.  To test against unexpected changes
+ 	 * related to #VE for VMX, intercept unexpected #VE and warn on it.
+@@ -959,9 +975,19 @@
+ 	 * them to L1. When running L2, we will only handle the exceptions
+ 	 * specified above if L1 did not want them.
+ 	 */
+-	if (is_guest_mode(vcpu))
++	if (is_guest_mode(vcpu)) {
+ 		eb |= get_vmcs12(vcpu)->exception_bitmap;
+-	else {
++		/*
++		 * beemu: Windows' hypervisor intercepts #DB in its root
++		 * partition and, as traced, only puts it back. On a processor
++		 * that costs one exit; nested it is a round trip through both
++		 * hypervisors, and Windows' single-step trap cost 6.5 times a
++		 * software-raised exception. Delivered natively, the root
++		 * partition sees the #DB a processor would give it.
++		 */
++		if (lab_db_passthrough && !vcpu->guest_debug)
++			eb &= ~(1u << DB_VECTOR);
++	} else {
+ 		int mask = 0, match = 0;
+
+ 		if (enable_ept && (eb & (1u << PF_VECTOR))) {
+@@ -5078,6 +5104,15 @@
+ {
+ 	struct vcpu_vmx *vmx = to_vmx(vcpu);
+
++	/*
++	 * beemu: with #DB delivered natively the processor writes DR6 itself,
++	 * so the guest's debug registers must be the real ones from the first
++	 * instruction, not loaded lazily on its first MOV DR. Set before
++	 * init_vmcs, which leaves MOV-DR exiting off for it.
++	 */
++	if (lab_db_passthrough)
++		vcpu->arch.switch_db_regs |= KVM_DEBUGREG_WONT_EXIT;
++
+ 	init_vmcs(vmx);
+
+ 	if (nested &&
+@@ -5888,8 +5923,11 @@
+ 	get_debugreg(vcpu->arch.dr6, 6);
+ 	vcpu->arch.dr7 = vmcs_readl(GUEST_DR7);
+
+-	vcpu->arch.switch_db_regs &= ~KVM_DEBUGREG_WONT_EXIT;
+-	exec_controls_setbit(to_vmx(vcpu), CPU_BASED_MOV_DR_EXITING);
++	/* beemu: kept native; see lab_db_passthrough. */
++	if (!lab_db_passthrough || vcpu->guest_debug) {
++		vcpu->arch.switch_db_regs &= ~KVM_DEBUGREG_WONT_EXIT;
++		exec_controls_setbit(to_vmx(vcpu), CPU_BASED_MOV_DR_EXITING);
++	}
+
+ 	/*
+ 	 * exc_debug expects dr6 to be cleared after it runs, avoid that it sees
