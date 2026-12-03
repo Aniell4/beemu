@@ -117,6 +117,7 @@ pub fn render(c: &MachineConfig) -> String {
     ));
     s.push_str(&format!("tpm = {}\n", if c.tpm { "yes" } else { "no" }));
     s.push_str(&format!("secure_boot = {}\n", if c.secure_boot { "yes" } else { "no" }));
+    s.push_str(&format!("vbs = {}\n", if c.vbs { "yes" } else { "no" }));
     s.push_str(&format!("resolution = {}\n", resolution_text(c.resolution)));
     if let Some(d) = &c.passthrough {
         s.push_str(&format!("passthrough = {d}\n"));
@@ -197,6 +198,7 @@ pub fn parse(text: &str) -> MachineConfig {
                 }
             }
             "tpm" => c.tpm = matches!(value, "yes" | "true" | "1" | "on"),
+            "vbs" => c.vbs = matches!(value, "yes" | "true" | "1" | "on"),
             "secure_boot" => c.secure_boot = matches!(value, "yes" | "true" | "1" | "on"),
             "resolution" => c.resolution = crate::config::parse_resolution(value),
             "passthrough" => c.passthrough = Some(value.to_string()).filter(|v| v != "none"),
@@ -274,6 +276,8 @@ pub fn launch_command(exe: &Path, c: &MachineConfig) -> Vec<String> {
     v.push("--tpm".into());
     v.push(if c.tpm { "on" } else { "off" }.into());
     v.push("--secure-boot".into());
+    v.push("--vbs".into());
+    v.push(if c.vbs { "on" } else { "off" }.into());
     v.push(if c.secure_boot { "on" } else { "off" }.into());
     v.push("--resolution".into());
     v.push(resolution_text(c.resolution));
