@@ -10,18 +10,24 @@ in the guest: 27,000 cycles, a ratio to RDTSC near 1,500 where a machine
 running the same hypervisor shows about 150. That is both a tell and plain
 slowness: Windows reached logon in 82 s with this, 170 to 250 s without.
 
-Each change has its own comment in the code:
+The fast paths all work the same way. L0 does for L2 what L1 would, but only
+after watching L1 do exactly that, checks again every second, and gives the
+case back to L1 for good the first time L1 does otherwise. Each change has
+its own comment in the code:
 
-- lab_l2_cpuid_cache (on): L0 answers L2's CPUID once L1 has given the same
-  answer twice for that leaf and that guest state; asks L1 again every
-  second; gives a leaf up for good if L1's answer ever changes.
-  27,000 -> 3,250 cycles, every value identical to L1's. It steps over the
-  instruction as L1 does, which under TF is one trap late: probed, L1
-  resumes with no pending debug exception.
-- lab_l2_desc_store (on): L0 executes SGDT/SIDT/SLDT/STR for L2 in ring 0
-  when L1 intercepts descriptor-table access (46,000 -> 8,500 cycles).
-  Loads still go to L1, and so do stores from user mode, which L1 answers
-  with made-up bases.
+- lab_l2_cpuid_cache (on): L2's CPUID, once L1 has given the same answer
+  twice for that leaf and that guest state. 27,000 -> 3,150 cycles, every
+  value identical to L1's. It steps over the instruction as L1 does, which
+  under TF is one trap late: probed, L1 resumes with no pending debug
+  exception.
+- lab_l2_msr_cache (on): L2's RDMSR of a short list of registers with no
+  side effects (TSC, the SYSCALL registers, EFER, ...), once L1's answer
+  has matched the value L0 holds three times. 13,200 -> 3,200 cycles.
+- lab_l2_desc_store (on): SGDT/SIDT/SLDT/STR when L1 intercepts
+  descriptor-table access. In ring 0 L0 executes them (46,000 -> 8,500).
+  From user mode L1 answers with #GP(0), so L0 raises that, once it has
+  seen L1 do it twice (20,600 -> 5,500, Windows' handler included). Loads
+  always go to L1.
 - lab_nested_ibpb (off): no IBPB on every L2-to-L1 exit. This removes L1's
   protection from branch-target injection by its own guest; set it to 1 for
   the stock behaviour.
@@ -38,10 +44,15 @@ Each change has its own comment in the code:
 IBPB, the debug registers and the bitmap are the general round trip: an
 exit that still goes to L1 went from 38,000 to 21,000 cycles.
 
+Not here: enable_mediated_pmu. It makes the guest's counters exact and
+RDPMC native (36 cycles for 3,000), but this kernel swaps the whole PMU on
+every exit, about 4,000 cycles each, which put CPUID back at 7,100; it
+also switches KVM's LBR support off. It wants a lazy switch first.
+
 diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
 --- a/arch/x86/kvm/vmx/nested.c	2026-12-03 10:09:04.000000000 +0100
-+++ b/arch/x86/kvm/vmx/nested.c	2026-12-03 13:51:01.516490518 +0100
-@@ -26,6 +26,210 @@
++++ b/arch/x86/kvm/vmx/nested.c	2026-12-03 14:27:12.585411686 +0100
+@@ -26,6 +26,406 @@
  extern uint lab_cpuid_cost;
  extern bool lab_cpuid_compensate;
  
@@ -249,10 +260,206 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
 +	e->confirmed = jiffies;
 +}
 +
++/*
++ * beemu: answer in L0 a read by L2 of a register L1 intercepts, when L1's
++ * answer is the value L0 already holds for L2.
++ *
++ * Windows' hypervisor intercepts nearly every RDMSR in Windows and, for the
++ * ordinary registers, hands back the guest's own value: 13,000 cycles nested
++ * for what is one exit on a processor. L0 knows that value too. So for a
++ * short list of registers with no side effects, L0 works out its answer
++ * before handing the exit to L1 and compares it with L1's when L1 resumes
++ * L2. After three matches in a row L0 answers itself; it asks L1 again every
++ * second; and one mismatch, ever, leaves the register to L1 for good.
++ */
++static bool __read_mostly lab_l2_msr_cache = true;
++module_param(lab_l2_msr_cache, bool, 0644);
++
++static bool lab_msr_listed(u32 index)
++{
++	switch (index) {
++	case MSR_IA32_TSC:
++	case MSR_IA32_APICBASE:
++	case MSR_IA32_SPEC_CTRL:
++	case MSR_PLATFORM_INFO:
++	case MSR_IA32_ARCH_CAPABILITIES:
++	case MSR_IA32_SYSENTER_CS:
++	case MSR_IA32_SYSENTER_ESP:
++	case MSR_IA32_SYSENTER_EIP:
++	case MSR_IA32_MISC_ENABLE:
++	case MSR_IA32_DEBUGCTLMSR:
++	case MSR_IA32_CR_PAT:
++	case MSR_IA32_PERF_CAPABILITIES:
++	case MSR_EFER:
++	case MSR_STAR:
++	case MSR_LSTAR:
++	case MSR_CSTAR:
++	case MSR_SYSCALL_MASK:
++	case MSR_FS_BASE:
++	case MSR_GS_BASE:
++	case MSR_KERNEL_GS_BASE:
++	case MSR_TSC_AUX:
++		return true;
++	}
++	return false;
++}
++
++static struct lab_msr_ent *lab_msr_find(struct lab_l1 *l, u32 index, u64 vmptr)
++{
++	int i;
++
++	for (i = 0; i < LAB_MSR_SLOTS; i++) {
++		struct lab_msr_ent *e = &l->msr[i];
++
++		if ((e->seen || e->bad) && e->index == index && e->vmptr == vmptr)
++			return e;
++	}
++	return NULL;
++}
++
++/* L2 executed RDMSR and L1 wants the exit. True if it was answered here. */
++static bool lab_l2_msr_read(struct kvm_vcpu *vcpu)
++{
++	struct vcpu_vmx *vmx = to_vmx(vcpu);
++	struct lab_l1 *l = &vmx->lab_l1;
++	u32 index = kvm_rcx_read(vcpu);
++	struct lab_msr_ent *e;
++	u64 val;
++
++	if (!lab_l2_msr_cache || vcpu->guest_debug || !lab_msr_listed(index))
++		return false;
++
++	e = lab_msr_find(l, index, vmx->nested.current_vmptr);
++	if (e && e->bad)
++		return false;
++
++	/* What L0 would say: the value in effect for L2 right now. */
++	if (kvm_emulate_msr_read(vcpu, index, &val))
++		return false;
++
++	if (e && e->seen >= 3 && time_before(jiffies, e->confirmed + HZ)) {
++		kvm_rax_write(vcpu, (u32)val);
++		kvm_rdx_write(vcpu, val >> 32);
++		/* As L1 steps over it; see lab_l2_cpuid(). */
++		vmx_skip_emulated_instruction(vcpu);
++		return true;
++	}
++
++	l->pend = LAB_PEND_MSR;
++	l->p_msr = index;
++	l->p_val = val;
++	l->p_tsc = rdtsc();
++	l->p_vmptr = vmx->nested.current_vmptr;
++	l->p_rip = kvm_rip_read(vcpu) + vmcs_read32(VM_EXIT_INSTRUCTION_LEN);
++	return false;
++}
++
++/*
++ * L2 executed SGDT, SIDT, SLDT or STR outside ring 0 and L1 intercepts
++ * descriptor-table access. Windows' hypervisor answers that with #GP(0),
++ * which is UMIP as the processor would enforce it, and Windows' own handler
++ * then supplies stand-in values (probed: every such exit was resumed at the
++ * same RIP with the fault injected). Once L1 has been seen to do so twice,
++ * L0 raises the fault itself. True if it did.
++ */
++static bool lab_l2_desc_user(struct kvm_vcpu *vcpu)
++{
++	struct vcpu_vmx *vmx = to_vmx(vcpu);
++	struct lab_l1 *l = &vmx->lab_l1;
++
++	if (!lab_l2_desc_store || vcpu->guest_debug ||
++	    !nested_cpu_has2(get_vmcs12(vcpu), SECONDARY_EXEC_DESC) ||
++	    vmx_get_cpl(vcpu) == 0 ||
++	    (vmcs_read32(VMX_INSTRUCTION_INFO) & BIT(29)))
++		return false;
++
++	if (l->gp_vmptr != vmx->nested.current_vmptr) {
++		l->gp_vmptr = vmx->nested.current_vmptr;
++		l->gp_seen = 0;
++		l->gp_bad = false;
++	}
++	if (l->gp_bad)
++		return false;
++
++	if (l->gp_seen >= 2 && time_before(jiffies, l->gp_confirmed + HZ)) {
++		kvm_queue_exception_e(vcpu, GP_VECTOR, 0);
++		return true;
++	}
++
++	l->pend = LAB_PEND_GP;
++	l->p_vmptr = vmx->nested.current_vmptr;
++	l->p_rip = kvm_rip_read(vcpu);
++	return false;
++}
++
++/* L1 is resuming L2: compare what it did with what L0 expected of it. */
++static void lab_l1_learn(struct kvm_vcpu *vcpu, struct vmcs12 *vmcs12)
++{
++	struct vcpu_vmx *vmx = to_vmx(vcpu);
++	struct lab_l1 *l = &vmx->lab_l1;
++	u32 inj = vmcs12->vm_entry_intr_info_field;
++	u8 pend = l->pend;
++	bool same;
++
++	if (pend == LAB_PEND_NONE)
++		return;
++	l->pend = LAB_PEND_NONE;
++	if (l->p_vmptr != vmx->nested.current_vmptr)
++		return;
++
++	if (pend == LAB_PEND_GP) {
++		same = vmcs12->guest_rip == l->p_rip &&
++		       inj == (INTR_INFO_VALID_MASK | INTR_TYPE_HARD_EXCEPTION |
++			       INTR_INFO_DELIVER_CODE_MASK | GP_VECTOR) &&
++		       vmcs12->vm_entry_exception_error_code == 0;
++		if (same) {
++			if (l->gp_seen < U8_MAX)
++				l->gp_seen++;
++			l->gp_confirmed = jiffies;
++		} else {
++			if (l->gp_seen >= 2)
++				l->gp_bad = true;
++			l->gp_seen = 0;
++		}
++		return;
++	}
++
++	{
++		u64 got = (kvm_rdx_read(vcpu) << 32) | (u32)kvm_rax_read(vcpu);
++		struct lab_msr_ent *e;
++
++		same = vmcs12->guest_rip == l->p_rip && !(inj & INTR_INFO_VALID_MASK);
++		if (same && l->p_msr == MSR_IA32_TSC)
++			/* L1 read the clock a little after L0 did. */
++			same = got >= l->p_val &&
++			       got - l->p_val <= 2 * (rdtsc() - l->p_tsc);
++		else if (same)
++			same = got == l->p_val;
++
++		e = lab_msr_find(l, l->p_msr, l->p_vmptr);
++		if (!e) {
++			e = &l->msr[l->msr_next];
++			l->msr_next = (l->msr_next + 1) % LAB_MSR_SLOTS;
++			e->index = l->p_msr;
++			e->vmptr = l->p_vmptr;
++			e->seen = 0;
++			e->bad = false;
++		}
++		if (same) {
++			if (e->seen < U8_MAX)
++				e->seen++;
++			e->confirmed = jiffies;
++		} else {
++			e->seen = 0;
++			e->bad = true;
++		}
++	}
++}
++
  static bool __read_mostly enable_shadow_vmcs = 1;
  module_param_named(enable_shadow_vmcs, enable_shadow_vmcs, bool, S_IRUGO);
  
-@@ -749,7 +953,14 @@
+@@ -749,7 +1149,14 @@
  			return true;
  	}
  
@@ -268,7 +475,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
  		return false;
  
  	msr_bitmap_l1 = (unsigned long *)map.hva;
-@@ -2786,6 +2997,16 @@
+@@ -2786,6 +3193,16 @@
  		kvm_set_dr(vcpu, 7, vmcs12->guest_dr7);
  		vmx_guest_debugctl_write(vcpu, vmcs12->guest_ia32_debugctl &
  					       vmx_get_supported_debugctl(vcpu, false));
@@ -285,17 +492,18 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
  	} else {
  		kvm_set_dr(vcpu, 7, vcpu->arch.dr7);
  		vmx_guest_debugctl_write(vcpu, vmx->nested.pre_vmenter_debugctl);
-@@ -3856,6 +4077,9 @@
+@@ -3856,6 +4273,10 @@
  		copy_shadow_to_vmcs12(vmx);
  	}
  
-+	/* beemu: vmcs12 is current; see what L1 made of L2's last CPUID. */
++	/* beemu: vmcs12 is current; see what L1 made of L2's last exit. */
 +	lab_l2_cpuid_learn(vcpu, vmcs12);
++	lab_l1_learn(vcpu, vmcs12);
 +
  	/*
  	 * The nested entry process starts with enforcing various prerequisites
  	 * on vmcs12 as required by the Intel SDM, and act appropriately when
-@@ -5184,7 +5408,8 @@
+@@ -5184,7 +5605,8 @@
  
  	vmx_switch_vmcs(vcpu, &vmx->vmcs01);
  
@@ -305,7 +513,7 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
  
  	/*
  	 * Update any VMCS fields that might have changed while vmcs02 was the
-@@ -6643,7 +6868,20 @@
+@@ -6643,7 +7065,20 @@
  	case EXIT_REASON_IO_INSTRUCTION:
  		return nested_vmx_exit_handled_io(vcpu, vmcs12);
  	case EXIT_REASON_GDTR_IDTR: case EXIT_REASON_LDTR_TR:
@@ -327,12 +535,22 @@ diff --color -ruN a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
  	case EXIT_REASON_MSR_READ:
  	case EXIT_REASON_MSR_WRITE:
  	case EXIT_REASON_MSR_READ_IMM:
-@@ -6747,6 +6985,10 @@
+@@ -6747,6 +7182,20 @@
  	if (nested_vmx_l0_wants_exit(vcpu, exit_reason))
  		return false;
  
 +	/* beemu: a CPUID whose answer L1 has already given twice. */
 +	if (exit_reason.basic == EXIT_REASON_CPUID && lab_l2_cpuid(vcpu))
++		return true;
++
++	/* beemu: and two more of the same kind; see struct lab_l1. */
++	if (exit_reason.basic == EXIT_REASON_MSR_READ &&
++	    nested_vmx_exit_handled_msr(vcpu, get_vmcs12(vcpu), exit_reason) &&
++	    lab_l2_msr_read(vcpu))
++		return true;
++	if ((exit_reason.basic == EXIT_REASON_GDTR_IDTR ||
++	     exit_reason.basic == EXIT_REASON_LDTR_TR) &&
++	    lab_l2_desc_user(vcpu))
 +		return true;
 +
  	/* If L1 doesn't want the exit, handle it in L0. */
@@ -518,8 +736,8 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
  		    info->intercept == x86_intercept_sldt ||
 diff --color -ruN a/arch/x86/kvm/vmx/vmx.h b/arch/x86/kvm/vmx/vmx.h
 --- a/arch/x86/kvm/vmx/vmx.h	2026-12-03 10:09:04.000000000 +0100
-+++ b/arch/x86/kvm/vmx/vmx.h	2026-12-03 13:50:02.879384110 +0100
-@@ -197,6 +197,38 @@
++++ b/arch/x86/kvm/vmx/vmx.h	2026-12-03 14:26:29.803359744 +0100
+@@ -197,6 +197,75 @@
  #endif
  };
  
@@ -555,16 +773,56 @@ diff --color -ruN a/arch/x86/kvm/vmx/vmx.h b/arch/x86/kvm/vmx/vmx.h
 +	unsigned long p_rip;
 +};
 +
++/*
++ * beemu: two more things L1 does with an exit from L2 that L0 can do for it
++ * once it has watched L1 do them; see lab_l2_msr_read() and
++ * lab_l2_desc_user() in nested.c.
++ */
++#define LAB_MSR_SLOTS	16
++
++struct lab_msr_ent {
++	u32 index;
++	u64 vmptr;
++	/* When L1 last gave the answer L0 would have, in jiffies. */
++	unsigned long confirmed;
++	/* How many times in a row it has. */
++	u8 seen;
++	/* L1 answered differently once: its register, for good. */
++	bool bad;
++};
++
++enum { LAB_PEND_NONE, LAB_PEND_MSR, LAB_PEND_GP };
++
++struct lab_l1 {
++	struct lab_msr_ent msr[LAB_MSR_SLOTS];
++	u8 msr_next;
++
++	/* A descriptor store from user mode: L1 answers with #GP(0). */
++	u64 gp_vmptr;
++	unsigned long gp_confirmed;
++	u8 gp_seen;
++	bool gp_bad;
++
++	/* What was handed to L1 last, to be checked when it resumes L2. */
++	u8 pend;
++	u32 p_msr;
++	u64 p_val, p_tsc, p_vmptr;
++	unsigned long p_rip;
++};
++
  struct vcpu_vmx {
  	struct kvm_vcpu       vcpu;
  	struct vcpu_vt	      vt;
-@@ -289,6 +321,9 @@
+@@ -289,6 +358,12 @@
  
  	/* ve_info must be page aligned. */
  	struct vmx_ve_information *ve_info;
 +
 +	/* beemu: L1's answers to L2's CPUID; see lab_l2_cpuid() in nested.c. */
 +	struct lab_cpuid lab_cpuid;
++
++	/* beemu: see struct lab_l1. */
++	struct lab_l1 lab_l1;
  };
  
  struct kvm_vmx {
