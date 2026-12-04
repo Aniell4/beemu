@@ -424,7 +424,8 @@ fn config_json(c: &MachineConfig) -> String {
         })
         .collect();
     format!(
-        "{{\"monitor\":{},\"passthrough\":{},\"name\":{},\"resolution\":{},\"engine\":{},\"memory_mib\":{},\"cpus\":{},\"firmware\":{},\"tpm\":{},\"secure_boot\":{},\"boot\":{},\"boot_exists\":{},\"disks\":[{}],\"network\":{},\"display\":{}}}",
+        "{{\"card_screen\":{},\"monitor\":{},\"passthrough\":{},\"name\":{},\"resolution\":{},\"engine\":{},\"memory_mib\":{},\"cpus\":{},\"firmware\":{},\"tpm\":{},\"secure_boot\":{},\"boot\":{},\"boot_exists\":{},\"disks\":[{}],\"network\":{},\"display\":{}}}",
+        c.card_screen,
         c.monitor.is_some(),
         c.passthrough.as_ref().map_or("null".into(), |d| js(d)),
         js(&c.name),
@@ -868,6 +869,7 @@ fn save(state: &Mutex<State>, f: &HashMap<String, String>) -> Result<String, Str
     c.cpus = get("cpus").parse().map_err(|_| "processors must be a number")?;
     c.firmware = if get("firmware") == "uefi" { Firmware::Uefi } else { Firmware::Bios };
     c.tpm = get("tpm") == "true";
+    c.card_screen = get("card_screen") == "true";
     c.secure_boot = get("secure_boot") == "true";
     c.resolution = crate::config::parse_resolution(get("resolution"));
     c.passthrough = Some(get("passthrough").trim().to_string()).filter(|d| !d.is_empty());

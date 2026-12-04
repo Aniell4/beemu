@@ -54,8 +54,10 @@ const P_GPFIFO: u64 = 7;
 const P_PB: u64 = 8;
 const P_SEMA: u64 = 9;
 const P_RUNL: u64 = 10;
-/// Where a copied frame lands in the arena.
+/// Where a copied frame lands in the arena: one of two places, by turns,
+/// so that one frame can be copied while the one before is untiled.
 const DST: u64 = 1 << 20;
+const DST_OTHER: u64 = 31 << 20;
 /// The channel's own addresses for the three pages its commands name.
 const VA_GPFIFO: u64 = 0x10_0000;
 const VA_PB: u64 = 0x10_1000;
@@ -74,7 +76,18 @@ const PRAMIN: usize = 0x70_0000;
 /// The display's hash table and objects, within that window.
 const DISP_HASH: usize = 0xE_0000;
 
-/// What the window takes from here.
+/// Where a copied pointer picture lands in the arena: a quarter megabyte,
+/// clear of the channel's pages below it and the frame above.
+const DST_POINTER: u64 = 0x8_0000;
+/// The register the driver writes the pointer's place to: the cursor
+/// channel of the first head, which on this card is channel 17. It cannot
+/// be read back, so the page is trapped and the writes noted.
+const POINTER_AT: u64 = 0x65_1084;
+/// The pages of BAR0 the guest's accesses must trap on while this runs: the
+/// one the run lists are committed through, and the pointer's.
+pub const TRAP_PAGES: [u64; 2] = [0x2000, 0x65_1000];
+
+/// What the window, the copying thread and the trapped registers share.
 pub struct Share {
     /// The newest frame, until the window takes it.
     pub latest: Mutex<Option<Frame>>,
@@ -83,6 +96,106 @@ pub struct Share {
     /// Whether anyone is looking: nothing is copied for a hidden window.
     pub wanted: AtomicBool,
     pub quit: AtomicBool,
+    /// Where the driver last put the pointer: `y << 16 | x`, each signed.
+    pub pointer_at: std::sync::atomic::AtomicU32,
+    /// Whether the card is showing a pointer at all.
+    pub pointer_on: AtomicBool,
+    /// The pointer's picture, replaced when the card's changes.
+    pub pointer: Mutex<Option<Arc<Pointer>>>,
+    /// Whether the channel is up: the trapped registers leave the card
+    /// alone until it is.
+    up: AtomicBool,
+    /// Held to read through the PRAMIN window, to move it, or to commit a
+    /// run list: the copying thread and a processor's trapped write would
+    /// otherwise each find the window where the other had put it.
+    lock: Mutex<()>,
+    /// The run list the driver believes the copy engine is running: what it
+    /// last committed, base register and length. Its reads are answered
+    /// with these, not with ours.
+    theirs: std::sync::atomic::AtomicU64,
+    /// What the driver last wrote to the register a run list's address is
+    /// handed over in, with bit 32 set once it has written any.
+    their_2270: std::sync::atomic::AtomicU64,
+}
+
+impl Share {
+    pub fn new() -> Self {
+        Self {
+            latest: Mutex::new(None),
+            spare: Mutex::new(Vec::new()),
+            wanted: AtomicBool::new(false),
+            quit: AtomicBool::new(false),
+            pointer_at: std::sync::atomic::AtomicU32::new(0),
+            pointer_on: AtomicBool::new(false),
+            pointer: Mutex::new(None),
+            up: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            theirs: std::sync::atomic::AtomicU64::new(0),
+            their_2270: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+impl Default for Share {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The pointer's picture: `size` pixels square, as the window wants one —
+/// blue, green, red and a spare byte, drawn on black and drawn on white.
+pub struct Pointer {
+    pub serial: u64,
+    pub size: u32,
+    pub on_black: Vec<u8>,
+    pub on_white: Vec<u8>,
+}
+
+/// The guest wrote `val` to the trapped register at `off` in BAR0, and the
+/// card has it.
+///
+/// The pointer's place is noted. A run list committed for the copy engine
+/// is followed at once by ours, the driver's with this channel added. The
+/// driver commits one whenever its channels on the engine change, and the
+/// card then runs that list, which this channel is not on. Noticing from
+/// the copying thread a moment later worked, but left a moment in which
+/// the list being run was a copy of the driver's *previous* one, naming a
+/// channel the driver might just have torn down. Here the copy is taken at
+/// the very write that replaces it.
+pub fn wrote(card: &Card, share: &Share, off: u64, val: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    match off {
+        POINTER_AT => share.pointer_at.store(val, Relaxed),
+        0x2270 => share.their_2270.store(1 << 32 | u64::from(val), Relaxed),
+        0x2274 if (val >> 20) & 0xF == RUNL && share.up.load(Ordering::Acquire) => {
+            let _held = share.lock.lock().unwrap_or_else(|e| e.into_inner());
+            card.join(share);
+        }
+        _ => {}
+    }
+}
+
+/// What the guest is to read from the trapped register at `off`, the card
+/// having said `real`: the driver's own run list where the card would name
+/// ours.
+pub fn read(share: &Share, off: u64, real: u32) -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !share.up.load(Ordering::Acquire) {
+        return real;
+    }
+    let theirs = share.theirs.load(Relaxed);
+    let reg = 0x2280 + u64::from(RUNL) * 8;
+    match off {
+        0x2270 => match share.their_2270.load(Relaxed) {
+            v if v >> 32 != 0 => v as u32,
+            _ => real,
+        },
+        o if o == reg && theirs != 0 => theirs as u32,
+        // The length is the driver's; whether a commit is still being
+        // taken up is the card's to say.
+        o if o == reg + 4 && theirs != 0 => (real & !0xFFFF) | (theirs >> 32) as u32 & 0xFFFF,
+        _ => real,
+    }
 }
 
 /// One frame, as rows of BGRX.
@@ -102,11 +215,21 @@ pub struct Card {
     pub bar1_len: usize,
     pub arena: *mut u8,
     pub arena_len: usize,
+    /// The display's objects found lately, by handle: see `object`.
+    pub objects: Mutex<Objects>,
 }
 
-// SAFETY: the mappings last as long as the process, and the thread this is
-// moved to is the only one that uses them through this value.
+/// When the list was begun, and for each handle the first and last byte of
+/// card memory it stands for.
+pub type Objects = (Instant, Vec<(u32, u64, u64)>);
+
+// SAFETY: the mappings last as long as the process. Two threads use them
+// through this value — the copying thread, and a processor's thread when a
+// trapped write has a run list to follow — and what they could collide over
+// (the PRAMIN window, the run list's page of the arena, the commit) is done
+// under `Share::lock`.
 unsafe impl Send for Card {}
+unsafe impl Sync for Card {}
 
 /// The frame on screen, as the display's registers describe it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -181,7 +304,40 @@ impl Card {
         if width == 0 || height == 0 || width > 4096 || height > 2304 || columns != width.div_ceil(16) {
             return None;
         }
-        if self.r(0x1700) != WINDOW_HOME {
+        let (at, limit) = self.object(handle)?;
+        let len = u64::from(height.div_ceil(128)) * 128 * u64::from(columns) * 64;
+        // An object exactly as long as a frame of this size is.
+        if limit + 1 - at != len {
+            return None;
+        }
+        // Room for it in either place a frame lands.
+        (DST + len <= DST_OTHER && DST_OTHER + len <= self.arena_len as u64)
+            .then_some(Shown { handle, at, len, width, height, columns })
+    }
+
+    /// The span of card memory the display's object `handle` stands for:
+    /// first and last byte. Read through the PRAMIN window, so with
+    /// `Share::lock` held; nothing if the window is not where the driver
+    /// leaves it, before or after.
+    fn object(&self, handle: u32) -> Option<(u64, u64)> {
+        // Looked up afresh twice a second, and remembered between: finding
+        // a handle is hundreds of reads of the card at a microsecond each,
+        // and done for the frame and the pointer on every round it kept a
+        // processor more than half busy showing a still desktop.
+        let mut known = self.objects.lock().unwrap_or_else(|e| e.into_inner());
+        if known.0.elapsed() > Duration::from_millis(500) {
+            *known = (Instant::now(), Vec::new());
+        }
+        if let Some(&(_, at, limit)) = known.1.iter().find(|k| k.0 == handle) {
+            return Some((at, limit));
+        }
+        let found = self.find_object(handle)?;
+        known.1.push((handle, found.0, found.1));
+        Some(found)
+    }
+
+    fn find_object(&self, handle: u32) -> Option<(u64, u64)> {
+        if handle == 0 || self.r(0x1700) != WINDOW_HOME {
             return None;
         }
         let word = |i: usize| self.r(PRAMIN + DISP_HASH + i * 4);
@@ -195,13 +351,27 @@ impl Card {
         let flags = self.r(PRAMIN + obj);
         let at = u64::from(self.r(PRAMIN + obj + 4)) << 8;
         let limit = (u64::from(self.r(PRAMIN + obj + 8)) << 8) | 0xFF;
-        let len = u64::from(height.div_ceil(128)) * 128 * u64::from(columns) * 64;
-        // An object in card memory (the low bits say so) exactly as long as
-        // a frame of this size is.
-        if flags & 0xFF != 0x49 || limit < at || limit + 1 - at != len || self.r(0x1700) != WINDOW_HOME {
+        // In card memory: the low bits say so.
+        (flags & 0xFF == 0x49 && limit >= at && self.r(0x1700) == WINDOW_HOME).then_some((at, limit))
+    }
+
+    /// The pointer the card is drawing over the frame, if it is drawing
+    /// one this can copy: where its picture is in card memory, and how many
+    /// pixels square it is.
+    ///
+    /// The pointer is not in the frame. The display engine lays it over
+    /// the frame as it scans out, from a picture of its own that the
+    /// driver replaces when the pointer changes shape.
+    fn pointer(&self) -> Option<(u64, u32)> {
+        let control = self.r(0x64_0480);
+        // Shown, and 32-bit with alpha: the only kind seen.
+        if control >> 31 == 0 || (control >> 24) & 3 != 1 {
             return None;
         }
-        (DST + len <= self.arena_len as u64).then_some(Shown { handle, at, len, width, height, columns })
+        let size = 32u32 << ((control >> 26) & 3);
+        let (at, limit) = self.object(self.r(0x64_048C))?;
+        let at = at + (u64::from(self.r(0x64_0484)) << 8);
+        (at + u64::from(size * size * 4) - 1 <= limit).then_some((at, size))
     }
 
     /// Write the channel: its instance block, a page table for the three
@@ -265,12 +435,11 @@ impl Card {
     /// that is not ours. The driver's list is in card memory, read through
     /// the PRAMIN window moved there and put straight back.
     ///
-    /// Between the driver committing its list and this one taking its
-    /// place the driver may be tearing a channel down that the list just
-    /// copied still names. It has not been seen to; a commit trapped in
-    /// `passthrough`, with the lists merged before the card sees either,
-    /// would close it.
-    fn join(&self) -> bool {
+    /// Called with `Share::lock` held: from [`wrote`], at the driver's own
+    /// commit, and from the copying thread, which is how the channel gets
+    /// on the list the first time and what puts it back should a commit
+    /// ever get past the trap.
+    fn join(&self, share: &Share) -> bool {
         let reg = 0x2280 + RUNL as usize * 8;
         let base = self.r(reg);
         if base == self.runl_word() {
@@ -279,6 +448,13 @@ impl Card {
         let n = (self.r(reg + 4) & 0xFFFF) as u64;
         if !(1..=400).contains(&n) || base >> 28 != 0 || self.r(0x1700) != WINDOW_HOME {
             return false;
+        }
+        share.theirs.store(n << 32 | u64::from(base), Ordering::Relaxed);
+        // The card is still taking up the driver's list, if this is on the
+        // heels of its commit: one at a time.
+        let began = Instant::now();
+        while self.r(reg + 4) & 1 << 20 != 0 && began.elapsed() < Duration::from_millis(5) {
+            std::hint::spin_loop();
         }
         let at = u64::from(base & 0x0FFF_FFFF) << 12;
         self.w(0x1700, (at >> 16) as u32);
@@ -345,15 +521,16 @@ impl Card {
         }
     }
 
-    /// The command that copies `s` out of card memory as it lies there,
-    /// and then writes `payload` where this can see it.
-    fn copy(&self, s: &Shown, payload: u32, first: bool) -> Vec<u32> {
+    /// The command that copies `rows` rows of `row` bytes out of card
+    /// memory at `at`, as they lie there, to `to` in the arena, and then
+    /// writes `payload` where this can see it.
+    ///
+    /// Plain rows on both sides: the card's own untiling does not undo the
+    /// layout the display uses for a frame (see `untile`), so the bytes are
+    /// taken as they are.
+    fn copy(&self, at: u64, to: u64, row: u32, rows: u32, payload: u32, first: bool) -> Vec<u32> {
         let hdr = |method: u32, count: u32| 1 << 29 | count << 16 | 4 << 13 | method >> 2;
-        let dst = IOVA + DST;
-        // Both sides as plain rows of 8192 bytes: the card's own untiling
-        // does not undo the layout the display uses (see `untile`), so the
-        // bytes are taken as they are.
-        let (row, rows) = (8192u32, (s.len / 8192) as u32);
+        let dst = IOVA + to;
         let mut c = Vec::with_capacity(32);
         if first {
             c.extend([hdr(0x000, 1), CLASS_COPY]);
@@ -363,8 +540,8 @@ impl Card {
         c.extend([hdr(0x260, 2), 0, 1]);
         c.extend([
             hdr(0x400, 8),
-            (s.at >> 32) as u32,
-            s.at as u32,
+            (at >> 32) as u32,
+            at as u32,
             (dst >> 32) as u32,
             dst as u32,
             row,
@@ -382,6 +559,48 @@ impl Card {
     fn sema(&self) -> u32 {
         self.g32(P_SEMA * 0x1000)
     }
+
+    /// Queue a copy and wait for the card to say it is done. False if it
+    /// has not said so in a tenth of a second.
+    fn copied(&self, at: u64, to: u64, row: u32, rows: u32, payload: u32, first: bool) -> bool {
+        self.push(&self.copy(at, to, row, rows, payload, first));
+        let sent = Instant::now();
+        self.wait(payload, sent)
+    }
+
+    /// Wait for the card to have written `payload`, or a later one: the
+    /// payloads count up and the copies are done in the order queued, so a
+    /// later one says this one is done too — which is what is seen when a
+    /// frame was queued behind this.
+    fn wait(&self, payload: u32, sent: Instant) -> bool {
+        let done = || self.sema().wrapping_sub(payload) < 0x8000_0000;
+        while !done() && sent.elapsed() < Duration::from_millis(100) {
+            if sent.elapsed() < Duration::from_millis(1) {
+                std::hint::spin_loop();
+            } else {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        }
+        done()
+    }
+}
+
+/// The pointer's picture as the window wants it, from the card's: `size`
+/// pixels square of blue, green, red and alpha, the colours already
+/// multiplied by the alpha. On black that is the colours as they are; on
+/// white, each with what the alpha lets through of white added.
+fn pointer_pictures(raw: &[u8], size: u32) -> (Vec<u8>, Vec<u8>) {
+    let n = (size * size) as usize;
+    let (mut on_black, mut on_white) = (vec![0u8; n * 4], vec![0u8; n * 4]);
+    for i in 0..n {
+        let p = &raw[i * 4..i * 4 + 4];
+        let through = 255 - u16::from(p[3]);
+        for c in 0..3 {
+            on_black[i * 4 + c] = p[c];
+            on_white[i * 4 + c] = (u16::from(p[c]) + through).min(255) as u8;
+        }
+    }
+    (on_black, on_white)
 }
 
 /// Where in a block's 8192 bytes each run of four pixels is, by row within
@@ -411,28 +630,156 @@ fn tile_table() -> [[u16; 4]; 128] {
     t
 }
 
-/// Rows of BGRX out of a frame as it lies in card memory.
+/// Rows of BGRX out of a frame as it lies in card memory, by one thread.
+#[cfg(test)]
 fn untile(raw: &[u8], s: &Shown, table: &[[u16; 4]; 128], out: &mut Vec<u8>) {
-    let (w, h, columns) = (s.width as usize, s.height as usize, s.columns as usize);
+    let (w, h) = (s.width as usize, s.height as usize);
     out.resize(w * h * 4, 0);
-    for y in 0..h {
-        let band = (y / 128) * columns * 8192;
-        let places = &table[y % 128];
-        let row = &mut out[y * w * 4..(y + 1) * w * 4];
-        for (bx, sixteen) in row.chunks_mut(64).enumerate() {
-            let block = band + bx * 8192;
-            for (g, four) in sixteen.chunks_mut(16).enumerate() {
-                let at = block + places[g] as usize;
-                four.copy_from_slice(&raw[at..at + four.len()]);
+    untile_rows(raw, s, table, out, 0);
+}
+
+/// Threads that share the untiling of a frame with the one that copies it.
+///
+/// One thread untiles a 1080p frame in a little over three milliseconds,
+/// which on top of the three the card takes to copy it is a hundred and
+/// sixty frames a second, not two hundred and forty. Kept, not made for
+/// each frame: see `stream::Helpers`, which learned that the hard way.
+struct Hands {
+    to: Vec<std::sync::mpsc::Sender<Part>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+/// A run of rows for one thread: the frame as it lies, and where the rows
+/// from `first` on go.
+struct Part {
+    raw: *const u8,
+    raw_len: usize,
+    shown: Shown,
+    out: *mut u8,
+    out_len: usize,
+    first: usize,
+}
+
+// SAFETY: the two spans are borrowed by `Hands::untile` for as long as the
+// part is being worked on — it does not return until every part has been
+// reported done — and no two parts share a row of the output.
+unsafe impl Send for Part {}
+
+impl Hands {
+    fn new(count: usize) -> Self {
+        let (said, done) = std::sync::mpsc::channel();
+        let mut to = Vec::new();
+        for _ in 0..count {
+            let (tx, rx) = std::sync::mpsc::channel::<Part>();
+            let said = said.clone();
+            let made = std::thread::Builder::new().name("nv-untile".into()).spawn(move || {
+                let table = tile_table();
+                for p in rx {
+                    // SAFETY: see `Part`.
+                    let (raw, out) = unsafe {
+                        (std::slice::from_raw_parts(p.raw, p.raw_len), std::slice::from_raw_parts_mut(p.out, p.out_len))
+                    };
+                    untile_rows(raw, &p.shown, &table, out, p.first);
+                    if said.send(()).is_err() {
+                        return;
+                    }
+                }
+            });
+            if made.is_ok() {
+                to.push(tx);
+            }
+        }
+        Self { to, done }
+    }
+
+    /// Rows of BGRX out of a frame as it lies in card memory, the rows
+    /// shared out between these threads and the caller.
+    fn untile(&self, raw: &[u8], s: &Shown, table: &[[u16; 4]; 128], out: &mut Vec<u8>) {
+        let (w, h) = (s.width as usize, s.height as usize);
+        out.resize(w * h * 4, 0);
+        let parts = self.to.len() + 1;
+        let share = h.div_ceil(parts);
+        let (mine, theirs) = out.split_at_mut((share * w * 4).min(w * h * 4));
+        let mut sent = 0;
+        for (k, rows) in theirs.chunks_mut(share * w * 4).enumerate() {
+            let part = Part {
+                raw: raw.as_ptr(),
+                raw_len: raw.len(),
+                shown: *s,
+                out: rows.as_mut_ptr(),
+                out_len: rows.len(),
+                first: (k + 1) * share,
+            };
+            // A thread that has gone leaves its rows to the caller.
+            match self.to.get(k).map(|t| t.send(part)) {
+                Some(Ok(())) => sent += 1,
+                _ => untile_rows(raw, s, table, rows, (k + 1) * share),
+            }
+        }
+        untile_rows(raw, s, table, mine, 0);
+        for _ in 0..sent {
+            if self.done.recv().is_err() {
+                break;
             }
         }
     }
 }
 
+/// The rows of a frame from `first` on, as many as `out` holds.
+///
+/// Sixteen bytes at a time, each one load and one store: a row is a
+/// hundred and twenty blocks' worth of four such runs, and a frame half a
+/// million of them. Copied as checked slices this took ten milliseconds a
+/// frame, two frames' time at 240 a second.
+fn untile_rows(raw: &[u8], s: &Shown, table: &[[u16; 4]; 128], out: &mut [u8], first: usize) {
+    let (w, columns) = (s.width as usize, s.columns as usize);
+    let whole = w / 16;
+    for (i, row) in out.chunks_exact_mut(w * 4).enumerate() {
+        let y = first + i;
+        let band = (y / 128) * columns * 8192;
+        let places = table[y % 128].map(usize::from);
+        // The blocks wholly inside the row, without a check apiece: the
+        // furthest byte read is checked here for all of them.
+        if whole > 0 {
+            assert!(band + (whole - 1) * 8192 + 8192 <= raw.len());
+            for bx in 0..whole {
+                for (g, &place) in places.iter().enumerate() {
+                    // SAFETY: the source run ends inside its block, which
+                    // the assertion above put inside `raw`; the destination
+                    // run is inside `row`, `whole` blocks of 64 bytes long
+                    // at least.
+                    unsafe {
+                        let from = raw.as_ptr().add(band + bx * 8192 + place).cast::<u128>();
+                        let to = row.as_mut_ptr().add(bx * 64 + g * 16).cast::<u128>();
+                        to.write_unaligned(from.read_unaligned());
+                    }
+                }
+            }
+        }
+        // And what is left of a row that does not end on a block.
+        for (g, four) in row[whole * 64..].chunks_mut(16).enumerate() {
+            let at = band + whole * 8192 + places[g];
+            four.copy_from_slice(&raw[at..at + four.len()]);
+        }
+    }
+}
+
 /// Copy frames for as long as the machine runs.
-pub fn run(card: Card, share: Arc<Share>) {
+pub fn run(card: Arc<Card>, share: Arc<Share>) {
     let table = tile_table();
+    let hands = Hands::new(3);
+    // A copy queued ahead of its turn: the frame, the flip count it was
+    // queued at, the payload that says it is done, where it lands, when.
+    let mut ahead: Option<(Shown, u32, u32, u64, Instant)> = None;
+    let mut next_to = DST;
     let nap = |us: u64| std::thread::sleep(Duration::from_micros(us));
+    let held =|| share.lock.lock().unwrap_or_else(|e| e.into_inner());
+    // The pointer's picture: where it was when last copied, when that was,
+    // and the bytes, to tell a new picture from the same one again.
+    let mut pointer_from: Option<(u64, u32)> = None;
+    let mut pointer_looked = Instant::now();
+    let mut pointer_raw: Vec<u8> = Vec::new();
+    let mut pointer_serial = 0u64;
     let mut up = false;
     let mut seen_up: Option<Instant> = None;
     let mut first = true;
@@ -452,7 +799,11 @@ pub fn run(card: Card, share: Arc<Share>) {
             // The driver gets a few seconds with the card to itself first:
             // joining a run list while it is still making its channels is
             // asking for the race `join` describes.
-            if !card.driver_up() || card.shown().is_none() {
+            let ready = {
+                let _held = held();
+                card.driver_up() && card.shown().is_some()
+            };
+            if !ready {
                 seen_up = None;
                 nap(200_000);
                 continue;
@@ -465,12 +816,15 @@ pub fn run(card: Card, share: Arc<Share>) {
             card.build();
             first = true;
             last = None;
+            ahead = None;
             misses = 0;
             // Bound and enabled first, then put on the run list (by `join`,
             // below, as on every later round): the order the card was seen
             // to take.
             card.start();
             up = true;
+            pointer_from = None;
+            share.up.store(true, Ordering::Release);
             eprintln!("beemu: the card's picture is being copied off the card itself (channel {CHID})");
         }
         // The driver started over — a reboot, a reset of the card — and
@@ -478,13 +832,45 @@ pub fn run(card: Card, share: Arc<Share>) {
         if !card.bound() {
             up = false;
             seen_up = None;
+            share.up.store(false, Ordering::Release);
+            share.pointer_on.store(false, Ordering::Release);
             continue;
         }
-        if !card.join() {
+        let (joined, shown, pointer) = {
+            let _held = held();
+            (card.join(&share), card.shown(), card.pointer())
+        };
+        if !joined {
             nap(2_000);
             continue;
         }
-        let Some(s) = card.shown() else {
+        // The pointer: whether there is one, and its picture when that has
+        // moved in card memory — the driver keeps two and swaps between
+        // them — or twice a second regardless, for one redrawn in place.
+        share.pointer_on.store(pointer.is_some(), Ordering::Release);
+        if let Some((at, size)) = pointer {
+            if pointer_from != Some((at, size)) || pointer_looked.elapsed() > Duration::from_millis(500) {
+                payload = payload.wrapping_add(1);
+                if card.copied(at, DST_POINTER, size * 4, size, payload, first) {
+                    first = false;
+                    // SAFETY: within the arena, below where frames land.
+                    let raw = unsafe {
+                        std::slice::from_raw_parts(card.arena.add(DST_POINTER as usize), (size * size * 4) as usize)
+                    };
+                    if raw != pointer_raw.as_slice() {
+                        pointer_raw.clear();
+                        pointer_raw.extend_from_slice(raw);
+                        let (on_black, on_white) = pointer_pictures(raw, size);
+                        pointer_serial += 1;
+                        *share.pointer.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(Arc::new(Pointer { serial: pointer_serial, size, on_black, on_white }));
+                    }
+                    pointer_from = Some((at, size));
+                }
+                pointer_looked = Instant::now();
+            }
+        }
+        let Some(s) = shown else {
             nap(2_000);
             continue;
         };
@@ -492,28 +878,28 @@ pub fn run(card: Card, share: Arc<Share>) {
         // is told through the channel whose pointer this reads — and a few
         // times a second regardless, for what is drawn into the buffer on
         // screen without a flip.
-        let flips = card.r(0x64_1000);
-        if last == Some((s, flips)) && last_copy.elapsed() < Duration::from_millis(250) {
-            nap(300);
-            continue;
-        }
-        payload = payload.wrapping_add(1);
-        card.push(&card.copy(&s, payload, first));
-        let sent = Instant::now();
-        while card.sema() != payload && sent.elapsed() < Duration::from_millis(100) {
-            if sent.elapsed() < Duration::from_millis(1) {
-                std::hint::spin_loop();
-            } else {
-                nap(100);
+        let (s, flips, wanted, to, sent) = match ahead.take() {
+            // The copy queued while the last frame was being untiled.
+            Some(a) => a,
+            None => {
+                let flips = card.r(0x64_1000);
+                if last == Some((s, flips)) && last_copy.elapsed() < Duration::from_millis(250) {
+                    nap(300);
+                    continue;
+                }
+                payload = payload.wrapping_add(1);
+                next_to = if next_to == DST { DST_OTHER } else { DST };
+                card.push(&card.copy(s.at, next_to, 8192, (s.len / 8192) as u32, payload, first));
+                (s, flips, payload, next_to, Instant::now())
             }
-        }
-        if card.sema() != payload {
-            // Most often the driver has just committed its run list; `join`
-            // puts that right on the way round. A channel that never
-            // answers is left alone rather than fed.
+        };
+        if !card.wait(wanted, sent) {
+            // A channel that does not answer is left alone rather than fed.
             misses += 1;
             if misses > 50 {
                 eprintln!("beemu: the card has stopped answering on channel {CHID}: its picture is no longer copied");
+                share.up.store(false, Ordering::Release);
+                share.pointer_on.store(false, Ordering::Release);
                 return;
             }
             nap(20_000);
@@ -523,9 +909,24 @@ pub fn run(card: Card, share: Arc<Share>) {
         first = false;
         last = Some((s, flips));
         last_copy = Instant::now();
+        // If the display has already moved on, the next frame is asked for
+        // now, into the other of two places, and the card copies it while
+        // this one is untiled: one after the other they came to five
+        // milliseconds a frame, and a frame at 240 a second lasts four.
+        let next = {
+            let _held = held();
+            card.shown()
+        };
+        let flips_now = card.r(0x64_1000);
+        if let Some(n) = next.filter(|n| (*n, flips_now) != (s, flips)) {
+            payload = payload.wrapping_add(1);
+            next_to = if next_to == DST { DST_OTHER } else { DST };
+            card.push(&card.copy(n.at, next_to, 8192, (n.len / 8192) as u32, payload, false));
+            ahead = Some((n, flips_now, payload, next_to, Instant::now()));
+        }
         // SAFETY: within the arena; `shown` checked the length.
-        let raw = unsafe { std::slice::from_raw_parts(card.arena.add(DST as usize), s.len as usize) };
-        untile(raw, &s, &table, &mut buf);
+        let raw = unsafe { std::slice::from_raw_parts(card.arena.add(to as usize), s.len as usize) };
+        hands.untile(raw, &s, &table, &mut buf);
         number += 1;
         if !said {
             said = true;
@@ -562,6 +963,43 @@ mod tests {
         // The corner the layout was pinned by: the first bytes of a block
         // are the start of its third row.
         assert_eq!(table[2][0], 0);
+    }
+
+    /// How long a 1080p frame takes to untile: `cargo test --release -p
+    /// beemu untiling_a_frame -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn untiling_a_frame_takes() {
+        let table = tile_table();
+        let s = Shown { handle: 1, at: 0, len: 9 * 128 * 120 * 64, width: 1920, height: 1080, columns: 120 };
+        let raw: Vec<u8> = (0..s.len).map(|i| i as u8).collect();
+        let mut out = Vec::new();
+        untile(&raw, &s, &table, &mut out);
+        let began = std::time::Instant::now();
+        for _ in 0..50 {
+            untile(&raw, &s, &table, &mut out);
+        }
+        eprintln!("untiling 1920x1080: {:.2} ms a frame", began.elapsed().as_secs_f64() * 1000.0 / 50.0);
+        let hands = Hands::new(3);
+        let began = std::time::Instant::now();
+        for _ in 0..50 {
+            hands.untile(&raw, &s, &table, &mut out);
+        }
+        eprintln!("and shared between four threads: {:.2} ms", began.elapsed().as_secs_f64() * 1000.0 / 50.0);
+    }
+
+    /// Shared out between threads, a frame comes back the same as untiled
+    /// by one: a part given the wrong first row draws a quarter of the
+    /// screen from somewhere else.
+    #[test]
+    fn sharing_the_rows_out_changes_nothing() {
+        let table = tile_table();
+        let s = Shown { handle: 1, at: 0, len: 3 * 128 * 4 * 64, width: 56, height: 301, columns: 4 };
+        let raw: Vec<u8> = (0..s.len).map(|i| (i * 7 + i / 251) as u8).collect();
+        let (mut one, mut four) = (Vec::new(), Vec::new());
+        untile(&raw, &s, &table, &mut one);
+        Hands::new(3).untile(&raw, &s, &table, &mut four);
+        assert!(one == four);
     }
 
     #[test]

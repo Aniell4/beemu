@@ -95,6 +95,11 @@ pub struct MachineConfig {
     /// ports are dead — without one its driver lights no display, and the
     /// guest falls back to the firmware's 60 Hz picture.
     pub monitor: Option<PathBuf>,
+    /// Show what the passed-through card itself is showing, copied off the
+    /// card (see `nvscan`), in place of the firmware display's picture:
+    /// the card's own resolution and rate, and the screens nothing in the
+    /// guest may capture.
+    pub card_screen: bool,
     /// What to boot: an optical image, or nothing.
     pub boot_image: Option<PathBuf>,
     pub disks: Vec<DiskSpec>,
@@ -124,6 +129,7 @@ impl Default for MachineConfig {
             resolution: None,
             passthrough: None,
             monitor: None,
+            card_screen: false,
             boot_image: None,
             disks: Vec::new(),
             network: Some("beemu0".into()),
@@ -173,6 +179,7 @@ impl MachineConfig {
         c.resolution = var("BEEMU_RESOLUTION").and_then(|v| parse_resolution(&v));
         c.passthrough = var("BEEMU_PASSTHROUGH").filter(|v| !v.is_empty());
         c.monitor = var("BEEMU_NVEDID").filter(|v| !v.is_empty()).map(PathBuf::from);
+        c.card_screen = var("BEEMU_NVSCAN").is_some();
         if var("BEEMU_NETWORK").is_some_and(|v| v == "none") {
             c.network = None;
         }
@@ -238,6 +245,7 @@ impl MachineConfig {
                 "--passthrough" => self.passthrough = it.next().filter(|v| v != "none"),
                 // An EDID file, or `none`.
                 "--monitor" => self.monitor = it.next().filter(|v| v != "none").map(PathBuf::from),
+                "--card-screen" => self.card_screen = it.next().as_deref() == Some("on"),
                 "--no-network" => self.network = None,
                 "--network" => self.network = it.next(),
                 // `--disk path[:size][:bus]`, so a whole disk is one argument
@@ -340,6 +348,7 @@ impl MachineConfig {
             Some(m) => put("BEEMU_NVEDID", m.display().to_string()),
             None => std::env::remove_var("BEEMU_NVEDID"),
         }
+        flag("BEEMU_NVSCAN", self.card_screen);
         flag("BEEMU_HEADLESS", !self.display);
         match &self.network {
             None => put("BEEMU_NETWORK", "none"),

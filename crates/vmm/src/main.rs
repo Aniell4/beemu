@@ -3937,13 +3937,12 @@ fn run_on_hardware(
     if std::env::var_os("BEEMU_NVSCAN").is_some() {
         match passthrough.as_ref().and_then(|p| p.borrow().scan_card()) {
             Some(card) => {
-                let share = std::sync::Arc::new(beemu::nvscan::Share {
-                    latest: std::sync::Mutex::new(None),
-                    spare: std::sync::Mutex::new(Vec::new()),
-                    wanted: std::sync::atomic::AtomicBool::new(false),
-                    quit: std::sync::atomic::AtomicBool::new(false),
-                });
+                let card = std::sync::Arc::new(card);
+                let share = std::sync::Arc::new(beemu::nvscan::Share::new());
                 screen.set_scanout(share.clone());
+                if let Some(p) = &passthrough {
+                    p.borrow_mut().set_scan(card.clone(), share.clone());
+                }
                 let spawned =
                     std::thread::Builder::new().name("nv-scanout".into()).spawn(move || beemu::nvscan::run(card, share));
                 if let Err(e) = spawned {

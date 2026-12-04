@@ -125,6 +125,9 @@ pub fn render(c: &MachineConfig) -> String {
     if let Some(m) = &c.monitor {
         s.push_str(&format!("monitor = {}\n", m.display()));
     }
+    if c.card_screen {
+        s.push_str("card_screen = yes\n");
+    }
     if let Some(b) = &c.boot_image {
         s.push_str(&format!("boot = {}\n", b.display()));
     }
@@ -206,6 +209,7 @@ pub fn parse(text: &str) -> MachineConfig {
             "resolution" => c.resolution = crate::config::parse_resolution(value),
             "passthrough" => c.passthrough = Some(value.to_string()).filter(|v| v != "none"),
             "monitor" => c.monitor = Some(value).filter(|v| *v != "none").map(PathBuf::from),
+            "card_screen" => c.card_screen = matches!(value, "yes" | "true" | "1" | "on"),
             "boot" => c.boot_image = Some(PathBuf::from(value)),
             "disk" => c.disks.push(parse_disk_line(value)),
             "network" => {
@@ -291,6 +295,8 @@ pub fn launch_command(exe: &Path, c: &MachineConfig) -> Vec<String> {
     // name one, and a machine without must not inherit it.
     v.push("--monitor".into());
     v.push(c.monitor.as_ref().map_or_else(|| "none".into(), |m| m.display().to_string()));
+    v.push("--card-screen".into());
+    v.push(if c.card_screen { "on" } else { "off" }.into());
     for d in &c.disks {
         v.push(
             match d.bus {
@@ -551,6 +557,7 @@ mod tests {
             resolution: Some((1600, 900)),
             passthrough: Some("0000:01:00.0".into()),
             monitor: Some("/edid/hdmi 240.bin".into()),
+            card_screen: true,
             boot_image: Some("/iso/win.iso".into()),
             ..MachineConfig::default()
         };
@@ -645,6 +652,7 @@ mod tests {
         assert_eq!(rebuilt.resolution, Some((1600, 900)));
         assert_eq!(rebuilt.passthrough.as_deref(), Some("0000:01:00.0"));
         assert_eq!(rebuilt.monitor.as_deref(), Some(std::path::Path::new("/edid/hdmi 240.bin")));
+        assert!(rebuilt.card_screen);
         assert_eq!(rest, vec!["/iso/win.iso"], "the boot image is positional");
     }
 

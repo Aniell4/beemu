@@ -123,6 +123,13 @@ pub struct Passthrough {
     host_bars: Vec<(u32, *mut u8, u64)>,
     /// Memory of ours the card can reach by DMA: see `arena`.
     arena: Option<(*mut u8, usize)>,
+    /// The card's picture being copied off it ([`crate::nvscan`]), once
+    /// that has been started: what a few trapped registers are told of.
+    scan: Option<(std::sync::Arc<crate::nvscan::Card>, std::sync::Arc<crate::nvscan::Share>)>,
+    /// Trapped pages that are not being watched: nothing is logged or
+    /// counted for them. The pointer's register is written at the rate a
+    /// mouse reports.
+    quiet: Vec<u64>,
     /// The line's eventfds, kept open as long as the device: trigger, and
     /// the one KVM signals when the guest acknowledges.
     pub intx: Option<(OwnedFd, OwnedFd)>,
@@ -192,6 +199,8 @@ impl Passthrough {
             needs: Vec::new(),
             host_bars: Vec::new(),
             arena,
+            scan: None,
+            quiet: Vec::new(),
             intx: None,
             msi_fd: None,
             line,
@@ -215,6 +224,17 @@ impl Passthrough {
             tallied: std::cell::RefCell::new((std::time::Instant::now(), Default::default())),
             monitor: None,
         };
+        // The registers `nvscan` has to hear of: trapped, and quietly,
+        // unless they were asked to be watched as well.
+        if vendor == NVIDIA && p.arena.is_some() && std::env::var_os("BEEMU_NVSCAN").is_some() {
+            for page in crate::nvscan::TRAP_PAGES {
+                if !p.watched.contains(&page) {
+                    p.watched.push(page);
+                    p.quiet.push(page);
+                }
+            }
+            p.watched.sort_unstable();
+        }
         // The pretended monitor: on the port whose wires are worked through
         // pad `BEEMU_NVDDC` (the HDMI port's, six, on the card this was
         // worked out on), with that port's hot-plug line, twenty-seven
@@ -392,6 +412,9 @@ impl Passthrough {
 
     /// Note an access to a watched page, the first time it is seen.
     fn watch(&self, off: u64, write: bool, val: u64, len: u8) {
+        if self.quiet.contains(&(off & !0xFFF)) {
+            return;
+        }
         self.tally(off);
         let mut seen = self.watch_seen.borrow_mut();
         if seen.len() < 20_000 && seen.insert((off, write, val, len)) {
@@ -452,7 +475,14 @@ impl Passthrough {
             bar1_len,
             arena,
             arena_len,
+            objects: std::sync::Mutex::new((std::time::Instant::now(), Vec::new())),
         })
+    }
+
+    /// The card's picture is being copied off it: tell `nvscan` of what
+    /// the guest does to the registers it has trapped.
+    pub fn set_scan(&mut self, card: std::sync::Arc<crate::nvscan::Card>, share: std::sync::Arc<crate::nvscan::Share>) {
+        self.scan = Some((card, share));
     }
 
     /// What the run loop has to do now.
@@ -657,6 +687,9 @@ impl Mmio for Traps {
                     val ^= 0x4000;
                 }
             }
+            if let (Some((_, share)), 4) = (&p.scan, len) {
+                val = u64::from(crate::nvscan::read(share, off, val as u32));
+            }
             p.watch(off, false, val, len);
             return val;
         }
@@ -688,6 +721,9 @@ impl Mmio for Traps {
         if let Some(off) = p.watched_at(at) {
             p.watch(off, true, val, len);
             let _ = p.dev.write(REGION_BAR0, off, &val.to_le_bytes()[..usize::from(len)]);
+            if let (Some((card, share)), 4) = (&p.scan, len) {
+                crate::nvscan::wrote(card, share, off, val as u32);
+            }
             return;
         }
         p.cfg_write(at & (NV_MIRROR_LEN - 1), usize::from(len.min(4)), val as u32);

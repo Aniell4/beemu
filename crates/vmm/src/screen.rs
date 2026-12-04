@@ -94,6 +94,31 @@ pub struct Screen {
     /// Frames copied off a passed-through card itself, when there is one
     /// being asked for them: see [`crate::nvscan`].
     scanout: std::sync::OnceLock<Arc<crate::nvscan::Share>>,
+    /// Whether those frames are what the window is showing: the threads
+    /// that look for and fetch a guest program's frames rest while they are.
+    card_live: AtomicBool,
+}
+
+/// Whether this round of the window's loop brought no new frame from the
+/// card: the last one came before the round began.
+fn taken_none(seen: Option<std::time::Instant>, round: std::time::Instant) -> bool {
+    seen != Some(round)
+}
+
+/// Give the window the card's pointer: its picture if that has changed, and
+/// where it is, or that there is none.
+fn card_pointer(display: &mut beemu_host_ui::Display, share: &crate::nvscan::Share, have: &mut u64) {
+    let picture = share.pointer.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(p) = picture.filter(|p| p.serial != *have) {
+        display.set_pointer_picture(p.size, p.size, (0, 0), &p.on_black, &p.on_white);
+        *have = p.serial;
+    }
+    // Two signed sixteen-bit numbers, the row above the column: where the
+    // picture's corner is, which is what the card is told — the driver has
+    // already taken the hot spot off.
+    let at = share.pointer_at.load(Ordering::Relaxed);
+    let (x, y) = (i32::from(at as u16 as i16), i32::from((at >> 16) as u16 as i16));
+    display.set_pointer((share.pointer_on.load(Ordering::Acquire) && *have != 0).then_some((x, y)));
 }
 
 /// A frame copied out of guest memory, whole.
@@ -138,6 +163,7 @@ impl Screen {
             spare: std::sync::Mutex::new(Vec::new()),
             stream_gone: AtomicBool::new(false),
             scanout: std::sync::OnceLock::new(),
+            card_live: AtomicBool::new(false),
         }
     }
 
@@ -181,7 +207,10 @@ impl Screen {
         let spawned = std::thread::Builder::new().name("stream-seek".into()).spawn(move || {
             while !screen.quit.load(Ordering::Relaxed) {
                 std::thread::sleep(std::time::Duration::from_secs(2));
-                if !screen.want_window.load(Ordering::Acquire) || screen.stream().is_some() {
+                if !screen.want_window.load(Ordering::Acquire)
+                    || screen.stream().is_some()
+                    || screen.card_live.load(Ordering::Acquire)
+                {
                     continue;
                 }
                 // SAFETY: guest memory, mapped for as long as the screen is:
@@ -406,6 +435,9 @@ fn run_window(
     // The last frame copied off a passed-through card, and when it came.
     let mut card_frame: Vec<u8> = Vec::new();
     let mut card_seen: Option<std::time::Instant> = None;
+    let mut was_carding = false;
+    // Which of the card's pointer pictures the window has; zero is none.
+    let mut card_pointer_serial = 0u64;
     let mut sent = false;
 
     while !screen.quit.load(Ordering::Relaxed) {
@@ -450,14 +482,38 @@ fn run_window(
                     spare.push(done);
                 }
                 drop(spare);
+                // The pointer before the frame, so the frame is drawn with
+                // it where it now is.
+                card_pointer(&mut display, share, &mut card_pointer_serial);
                 display.present_packed(&card_frame, f.width, f.height, beemu_host_ui::Packed::Bgrx);
                 card_seen = Some(frame_start);
             }
             carding = card_seen.is_some_and(|t| frame_start.duration_since(t) < std::time::Duration::from_secs(1));
+            if carding != was_carding {
+                was_carding = carding;
+                // Whichever picture the window had a pointer for, it is
+                // not this one's.
+                display.clear_pointer();
+                card_pointer_serial = 0;
+                screen.card_live.store(carding, Ordering::Release);
+                if carding {
+                    stream = None;
+                    screen.drop_stream();
+                }
+            }
+            if carding && taken_none(card_seen, frame_start) {
+                // No new frame, but the pointer may have moved.
+                card_pointer(&mut display, share, &mut card_pointer_serial);
+                display.present_pointer();
+            }
         }
 
+        // A program in the guest sending frames is not looked for, and one
+        // found is not listened to, while the card's own are shown: they
+        // are the same picture, and fetching it twice was a whole
+        // processor's work thrown away.
         let mut streaming = false;
-        if let Some(r) = screen.stream() {
+        if let Some(r) = screen.stream().filter(|_| !carding) {
             if !stream.as_ref().is_some_and(|s| Arc::ptr_eq(s, &r)) {
                 stream = Some(r.clone());
                 stream_last = 0;
@@ -516,12 +572,7 @@ fn run_window(
                         Format::Nv12 => beemu_host_ui::Packed::Nv12,
                         Format::I420 => beemu_host_ui::Packed::I420,
                     };
-                    // The program's frames are still counted while the card's
-                    // own are shown instead: it is where the pointer comes
-                    // from, and the picture to fall back to.
-                    if !carding {
-                        display.present_packed(&stream_frame, r.width, r.height, layout);
-                    }
+                    display.present_packed(&stream_frame, r.width, r.height, layout);
                     streaming = true;
                 }
                 Read::Same | Read::Torn => {
