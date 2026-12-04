@@ -15,8 +15,19 @@
  *
  *   every page:  struct bfb_tag (32 bytes), then 4064 bytes of payload
  *   page 0:      payload begins with struct bfb_header
+ *   then:        `shape_pages` pages for the pointer's picture
  *   then:        `buffers` frame buffers, each a whole number of pages,
  *                each frame's bytes laid end to end through the payloads
+ *
+ * The pointer travels beside the frames, not in them. A frame is some
+ * frames old by the time it has been captured, composed and read back, and
+ * a pointer drawn into it is that late too, which the hand notices at once.
+ * So where the pointer is goes into the header as often as the sender cares
+ * to say, and what it looks like goes into pages of its own; the reader
+ * draws it over whatever frame it has. The picture is given twice, drawn on
+ * black and drawn on white, because a pointer may invert what is under it
+ * and no single picture can say so: from what is underneath, d, a pixel
+ * comes out as b + d * (w - b) / 255.
  *
  * A frame is written into the buffer after the one last published, each
  * page's tag stamped with the frame's number before its bytes are touched,
@@ -62,16 +73,29 @@ struct bfb_tag {
 	uint32_t reserved;
 };
 
+/* The largest pointer picture carried, each way. A larger one is cut. */
+#define BFB_SHAPE_MAX 128u
+
 struct bfb_header {
-	uint32_t version; /* 1 */
+	uint32_t version; /* 2 */
 	uint32_t format;  /* a BFB_* fourcc */
 	uint32_t width;
 	uint32_t height;
 	uint32_t frame_bytes;  /* one packed frame */
 	uint32_t buffers;      /* how many frame buffers follow */
 	uint32_t buffer_pages; /* pages in each */
-	uint32_t reserved;
+	uint32_t shape_pages;  /* pages of pointer picture before them */
 	uint64_t latest; /* the newest whole frame; 0 before the first */
+	/* Where the pointer's tip is, in the frame's pixels: x in the low
+	 * half and y in the high, both signed, written as one. */
+	uint64_t pointer_at;
+	uint32_t pointer_showing;
+	/* Counts changes of picture: odd while one is being written. */
+	uint32_t shape_serial;
+	uint32_t shape_width;
+	uint32_t shape_height;
+	int32_t shape_hot_x; /* which pixel of the picture is the tip */
+	int32_t shape_hot_y;
 };
 
 struct bfb;
@@ -88,6 +112,16 @@ uint32_t bfb_frame_bytes(uint32_t format, uint32_t width, uint32_t height);
 void bfb_begin(struct bfb *b);
 void bfb_write(struct bfb *b, const void *bytes, size_t n);
 void bfb_end(struct bfb *b);
+
+/* Say where the pointer's tip is, in the frame's pixels, and whether the
+ * pointer is showing. As often as wanted, from any one thread. */
+void bfb_pointer(struct bfb *b, int32_t x, int32_t y, int showing);
+
+/* Give the pointer's picture: `width` by `height` pixels of blue, green,
+ * red and a spare byte, as drawn on black and as drawn on white. From the
+ * same thread as bfb_pointer. */
+void bfb_shape(struct bfb *b, uint32_t width, uint32_t height, int32_t hot_x, int32_t hot_y,
+	       const uint8_t *on_black, const uint8_t *on_white);
 
 /* Give the region back, with its tags wiped so nothing finds it again. */
 void bfb_close(struct bfb *b);

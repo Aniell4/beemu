@@ -33,7 +33,7 @@ if [ -n "$OBS_SRC" ] && [ -n "$OBS_BIN" ]; then
     $CC -O2 -Wall -std=gnu11 -shared -o out/obs-beemu.dll \
         obs-beemu/obs-beemu.c beemufb/beemufb.c obs-beemu/obs-beemu.def \
         -I$work -I"$OBS_SRC/libobs" -I"$OBS_SRC/frontend/api" \
-        -L$work -lobs -lobs-frontend-api \
+        -L$work -lobs -lobs-frontend-api -lgdi32 -luser32 -lwinmm \
         -static-libgcc
 else
     echo "OBS_SRC and OBS_BIN not set: the OBS plugin is not built"

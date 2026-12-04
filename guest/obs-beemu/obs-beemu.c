@@ -20,9 +20,40 @@
 #include <obs-module.h>
 #include <obs-frontend-api.h>
 
+#include <windows.h>
+
 #include "../beemufb/beemufb.h"
 
 OBS_DECLARE_MODULE()
+
+/*
+ * The pointer, sent beside the frames.
+ *
+ * What OBS composes is a capture of the screen, and a capture has the
+ * pointer in it only if the thing capturing put it there. The display
+ * capture that works on this machine does not, whatever its box says. It
+ * was drawn into the frames here for a while, and that put it where it
+ * belonged and several frames late: a frame is captured, composed and read
+ * back before it gets this far, and a pointer that trails the hand by that
+ * much feels stuck. So the pointer is asked for directly — where it is,
+ * what it looks like, whether it is showing — a thousand times a second on
+ * a thread of its own, and handed over beside the frames for the window to
+ * draw on whatever frame it has. A game that hides the pointer while it is
+ * played hides it here too, since it is the same question the game
+ * answered.
+ *
+ * A pointer's picture is not just colours: some of it may be "whatever is
+ * underneath, inverted", which is how the text caret stays visible on any
+ * background. Drawing the picture once on black and once on white tells
+ * the two apart, and both are sent: see beemufb.h.
+ */
+struct pointer {
+	HCURSOR shape; /* the one the pictures below are of */
+	int w, h;
+	int hot_x, hot_y; /* which pixel of the picture is the pointer's tip */
+	uint8_t *on_black; /* w * h * 4 bytes, blue green red and a spare */
+	uint8_t *on_white;
+};
 
 struct sender {
 	obs_output_t *output;
@@ -30,7 +61,130 @@ struct sender {
 	uint32_t format;
 	uint32_t width;
 	uint32_t height;
+	struct pointer pointer;
+	HANDLE watcher;          /* the thread that follows the pointer */
+	volatile LONG watching;  /* cleared to end it */
 };
+
+/* Draw a pointer's picture on a plain background into `out`. */
+static bool pointer_on(HCURSOR shape, int w, int h, COLORREF background, uint8_t *out)
+{
+	BITMAPINFO info = {0};
+	info.bmiHeader.biSize = sizeof(info.bmiHeader);
+	info.bmiHeader.biWidth = w;
+	info.bmiHeader.biHeight = -h; /* top row first */
+	info.bmiHeader.biPlanes = 1;
+	info.bmiHeader.biBitCount = 32;
+	void *bits = NULL;
+	HDC dc = CreateCompatibleDC(NULL);
+	HBITMAP dib = dc ? CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, NULL, 0) : NULL;
+	bool ok = false;
+	if (dib) {
+		HGDIOBJ old = SelectObject(dc, dib);
+		RECT all = {0, 0, w, h};
+		HBRUSH brush = CreateSolidBrush(background);
+		FillRect(dc, &all, brush);
+		DeleteObject(brush);
+		ok = DrawIconEx(dc, 0, 0, shape, 0, 0, 0, NULL, DI_NORMAL);
+		GdiFlush();
+		if (ok)
+			memcpy(out, bits, (size_t)w * h * 4);
+		SelectObject(dc, old);
+		DeleteObject(dib);
+	}
+	if (dc)
+		DeleteDC(dc);
+	return ok;
+}
+
+/* Make the pictures of a pointer. */
+static bool pointer_learn(struct pointer *p, HCURSOR shape)
+{
+	ICONINFO icon;
+	if (!GetIconInfo(shape, &icon))
+		return false;
+	/* The size is the colour picture's, or half the mask's height when
+	 * there is only a mask: such a pointer keeps its two masks one above
+	 * the other. */
+	BITMAP bm = {0};
+	int w = 0, h = 0;
+	if (icon.hbmColor && GetObject(icon.hbmColor, sizeof(bm), &bm)) {
+		w = bm.bmWidth;
+		h = bm.bmHeight;
+	} else if (icon.hbmMask && GetObject(icon.hbmMask, sizeof(bm), &bm)) {
+		w = bm.bmWidth;
+		h = bm.bmHeight / 2;
+	}
+	if (icon.hbmColor)
+		DeleteObject(icon.hbmColor);
+	if (icon.hbmMask)
+		DeleteObject(icon.hbmMask);
+	if (w <= 0 || h <= 0 || w > 512 || h > 512)
+		return false;
+
+	bfree(p->on_black);
+	bfree(p->on_white);
+	p->on_black = bmalloc((size_t)w * h * 4);
+	p->on_white = bmalloc((size_t)w * h * 4);
+	p->w = w;
+	p->h = h;
+	p->hot_x = (int)icon.xHotspot;
+	p->hot_y = (int)icon.yHotspot;
+	p->shape = shape;
+	if (!pointer_on(shape, w, h, RGB(0, 0, 0), p->on_black) ||
+	    !pointer_on(shape, w, h, RGB(255, 255, 255), p->on_white)) {
+		bfree(p->on_black);
+		bfree(p->on_white);
+		p->on_black = p->on_white = NULL;
+		return false;
+	}
+	return true;
+}
+
+/* Follow the pointer until told to stop, saying where it is each
+ * millisecond and what it looks like whenever that changes. */
+static DWORD WINAPI pointer_watch(void *data)
+{
+	struct sender *s = data;
+	struct pointer *p = &s->pointer;
+	bool sent = false; /* whether the reader has this picture */
+	/* Sleep(1) is a sixty-fourth of a second unless the clock is asked
+	 * for better, and a pointer told of that seldom is the stuck one
+	 * again. */
+	timeBeginPeriod(1);
+	while (s->watching) {
+		CURSORINFO now = {0};
+		now.cbSize = sizeof(now);
+		bool showing = GetCursorInfo(&now) && (now.flags & CURSOR_SHOWING) && now.hCursor;
+		if (showing && (now.hCursor != p->shape || !sent)) {
+			sent = pointer_learn(p, now.hCursor);
+			if (sent)
+				bfb_shape(s->fb, (uint32_t)p->w, (uint32_t)p->h, p->hot_x, p->hot_y,
+					  p->on_black, p->on_white);
+		}
+		/* The frame is the screen, or the screen scaled to it. */
+		int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+		if (showing && sent && sw > 0 && sh > 0)
+			bfb_pointer(s->fb, (int32_t)((int64_t)now.ptScreenPos.x * s->width / sw),
+				    (int32_t)((int64_t)now.ptScreenPos.y * s->height / sh), 1);
+		else
+			bfb_pointer(s->fb, 0, 0, 0);
+		Sleep(1);
+	}
+	timeEndPeriod(1);
+	return 0;
+}
+
+/* End the thread that follows the pointer, before its region goes. */
+static void pointer_unwatch(struct sender *s)
+{
+	if (!s->watcher)
+		return;
+	InterlockedExchange(&s->watching, 0);
+	WaitForSingleObject(s->watcher, INFINITE);
+	CloseHandle(s->watcher);
+	s->watcher = NULL;
+}
 
 static const char *sender_name(void *unused)
 {
@@ -49,7 +203,10 @@ static void *sender_create(obs_data_t *settings, obs_output_t *output)
 static void sender_destroy(void *data)
 {
 	struct sender *s = data;
+	pointer_unwatch(s);
 	bfb_close(s->fb);
+	bfree(s->pointer.on_black);
+	bfree(s->pointer.on_white);
 	bfree(s);
 }
 
@@ -89,12 +246,16 @@ static bool sender_start(void *data)
 	}
 	}
 
+	pointer_unwatch(s);
 	bfb_close(s->fb);
 	s->fb = bfb_open(s->format, s->width, s->height);
 	if (!s->fb) {
 		blog(LOG_ERROR, "[beemu] no memory for %ux%u frames", s->width, s->height);
 		return false;
 	}
+	s->pointer.shape = NULL;
+	s->watching = 1;
+	s->watcher = CreateThread(NULL, 0, pointer_watch, s, 0, NULL);
 	if (!obs_output_can_begin_data_capture(s->output, 0))
 		return false;
 	blog(LOG_INFO, "[beemu] sending %ux%u frames", s->width, s->height);
@@ -106,6 +267,7 @@ static void sender_stop(void *data, uint64_t ts)
 	(void)ts;
 	struct sender *s = data;
 	obs_output_end_data_capture(s->output);
+	pointer_unwatch(s);
 	/* Closing wipes the region's tags, which is how the window learns
 	 * at once that the frames have ended. */
 	bfb_close(s->fb);

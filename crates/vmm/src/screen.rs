@@ -309,6 +309,8 @@ fn run_window(
     // how many were shown.
     let mut stream_began = stream_seen;
     let mut stream_shown = 0u64;
+    // Which picture of the guest's pointer the window has; zero is none.
+    let mut stream_shape = 0u32;
     let mut sent = false;
 
     while !screen.quit.load(Ordering::Relaxed) {
@@ -342,8 +344,28 @@ fn run_window(
                 stream_seen = frame_start;
                 stream_began = frame_start;
                 stream_shown = 0;
+                stream_shape = 0;
+                display.clear_pointer();
             }
             use crate::stream::{Format, Read};
+            // The pointer first, so that a frame drawn below is drawn with
+            // it where it now is. Its picture is fetched when the guest
+            // says it has changed, and asked for again next time round if
+            // the guest was still writing it.
+            let pointer = r.pointer();
+            if pointer.shape != stream_shape {
+                if let Some(s) = r.shape() {
+                    display.set_pointer_picture(
+                        s.width,
+                        s.height,
+                        (s.hot_x, s.hot_y),
+                        &s.on_black,
+                        &s.on_white,
+                    );
+                    stream_shape = pointer.shape;
+                }
+            }
+            display.set_pointer(pointer.showing.then_some((pointer.x, pointer.y)));
             match r.read(stream_last, &mut stream_frame) {
                 Read::Frame(n) => {
                     stream_last = n;
@@ -360,6 +382,8 @@ fn run_window(
                 Read::Same | Read::Torn => {
                     streaming = frame_start.duration_since(stream_seen)
                         < std::time::Duration::from_secs(1);
+                    // No new frame, but the pointer may have moved.
+                    display.present_pointer();
                 }
                 Read::Gone => {}
             }
@@ -374,6 +398,7 @@ fn run_window(
                 );
                 screen.drop_stream();
                 stream = None;
+                display.clear_pointer();
             }
         }
 

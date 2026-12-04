@@ -74,6 +74,37 @@ pub struct Region {
     frame_bytes: usize,
     buffers: u64,
     buffer_pages: usize,
+    /// Pages of pointer picture between the header's page and the frames.
+    shape_pages: usize,
+}
+
+/// The largest pointer picture carried, each way.
+const SHAPE_MAX: usize = 128;
+
+/// Where the guest's pointer is and whether it is showing, and which
+/// picture of it is current.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Pointer {
+    /// The tip, in the frame's pixels.
+    pub x: i32,
+    pub y: i32,
+    pub showing: bool,
+    /// Changes when the picture does.
+    pub shape: u32,
+}
+
+/// The pointer's picture: blue, green, red and a spare byte a pixel, as
+/// drawn on black and as drawn on white. From what is underneath, `d`, a
+/// pixel comes out as `b + d * (w - b) / 255`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Shape {
+    pub width: u32,
+    pub height: u32,
+    /// Which pixel of the picture is the pointer's tip.
+    pub hot_x: i32,
+    pub hot_y: i32,
+    pub on_black: Vec<u8>,
+    pub on_white: Vec<u8>,
 }
 
 // SAFETY: the pointers are into guest memory, which is mapped for the life
@@ -164,13 +195,15 @@ impl Region {
         let frame_bytes = u32_at(h, TAG + 16) as usize;
         let buffers = u32_at(h, TAG + 20) as usize;
         let buffer_pages = u32_at(h, TAG + 24) as usize;
+        let shape_pages = u32_at(h, TAG + 28) as usize;
         // What the header says must agree with itself and with the pages
         // there are; every later read leans on it.
-        let ok = version == 1
+        let ok = version == 2
             && format.frame_bytes(width, height) == Some(frame_bytes)
             && (1..=8).contains(&buffers)
             && buffer_pages == frame_bytes.div_ceil(PAYLOAD)
-            && count == 1 + buffers * buffer_pages;
+            && shape_pages == (2 * SHAPE_MAX * SHAPE_MAX * 4).div_ceil(PAYLOAD)
+            && count == 1 + shape_pages + buffers * buffer_pages;
         ok.then_some(Self {
             pages,
             session,
@@ -180,6 +213,57 @@ impl Region {
             frame_bytes,
             buffers: buffers as u64,
             buffer_pages,
+            shape_pages,
+        })
+    }
+
+    /// Where the guest's pointer is now.
+    pub fn pointer(&self) -> Pointer {
+        let h = self.pages[0];
+        let at = u64_at(h, TAG + 40);
+        Pointer {
+            x: at as u32 as i32,
+            y: (at >> 32) as u32 as i32,
+            showing: u32_at(h, TAG + 48) != 0,
+            shape: u32_at(h, TAG + 52),
+        }
+    }
+
+    /// The pointer's picture, if it is whole: nothing while the guest is in
+    /// the middle of changing it, or if what it says of it makes no sense.
+    pub fn shape(&self) -> Option<Shape> {
+        let h = self.pages[0];
+        let serial = u32_at(h, TAG + 52);
+        let (width, height) = (u32_at(h, TAG + 56) as usize, u32_at(h, TAG + 60) as usize);
+        if !serial.is_multiple_of(2) || width == 0 || height == 0 || width > SHAPE_MAX || height > SHAPE_MAX {
+            return None;
+        }
+        // Both pictures, end to end through the pages' payloads.
+        let each = width * height * 4;
+        let mut both = Vec::with_capacity(2 * each);
+        for page in 1..=self.shape_pages {
+            let take = PAYLOAD.min(2 * each - both.len());
+            if take == 0 {
+                break;
+            }
+            // SAFETY: a page of guest memory, and less than a page from it.
+            both.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(self.pages[page].add(TAG), take)
+            });
+        }
+        // Unchanged while it was copied, or it is half of one picture and
+        // half of the next.
+        if both.len() != 2 * each || u32_at(h, TAG + 52) != serial {
+            return None;
+        }
+        let on_white = both.split_off(each);
+        Some(Shape {
+            width: width as u32,
+            height: height as u32,
+            hot_x: u32_at(h, TAG + 64) as i32,
+            hot_y: u32_at(h, TAG + 68) as i32,
+            on_black: both,
+            on_white,
         })
     }
 
@@ -203,7 +287,7 @@ impl Region {
         if latest == 0 || latest == last {
             return Read::Same;
         }
-        let first = 1 + (latest % self.buffers) as usize * self.buffer_pages;
+        let first = 1 + self.shape_pages + (latest % self.buffers) as usize * self.buffer_pages;
         out.clear();
         out.reserve(self.frame_bytes);
         for i in 0..self.buffer_pages {
@@ -230,6 +314,51 @@ impl Region {
 mod tests {
     use super::*;
 
+    /// Pages of pointer picture in a region.
+    const SHAPES: usize = (2 * SHAPE_MAX * SHAPE_MAX * 4).div_ceil(PAYLOAD);
+
+    /// The pointer travels beside the frames: where it is, read whole, and
+    /// its picture, read only when the guest is not halfway through
+    /// changing it.
+    #[test]
+    fn the_pointer_and_its_picture_are_read() {
+        let mut g = Guest::new(7, 64, 48);
+        let r = g.find().expect("found");
+        let h0 = g.at[0] * PAGE + TAG;
+        // At (300, -2): off the top edge by the height of its hot spot.
+        let at = 300u64 | (u64::from((-2i32) as u32) << 32);
+        g.ram[h0 + 40..h0 + 48].copy_from_slice(&at.to_le_bytes());
+        g.ram[h0 + 48..h0 + 52].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(r.pointer(), Pointer { x: 300, y: -2, showing: true, shape: 0 });
+        assert_eq!(r.shape(), None, "no picture has been given");
+
+        // A 40 by 30 picture: large enough that the two pictures together
+        // run across pages.
+        let (w, hh) = (40usize, 30usize);
+        let black: Vec<u8> = (0..w * hh * 4).map(|i| (i % 251) as u8).collect();
+        let white: Vec<u8> = (0..w * hh * 4).map(|i| (i % 241) as u8).collect();
+        let mut both = black.clone();
+        both.extend_from_slice(&white);
+        for (i, chunk) in both.chunks(PAYLOAD).enumerate() {
+            let p = g.at[1 + i] * PAGE + TAG;
+            g.ram[p..p + chunk.len()].copy_from_slice(chunk);
+        }
+        for (off, v) in [(56, w as u32), (60, hh as u32), (64, 3), (68, 5)] {
+            g.ram[h0 + off..h0 + off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        g.ram[h0 + 52..h0 + 56].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(r.shape(), None, "an odd serial is a picture being written");
+        g.ram[h0 + 52..h0 + 56].copy_from_slice(&2u32.to_le_bytes());
+        let s = r.shape().expect("whole");
+        assert_eq!((s.width, s.height, s.hot_x, s.hot_y), (40, 30, 3, 5));
+        assert_eq!((s.on_black, s.on_white), (black, white));
+        assert_eq!(r.pointer().shape, 2);
+
+        // A picture larger than is carried is not believed.
+        g.ram[h0 + 56..h0 + 60].copy_from_slice(&4096u32.to_le_bytes());
+        assert_eq!(r.shape(), None);
+    }
+
     /// Guest memory with a region written into it the way the guest's side
     /// writes one, its pages scattered and out of order.
     struct Guest {
@@ -244,7 +373,7 @@ mod tests {
         fn new(session: u64, w: u32, h: u32) -> Self {
             let frame_bytes = (w * h * 4) as usize;
             let buffer_pages = frame_bytes.div_ceil(PAYLOAD);
-            let pages = 1 + 3 * buffer_pages;
+            let pages = 1 + SHAPES + 3 * buffer_pages;
             // Every other page of memory, backwards: nothing here may lean
             // on the region being in order or in one piece.
             let at: Vec<usize> = (0..pages).map(|i| 2 * (pages - i)).collect();
@@ -257,7 +386,8 @@ mod tests {
                 g.ram[p + 20..p + 24].copy_from_slice(&(pages as u32).to_le_bytes());
             }
             let h0 = g.at[0] * PAGE + TAG;
-            let fields = [1, fourcc(b"BGRX"), w, h, frame_bytes as u32, 3, buffer_pages as u32, 0];
+            let fields =
+                [2, fourcc(b"BGRX"), w, h, frame_bytes as u32, 3, buffer_pages as u32, SHAPES as u32];
             for (i, v) in fields.iter().enumerate() {
                 g.ram[h0 + i * 4..h0 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
             }
@@ -266,7 +396,7 @@ mod tests {
 
         /// Write frame `n`, every byte of it `fill`, and publish it.
         fn frame(&mut self, n: u64, fill: u8) {
-            let first = 1 + (n % 3) as usize * self.buffer_pages;
+            let first = 1 + SHAPES + (n % 3) as usize * self.buffer_pages;
             let mut left = self.frame_bytes;
             for i in 0..self.buffer_pages {
                 let p = self.at[first + i] * PAGE;
@@ -313,7 +443,7 @@ mod tests {
         let r = g.find().expect("found");
         // The writer has come round to frame 1's buffer again and stamped
         // its first page, but has not published frame 4.
-        let p = g.at[1 + g.buffer_pages] * PAGE;
+        let p = g.at[1 + SHAPES + g.buffer_pages] * PAGE;
         g.ram[p + 24..p + 28].copy_from_slice(&4u32.to_le_bytes());
         assert_eq!(r.read(0, &mut Vec::new()), Read::Torn);
     }

@@ -148,6 +148,22 @@ pub struct Display {
     swallow_click: bool,
     /// Until when the way out of full screen is written across the top.
     hint_until: Option<std::time::Instant>,
+    /// The guest's pointer, when a program in the guest sends it beside its
+    /// frames: its picture, where it is, and where it was last drawn.
+    pointer: Option<PointerPicture>,
+    pointer_at: Option<(i32, i32)>,
+    pointer_drawn: Option<(i32, i32)>,
+}
+
+/// The guest's pointer as two textures drawn one over the other: the parts
+/// that cover what is under them, and the parts that invert it.
+struct PointerPicture {
+    covers: sdl2::render::Texture<'static>,
+    inverts: sdl2::render::Texture<'static>,
+    width: u32,
+    height: u32,
+    hot_x: i32,
+    hot_y: i32,
 }
 
 /// How the bytes of a frame are laid out, which decides the texture they go
@@ -277,6 +293,9 @@ impl Display {
             hover: false,
             swallow_click: false,
             hint_until: None,
+            pointer: None,
+            pointer_at: None,
+            pointer_drawn: None,
         })
     }
 
@@ -535,6 +554,140 @@ impl Display {
         self.draw_frame(src, w, h, bpp, stride, layout);
     }
 
+    /// Take the guest's pointer picture: `width` by `height` pixels of
+    /// blue, green, red and a spare byte, as drawn on black and as drawn on
+    /// white.
+    ///
+    /// The two together say what a pointer does to what is under it. A
+    /// pixel the same on both covers; one that came out as the background
+    /// is clear; one that came out as the *opposite* of the background
+    /// inverts, which is how a text caret shows on any page. Covering and
+    /// clearing are ordinary transparency and go in one texture. Inverting
+    /// is not, and goes in a second, drawn with a blend that turns what is
+    /// under a white pixel into its opposite and leaves the rest alone.
+    pub fn set_pointer_picture(
+        &mut self,
+        width: u32,
+        height: u32,
+        hot: (i32, i32),
+        on_black: &[u8],
+        on_white: &[u8],
+    ) {
+        let n = width as usize * height as usize;
+        if n == 0 || width > 512 || height > 512 || on_black.len() < n * 4 || on_white.len() < n * 4 {
+            return;
+        }
+        let made = |creator: &'static sdl2::render::TextureCreator<sdl2::video::WindowContext>| {
+            creator.create_texture_static(sdl2::pixels::PixelFormatEnum::RGBA32, width, height)
+        };
+        let (Ok(mut covers), Ok(mut inverts)) = (made(self.texture_creator), made(self.texture_creator))
+        else {
+            return;
+        };
+        // What is under a white pixel becomes its opposite, and what is
+        // under a black one stays: src * (1 - dst) + dst * (1 - src).
+        // SAFETY: plain calls on a texture made just above.
+        let can_invert = unsafe {
+            use sdl2::sys::{SDL_BlendFactor as F, SDL_BlendOperation as O};
+            let mode = sdl2::sys::SDL_ComposeCustomBlendMode(
+                F::SDL_BLENDFACTOR_ONE_MINUS_DST_COLOR,
+                F::SDL_BLENDFACTOR_ONE_MINUS_SRC_COLOR,
+                O::SDL_BLENDOPERATION_ADD,
+                F::SDL_BLENDFACTOR_ZERO,
+                F::SDL_BLENDFACTOR_ONE,
+                O::SDL_BLENDOPERATION_ADD,
+            );
+            sdl2::sys::SDL_SetTextureBlendMode(inverts.raw(), mode) == 0
+        };
+        covers.set_blend_mode(sdl2::render::BlendMode::Blend);
+
+        let (mut cover, mut invert) = (vec![0u8; n * 4], vec![0u8; n * 4]);
+        for i in 0..n {
+            let (b, w) = (&on_black[i * 4..i * 4 + 3], &on_white[i * 4..i * 4 + 3]);
+            // How much of the background showed through, by channel.
+            let through = [0, 1, 2].map(|c| i32::from(w[c]) - i32::from(b[c]));
+            invert[i * 4 + 3] = 255;
+            if through.iter().any(|&t| t < -24) {
+                if can_invert {
+                    invert[i * 4..i * 4 + 3].fill(255);
+                } else {
+                    // A host that cannot invert gets grey, which at least
+                    // shows on black and on white alike.
+                    cover[i * 4..i * 4 + 4].copy_from_slice(&[128, 128, 128, 255]);
+                }
+                continue;
+            }
+            let alpha = 255 - (through.iter().sum::<i32>() / 3).clamp(0, 255);
+            if alpha == 0 {
+                continue;
+            }
+            // What was drawn on black is the colour already weighted by its
+            // opacity; the texture wants it unweighted. And red first.
+            for c in 0..3 {
+                cover[i * 4 + c] = (i32::from(b[2 - c]) * 255 / alpha).min(255) as u8;
+            }
+            cover[i * 4 + 3] = alpha as u8;
+        }
+        let pitch = width as usize * 4;
+        if covers.update(None, &cover, pitch).is_err() || inverts.update(None, &invert, pitch).is_err() {
+            return;
+        }
+        self.pointer = Some(PointerPicture { covers, inverts, width, height, hot_x: hot.0, hot_y: hot.1 });
+        self.pointer_drawn = None;
+    }
+
+    /// Say where the guest's pointer is, in the pixels of the frames being
+    /// shown, or that it is hidden.
+    pub fn set_pointer(&mut self, at: Option<(i32, i32)>) {
+        self.pointer_at = at;
+    }
+
+    /// Forget the guest's pointer: whatever sent it has stopped.
+    pub fn clear_pointer(&mut self) {
+        self.pointer = None;
+        self.pointer_at = None;
+        self.pointer_drawn = None;
+    }
+
+    /// Draw the last frame again if the pointer has moved since it was
+    /// drawn. Frames arrive when the guest makes them; the pointer moves
+    /// when the hand does, and waiting for a frame to show it is the delay
+    /// this exists to remove.
+    pub fn present_pointer(&mut self) {
+        if self.pointer.is_none() || self.pointer_at == self.pointer_drawn {
+            return;
+        }
+        let view = self.view;
+        let Some((_, _, _, tex)) = &self.gfx else {
+            return;
+        };
+        self.canvas.clear();
+        let _ = self.canvas.copy(tex, None, Some(view));
+        self.draw_pointer();
+        self.draw_button();
+        self.canvas.present();
+    }
+
+    /// Draw the guest's pointer over the frame just copied to the canvas.
+    fn draw_pointer(&mut self) {
+        self.pointer_drawn = self.pointer_at;
+        let (Some(p), Some((x, y)), Some((fw, fh, _, _))) = (&self.pointer, self.pointer_at, &self.gfx)
+        else {
+            return;
+        };
+        // The frame is fitted to the window, and the pointer with it.
+        let v = self.view;
+        let (sx, sy) = (v.width() as f64 / *fw as f64, v.height() as f64 / *fh as f64);
+        let to = sdl2::rect::Rect::new(
+            v.x() + ((x - p.hot_x) as f64 * sx).round() as i32,
+            v.y() + ((y - p.hot_y) as f64 * sy).round() as i32,
+            ((p.width as f64 * sx).round() as u32).max(1),
+            ((p.height as f64 * sy).round() as u32).max(1),
+        );
+        let _ = self.canvas.copy(&p.covers, None, Some(to));
+        let _ = self.canvas.copy(&p.inverts, None, Some(to));
+    }
+
     fn draw_frame(&mut self, src: &[u8], w: u32, h: u32, bpp: u16, stride: u32, layout: Layout) {
         let direct = layout != Layout::Converted;
 
@@ -639,6 +792,7 @@ impl Display {
         }
         self.canvas.clear();
         let _ = self.canvas.copy(tex, None, Some(view));
+        self.draw_pointer();
         self.draw_button();
         self.canvas.present();
     }
