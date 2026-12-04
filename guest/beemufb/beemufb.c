@@ -117,15 +117,17 @@ void bfb_begin(struct bfb *b)
 	b->written = 0;
 }
 
-void bfb_write(struct bfb *b, const void *bytes, size_t n)
+/* Put bytes into the frame being written, from `offset` on; returns how
+ * many were taken. */
+static uint32_t put(struct bfb *b, uint32_t offset, const uint8_t *src, size_t n)
 {
-	const uint8_t *src = bytes;
 	uint32_t first = 1 + BFB_SHAPE_PAGES + (uint32_t)(b->writing % BFB_BUFFERS) * b->buffer_pages;
-	while (n && b->written < b->frame_bytes) {
-		uint32_t page = b->written / BFB_PAYLOAD;
-		uint32_t at = b->written % BFB_PAYLOAD;
+	uint32_t start = offset;
+	while (n && offset < b->frame_bytes) {
+		uint32_t page = offset / BFB_PAYLOAD;
+		uint32_t at = offset % BFB_PAYLOAD;
 		size_t room = BFB_PAYLOAD - at;
-		size_t left = b->frame_bytes - b->written;
+		size_t left = b->frame_bytes - offset;
 		size_t take = n < room ? n : room;
 		if (take > left)
 			take = left;
@@ -137,8 +139,32 @@ void bfb_write(struct bfb *b, const void *bytes, size_t n)
 		memcpy((uint8_t *)t + BFB_TAG_BYTES + at, src, take);
 		src += take;
 		n -= take;
-		b->written += (uint32_t)take;
+		offset += (uint32_t)take;
 	}
+	return offset - start;
+}
+
+void bfb_write(struct bfb *b, const void *bytes, size_t n)
+{
+	b->written += put(b, b->written, bytes, n);
+}
+
+uint32_t bfb_share(const struct bfb *b, uint32_t part, uint32_t parts)
+{
+	if (part >= parts)
+		return b->frame_bytes;
+	uint32_t pages = (b->frame_bytes + BFB_PAYLOAD - 1) / BFB_PAYLOAD;
+	return (uint32_t)((uint64_t)pages * part / parts) * BFB_PAYLOAD;
+}
+
+void bfb_write_at(struct bfb *b, uint32_t offset, const void *bytes, size_t n)
+{
+	put(b, offset, bytes, n);
+}
+
+void bfb_wrote(struct bfb *b, uint32_t bytes)
+{
+	b->written = bytes;
 }
 
 void bfb_end(struct bfb *b)

@@ -113,6 +113,18 @@ void bfb_begin(struct bfb *b);
 void bfb_write(struct bfb *b, const void *bytes, size_t n);
 void bfb_end(struct bfb *b);
 
+/* The same frame written by several threads at once, for when one cannot
+ * copy a frame in the time a frame lasts. Between begin and end, each
+ * thread writes its own share with bfb_write_at; bfb_share says where share
+ * `part` of `parts` starts (and, for part == parts, where the frame ends).
+ * Shares begin on page boundaries, so no page has two writers: a page's
+ * stamp is set by whoever writes its first byte, and a reader relies on
+ * that happening before any byte of the page changes. When every share is
+ * in, bfb_wrote says how much that was, and bfb_end publishes. */
+uint32_t bfb_share(const struct bfb *b, uint32_t part, uint32_t parts);
+void bfb_write_at(struct bfb *b, uint32_t offset, const void *bytes, size_t n);
+void bfb_wrote(struct bfb *b, uint32_t bytes);
+
 /* Say where the pointer's tip is, in the frame's pixels, and whether the
  * pointer is showing. As often as wanted, from any one thread. */
 void bfb_pointer(struct bfb *b, int32_t x, int32_t y, int showing);
