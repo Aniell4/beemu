@@ -221,6 +221,7 @@ impl Screen {
         let mut region: Option<Arc<crate::stream::Region>> = None;
         let mut last = 0u64;
         let mut buf: Vec<u8> = Vec::new();
+        let helpers = crate::stream::Helpers::new();
         let nap = |us| std::thread::sleep(std::time::Duration::from_micros(us));
         while !self.quit.load(Ordering::Relaxed) {
             let Some(r) = self.stream() else {
@@ -232,7 +233,7 @@ impl Screen {
                 region = Some(r.clone());
                 last = 0;
             }
-            match r.read(last, &mut buf) {
+            match r.read(last, &mut buf, Some(&helpers)) {
                 Read::Frame(number) => {
                     last = number;
                     let bytes = std::mem::take(&mut buf);

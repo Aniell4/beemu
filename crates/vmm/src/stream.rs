@@ -282,8 +282,31 @@ impl Region {
         u64_at(self.pages[0], TAG + 32)
     }
 
-    /// Copy the newest frame into `out`, if it is newer than `last`.
-    pub fn read(&self, last: u64, out: &mut Vec<u8>) -> Read {
+    /// Copy a run of a frame's pages into `part`, which begins `from` pages
+    /// into the frame whose first page in the region is `first`.
+    fn gather(&self, latest: u64, first: usize, from: usize, part: &mut [u8]) -> Read {
+        for (i, to) in part.chunks_mut(PAYLOAD).enumerate() {
+            let index = first + from + i;
+            let p = self.pages[index];
+            // SAFETY: a page of guest memory, and at most a page's payload
+            // from it.
+            to.copy_from_slice(unsafe { std::slice::from_raw_parts(p.add(TAG), to.len()) });
+            // After the copy, not before: the writer stamps a page and then
+            // writes it, so a page whose bytes may have changed under the
+            // copy has a stamp that already has.
+            if !self.still(index) {
+                return Read::Gone;
+            }
+            if u32_at(p, 24) != latest as u32 {
+                return Read::Torn;
+            }
+        }
+        Read::Frame(latest)
+    }
+
+    /// Copy the newest frame into `out`, if it is newer than `last`. With
+    /// `helpers`, a large frame is gathered by them and the caller together.
+    pub fn read(&self, last: u64, out: &mut Vec<u8>, helpers: Option<&Helpers>) -> Read {
         if !self.still(0) {
             return Read::Gone;
         }
@@ -301,46 +324,127 @@ impl Region {
         // worth — two thousand pages from all over guest memory, read while
         // the guest's processors use the same memory — which is the whole
         // of a frame's time at two hundred and forty a second.
-        let hands = if self.frame_bytes >= 1 << 20 { GATHERERS } else { 1 };
+        let helpers = helpers.filter(|_| self.frame_bytes >= 1 << 20);
+        let hands = 1 + helpers.map_or(0, |h| h.hands.len());
         let share = self.buffer_pages.div_ceil(hands);
-        let gather = |from: usize, part: &mut [u8]| {
-            for (i, to) in part.chunks_mut(PAYLOAD).enumerate() {
-                let index = first + from + i;
-                let p = self.pages[index];
-                // SAFETY: a page of guest memory, and at most a page's
-                // payload from it.
-                to.copy_from_slice(unsafe { std::slice::from_raw_parts(p.add(TAG), to.len()) });
-                // After the copy, not before: the writer stamps a page and
-                // then writes it, so a page whose bytes may have changed
-                // under the copy has a stamp that already has.
-                if !self.still(index) {
-                    return Read::Gone;
-                }
-                if u32_at(p, 24) != latest as u32 {
-                    return Read::Torn;
-                }
-            }
-            Read::Frame(latest)
-        };
         let mut parts = out.chunks_mut(share * PAYLOAD).enumerate();
         let Some((_, mine)) = parts.next() else {
             return Read::Same;
         };
-        std::thread::scope(|s| {
-            let others: Vec<_> =
-                parts.map(|(n, part)| s.spawn(move || gather(n * share, part))).collect();
-            let mut read = gather(0, mine);
-            for other in others {
-                match other.join() {
+        let mut lent = 0;
+        let mut short = false;
+        if let Some(h) = helpers {
+            for ((n, part), hand) in parts.zip(&h.hands) {
+                let job = Job {
+                    region: self,
+                    latest,
+                    first,
+                    from: n * share,
+                    to: part.as_mut_ptr(),
+                    len: part.len(),
+                };
+                // A helper that has died takes its share with it, and the
+                // frame is not whole. Those already given work are still
+                // waited for below.
+                if hand.work.send(job).is_err() {
+                    short = true;
+                    break;
+                }
+                lent += 1;
+            }
+        }
+        let mut read = self.gather(latest, first, 0, mine);
+        if short && read != Read::Gone {
+            read = Read::Torn;
+        }
+        // Every helper is waited for before this returns, whatever the
+        // others found: they hold pointers into `out` and into this region
+        // until they answer.
+        if let Some(h) = helpers {
+            for hand in &h.hands[..lent] {
+                match hand.done.recv() {
                     // Gone outranks torn: one says look again, the other
                     // says there is nothing here to look at.
-                    Ok(Read::Gone) | Err(_) => read = Read::Gone,
-                    Ok(Read::Torn) if read != Read::Gone => read = Read::Torn,
-                    Ok(_) => {}
+                    Ok(Read::Gone) => read = Read::Gone,
+                    Ok(Read::Torn) | Err(_) if read != Read::Gone => read = Read::Torn,
+                    _ => {}
                 }
             }
-            read
-        })
+        }
+        read
+    }
+}
+
+/// A share of a frame for a helper to gather.
+struct Job {
+    region: *const Region,
+    latest: u64,
+    first: usize,
+    from: usize,
+    to: *mut u8,
+    len: usize,
+}
+
+// SAFETY: the pointers are to a region and a buffer that `Region::read`
+// keeps borrowed until the helper has answered, and each helper is given a
+// part of the buffer no other has.
+unsafe impl Send for Job {}
+
+/// One helper: where to send it work, and where it answers.
+struct Hand {
+    work: std::sync::mpsc::Sender<Job>,
+    done: std::sync::mpsc::Receiver<Read>,
+}
+
+/// Threads that gather a large frame alongside the caller, kept for as long
+/// as this lives.
+///
+/// Kept, not made for each frame. They were made for each frame at first —
+/// three threads, two hundred times a second — and a thread's coming and
+/// going changes the process's map of memory: a stack mapped, protected and
+/// unmapped, each a moment when no processor of the guest can have a page
+/// fault answered, and each unmapping an interrupt to every processor the
+/// machine is running on, which pulls a virtual one out of the guest. Ten
+/// thousand such interrupts a second, to copy frames a little faster.
+pub struct Helpers {
+    hands: Vec<Hand>,
+}
+
+impl Helpers {
+    /// Start the helpers: one fewer than the threads a frame is shared
+    /// among, since the caller is the other.
+    pub fn new() -> Self {
+        let hands = (1..GATHERERS)
+            .filter_map(|_| {
+                let (work, jobs) = std::sync::mpsc::channel::<Job>();
+                let (answer, done) = std::sync::mpsc::channel();
+                std::thread::Builder::new()
+                    .name("stream-gather".into())
+                    .spawn(move || {
+                        // Ends when the sender is dropped with this value.
+                        for job in jobs {
+                            // SAFETY: see `Job`: both are borrowed by the
+                            // caller until this answers.
+                            let read = unsafe {
+                                let part = std::slice::from_raw_parts_mut(job.to, job.len);
+                                (*job.region).gather(job.latest, job.first, job.from, part)
+                            };
+                            if answer.send(read).is_err() {
+                                return;
+                            }
+                        }
+                    })
+                    .ok()
+                    .map(|_| Hand { work, done })
+            })
+            .collect();
+        Self { hands }
+    }
+}
+
+impl Default for Helpers {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -457,14 +561,14 @@ mod tests {
         let r = g.find().expect("found");
         assert_eq!((r.format, r.width, r.height), (Format::Bgrx, 64, 48));
         let mut out = Vec::new();
-        assert_eq!(r.read(0, &mut out), Read::Same, "nothing published yet");
+        assert_eq!(r.read(0, &mut out, None), Read::Same, "nothing published yet");
         g.frame(1, 0x11);
-        assert_eq!(r.read(0, &mut out), Read::Frame(1));
+        assert_eq!(r.read(0, &mut out, None), Read::Frame(1));
         assert_eq!(out.len(), 64 * 48 * 4);
         assert!(out.iter().all(|&b| b == 0x11));
-        assert_eq!(r.read(1, &mut out), Read::Same);
+        assert_eq!(r.read(1, &mut out, None), Read::Same);
         g.frame(2, 0x22);
-        assert_eq!(r.read(1, &mut out), Read::Frame(2));
+        assert_eq!(r.read(1, &mut out, None), Read::Frame(2));
         assert!(out.iter().all(|&b| b == 0x22));
     }
 
@@ -487,8 +591,9 @@ mod tests {
         g.ram[h0 + 32..h0 + 40].copy_from_slice(&n.to_le_bytes());
 
         let r = g.find().expect("found");
+        let helpers = Helpers::new();
         let mut out = Vec::new();
-        assert_eq!(r.read(0, &mut out), Read::Frame(1));
+        assert_eq!(r.read(0, &mut out, Some(&helpers)), Read::Frame(1));
         assert_eq!(out.len(), g.frame_bytes);
         for (i, chunk) in out.chunks(PAYLOAD).enumerate() {
             assert!(chunk.iter().all(|&b| b == i as u8), "page {i} is where it belongs");
@@ -496,7 +601,13 @@ mod tests {
         // The last page, which is in the last thread's share.
         let p = g.at[first + g.buffer_pages - 1] * PAGE;
         g.ram[p + 24..p + 28].copy_from_slice(&9u32.to_le_bytes());
-        assert_eq!(r.read(0, &mut out), Read::Torn);
+        assert_eq!(r.read(0, &mut out, Some(&helpers)), Read::Torn);
+        // And the same frame by one thread alone comes to the same.
+        g.ram[p + 24..p + 28].copy_from_slice(&1u32.to_le_bytes());
+        let mut alone = Vec::new();
+        assert_eq!(r.read(0, &mut alone, None), Read::Frame(1));
+        assert_eq!(r.read(0, &mut out, Some(&helpers)), Read::Frame(1));
+        assert!(alone == out);
     }
 
     /// A frame being written over while it is read is not shown: the page
@@ -510,7 +621,7 @@ mod tests {
         // its first page, but has not published frame 4.
         let p = g.at[1 + SHAPES + g.buffer_pages] * PAGE;
         g.ram[p + 24..p + 28].copy_from_slice(&4u32.to_le_bytes());
-        assert_eq!(r.read(0, &mut Vec::new()), Read::Torn);
+        assert_eq!(r.read(0, &mut Vec::new(), None), Read::Torn);
     }
 
     /// A region whose program has gone, its tags wiped, reads as gone and
@@ -531,7 +642,7 @@ mod tests {
         for &page in &old.at {
             old.ram[page * PAGE..page * PAGE + 8].fill(0);
         }
-        assert_eq!(r.read(0, &mut Vec::new()), Read::Gone);
+        assert_eq!(r.read(0, &mut Vec::new(), None), Read::Gone);
         assert!(old.find().is_none());
     }
 
