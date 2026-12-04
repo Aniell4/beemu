@@ -2377,7 +2377,23 @@ fn main() {
     let ahci = Rc::new(RefCell::new(
         // 00:17.0.
         {
-            let a = beemu_devices::ahci::Ahci::new(beemu_devices::pci::SLOT_SATA, ports);
+            // Serial numbers from the disk the machine boots, as the board's
+            // are: kept for as long as the disk is, and nobody else's.
+            let seed = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                env::var("BEEMU_SATA").ok().hash(&mut h);
+                "drive".hash(&mut h);
+                h.finish()
+            };
+            if let Some(odd) = ports.iter().flatten().map(|d| d.sectors()).find(|s| {
+                !beemu_devices::ahci::REAL_DRIVE_SECTORS.iter().any(|m| m.0 == *s)
+            }) {
+                eprintln!(
+                    "beemu: a disk of {odd} sectors is no size the drive it reports as was made in: the guest sees a 500GB drive of another size"
+                );
+            }
+            let a = beemu_devices::ahci::Ahci::new(beemu_devices::pci::SLOT_SATA, ports).with_serials_from(seed);
             let a = match optical_disc {
                 Some(disc) => a.with_optical(1, disc),
                 None => a,

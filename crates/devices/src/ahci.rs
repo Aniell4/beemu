@@ -391,6 +391,8 @@ pub struct Ahci {
     /// ([`Self::set_notify`]) nobody would come for the answer, so each
     /// command waits for its disk before the next is looked at.
     notify: Notify,
+    /// What the drives' serial numbers are drawn from: see `serial`.
+    serial_seed: u64,
 }
 
 impl Ahci {
@@ -420,7 +422,15 @@ impl Ahci {
             irq: DEFAULT_IRQ,
             pending: Vec::new(),
             notify,
+            serial_seed: 0,
         }
+    }
+
+    /// Draw the drives' serial numbers from `seed`: something of the
+    /// machine's own that it keeps, so that the numbers are its own too.
+    pub fn with_serials_from(mut self, seed: u64) -> Self {
+        self.serial_seed = seed;
+        self
     }
 
     /// Let the disks work while the machine runs: `wake` is called, from a
@@ -936,9 +946,15 @@ impl Ahci {
         // The text is a real drive's, as the machine profile asks. It used
         // to read "beemu SATA disk", serial BEEMU000…, and the disk's model
         // is the first thing any inventory of a machine prints.
-        put_ata_string(&mut w[10..20], "S4XBNF0M817264P");
+        //
+        // The model is the one of that range with this many sectors, when
+        // there is one: a drive that calls itself 500GB and holds 64 MB, or
+        // 96 GiB, is contradicted by the next field anyone reads. And the
+        // serial is this machine's and this port's: it was one constant,
+        // the same on both disks of a machine and on every machine.
+        put_ata_string(&mut w[10..20], &self.serial(port));
         put_ata_string(&mut w[23..27], "RVT04B6Q");
-        put_ata_string(&mut w[27..47], "Samsung SSD 860 EVO 500GB");
+        put_ata_string(&mut w[27..47], model_for(sectors));
         w[47] = 0x8010; // maximum sectors per multiple command
         w[49] = 0x0300; // LBA and DMA supported
         w[50] = 0x4000;
@@ -975,6 +991,16 @@ impl Ahci {
             out.extend_from_slice(&x.to_le_bytes());
         }
         out
+    }
+
+    /// The serial number of the drive on `port`: the shape that range's
+    /// have, with digits drawn from what the machine was seeded with.
+    fn serial(&self, port: usize) -> String {
+        let mut x = self.serial_seed ^ (port as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x ^= x >> 31;
+        x = x.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        x ^= x >> 29;
+        format!("S4XBNF0M{:06}{}", x % 1_000_000, (b'A' + ((x >> 40) % 26) as u8) as char)
     }
 
     /// Say a command finished: leave a register FIS where the driver told us
@@ -1138,6 +1164,22 @@ impl Ahci {
             _ => {}
         }
     }
+}
+
+/// How many sectors the drives of the range these call themselves have, by
+/// the capacity in their name: an image made exactly this large is a drive
+/// that says what it is.
+pub const REAL_DRIVE_SECTORS: [(u64, &str); 4] = [
+    (488_397_168, "Samsung SSD 860 EVO 250GB"),
+    (976_773_168, "Samsung SSD 860 EVO 500GB"),
+    (1_953_525_168, "Samsung SSD 860 EVO 1TB"),
+    (3_907_029_168, "Samsung SSD 860 EVO 2TB"),
+];
+
+/// The model a drive of `sectors` calls itself: the real one of that size,
+/// or, for a size no drive of the range has, the one it always did.
+fn model_for(sectors: u64) -> &'static str {
+    REAL_DRIVE_SECTORS.iter().find(|m| m.0 == sectors).map_or("Samsung SSD 860 EVO 500GB", |m| m.1)
 }
 
 /// Put text into an identify block the way ATA carries it: fixed width, space
@@ -1635,6 +1677,22 @@ mod tests {
             model.push((w & 0xFF) as u8 as char);
         }
         assert!(model.starts_with("Samsung SSD 860 EVO"), "got {model:?}");
+    }
+
+    /// A drive calls itself by the capacity it has, and no two drives of a
+    /// machine, nor the same port of two machines, share a serial number:
+    /// both were one constant once, on a 64 MB disk that said 500GB.
+    #[test]
+    fn a_drive_says_what_size_it_is_and_has_a_serial_of_its_own() {
+        assert_eq!(model_for(488_397_168), "Samsung SSD 860 EVO 250GB");
+        assert_eq!(model_for(1_953_525_168), "Samsung SSD 860 EVO 1TB");
+        let one = Ahci::new(0, vec![None, None]).with_serials_from(1);
+        let other = Ahci::new(0, vec![None, None]).with_serials_from(2);
+        assert_ne!(one.serial(0), one.serial(1));
+        assert_ne!(one.serial(0), other.serial(0));
+        assert_eq!(one.serial(0), Ahci::new(0, vec![None]).with_serials_from(1).serial(0));
+        let s = one.serial(0);
+        assert!(s.len() == 15 && s.starts_with("S4XBNF0M") && s.is_ascii(), "got {s:?}");
     }
 
     /// A write followed by a read gives back what was written, through the
