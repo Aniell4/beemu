@@ -66,6 +66,9 @@ pub enum InputEvent {
     MouseButtons(u8),
     /// Wheel movement, positive away from the user.
     MouseWheel(i32),
+    /// The window has taken the pointer (`true`) or given it back: from here
+    /// on the mouse is to report movement, or position again.
+    MouseRelative(bool),
     /// One raw byte for the keyboard controller, in XT Set 1.
     ///
     /// A byte rather than a key, because a key is not always a byte. Everything
@@ -125,11 +128,32 @@ pub struct Display {
     /// pointer's position is measured against this, so the guest's pointer
     /// lands under the host's whatever the window's size.
     view: sdl2::rect::Rect,
-    /// Whether the window fills the screen.
+    /// Whether the window fills the screen. It has the pointer for as long
+    /// as it does: see [`Self::toggle_fullscreen`].
     fullscreen: bool,
     /// Set between the Enter of Ctrl+Alt+Enter going down and coming up.
     swallow_enter: bool,
+    /// The host's pointer: shown, hidden, taken and given back through this.
+    mouse: sdl2::mouse::MouseUtil,
+    /// Whether the pointer is along the top of the window, where the
+    /// full-screen button shows itself.
+    hover: bool,
+    /// Set between the button being pressed and the mouse button coming up,
+    /// a click the guest never saw begin.
+    swallow_click: bool,
+    /// Until when the way out of full screen is written across the top.
+    hint_until: Option<std::time::Instant>,
 }
+
+/// How far down from the window's top edge the pointer brings the
+/// full-screen button out, in window coordinates.
+const BUTTON_REACH: i32 = 48;
+/// The button: its size, and its distance from the top edge. It sits in the
+/// middle, not a corner — the corners of a guest's screen are where its own
+/// close buttons and menus are, and this would be drawn over them.
+const BUTTON_W: i32 = 44;
+const BUTTON_H: i32 = 30;
+const BUTTON_TOP: i32 = 6;
 
 /// Width of the composed frame in pixels.
 const FRAME_W: usize = VGA_TEXT_COLS * CELL_W as usize;
@@ -202,7 +226,123 @@ impl Display {
             view: sdl2::rect::Rect::new(0, 0, win_w, win_h),
             fullscreen: false,
             swallow_enter: false,
+            mouse: sdl.mouse(),
+            hover: false,
+            swallow_click: false,
+            hint_until: None,
         })
+    }
+
+    /// Whether the window has the pointer to itself, and is being given
+    /// movement rather than positions. Whoever polls should then poll often:
+    /// this is someone aiming with the mouse.
+    pub fn pointer_taken(&self) -> bool {
+        self.fullscreen
+    }
+
+    /// Where the full-screen button is, in window coordinates.
+    fn button(&self) -> sdl2::rect::Rect {
+        let (ww, _) = self.canvas.window().size();
+        sdl2::rect::Rect::new((ww as i32 - BUTTON_W) / 2, BUTTON_TOP, BUTTON_W as u32, BUTTON_H as u32)
+    }
+
+    /// The pointer has come to the top of the window, or left it.
+    fn set_hover(&mut self, hover: bool) {
+        if hover == self.hover {
+            return;
+        }
+        self.hover = hover;
+        // The host's pointer is hidden over the guest's screen, which draws
+        // its own. Here it is shown: a text console draws none, and a button
+        // nobody can see the pointer reach is hard to press.
+        self.mouse.show_cursor(hover);
+        // The text console draws only what changed, and this is a change.
+        self.first = true;
+    }
+
+    /// Say how to get out of full screen, for a few seconds after going in.
+    ///
+    /// There is no pointer to find a button with once the window has taken
+    /// it, and the chord is not one anybody guesses: the first person to
+    /// press the button had to ask how to get back.
+    fn draw_hint(&mut self) {
+        let Some(until) = self.hint_until else { return };
+        if std::time::Instant::now() >= until {
+            self.hint_until = None;
+            self.first = true;
+            return;
+        }
+        use sdl2::pixels::Color;
+        use sdl2::rect::Rect;
+        const TEXT: &[u8] = b"Ctrl+Alt+Enter leaves full screen";
+        const ZOOM: i32 = 2;
+        let (cw, ch) = (CELL_W as i32 * ZOOM, CELL_H as i32 * ZOOM);
+        let (ow, _) = self.canvas.output_size().unwrap_or((0, 0));
+        let w = TEXT.len() as i32 * cw;
+        let (x0, y0) = ((ow as i32 - w) / 2, 24);
+        self.canvas.set_blend_mode(sdl2::render::BlendMode::Blend);
+        self.canvas.set_draw_color(Color::RGBA(20, 20, 20, 215));
+        let _ = self.canvas.fill_rect(Rect::new(x0 - 16, y0 - 10, (w + 32) as u32, (ch + 20) as u32));
+        self.canvas.set_draw_color(Color::RGB(235, 235, 235));
+        // The console's own glyphs, one square a covered pixel: a few
+        // hundred squares for a few seconds, and no second font to load.
+        let mut dots = Vec::new();
+        for (i, &c) in TEXT.iter().enumerate() {
+            let mask = &self.glyphs[glyph_range(c)];
+            for gy in 0..CELL_H as i32 {
+                for gx in 0..CELL_W as i32 {
+                    if mask[(gy * CELL_W as i32 + gx) as usize] > 110 {
+                        dots.push(Rect::new(
+                            x0 + i as i32 * cw + gx * ZOOM,
+                            y0 + gy * ZOOM,
+                            ZOOM as u32,
+                            ZOOM as u32,
+                        ));
+                    }
+                }
+            }
+        }
+        let _ = self.canvas.fill_rects(&dots);
+        self.canvas.set_blend_mode(sdl2::render::BlendMode::None);
+        self.canvas.set_draw_color(Color::RGB(0, 0, 0));
+    }
+
+    /// Draw the full-screen button over the frame, if the pointer has
+    /// brought it out: a dark tile with the four corners of a screen on it.
+    fn draw_button(&mut self) {
+        self.draw_hint();
+        if !self.hover {
+            return;
+        }
+        use sdl2::pixels::Color;
+        use sdl2::rect::Rect;
+        // The button is placed in window coordinates, where the pointer is
+        // reported; drawing is in pixels, which are more on a scaled display.
+        let (ww, _) = self.canvas.window().size();
+        let (ow, _) = self.canvas.output_size().unwrap_or((ww, 0));
+        let scale = ow as f64 / ww.max(1) as f64;
+        let px = |v: i32| (v as f64 * scale).round() as i32;
+        let b = self.button();
+        let (x0, y0) = (px(b.x()), px(b.y()));
+        let (x1, y1) = (px(b.x() + BUTTON_W), px(b.y() + BUTTON_H));
+        self.canvas.set_blend_mode(sdl2::render::BlendMode::Blend);
+        self.canvas.set_draw_color(Color::RGBA(20, 20, 20, 215));
+        let _ = self.canvas.fill_rect(Rect::new(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32));
+        self.canvas.set_draw_color(Color::RGB(235, 235, 235));
+        let (inset, arm, thick) = (px(8), px(5), px(2).max(1));
+        for (cx, sx) in [(x0 + inset, 1), (x1 - inset, -1)] {
+            for (cy, sy) in [(y0 + inset, 1), (y1 - inset, -1)] {
+                // Each corner is two bars meeting at it, reaching inward.
+                let across = Rect::new(cx.min(cx + sx * arm), cy.min(cy + sy * thick), arm as u32, thick as u32);
+                let down = Rect::new(cx.min(cx + sx * thick), cy.min(cy + sy * arm), thick as u32, arm as u32);
+                let _ = self.canvas.fill_rect(across);
+                let _ = self.canvas.fill_rect(down);
+            }
+        }
+        // `clear` paints with the drawing colour; left as it is, the bars
+        // around the next frame would be white.
+        self.canvas.set_blend_mode(sdl2::render::BlendMode::None);
+        self.canvas.set_draw_color(Color::RGB(0, 0, 0));
     }
 
     /// Where a picture `w` by `h` goes in the window as it is now: as large as
@@ -221,8 +361,18 @@ impl Display {
         self.view
     }
 
-    /// Fill the screen, or stop.
-    pub fn toggle_fullscreen(&mut self) {
+    /// Fill the screen, or stop — and take the host's pointer, or give it
+    /// back, saying so in `events` for the guest's mouse to follow.
+    ///
+    /// In a window the guest's pointer follows the host's, by position, so
+    /// that the two are one arrow and it can leave the window freely. Filling
+    /// the screen there is nowhere to leave to, and what is run that way is
+    /// mostly games, which want none of that: they hold their pointer in the
+    /// middle and read how far the mouse moved. Given positions, the view
+    /// turned until the host's pointer met the edge of the screen and then
+    /// stopped. So the pointer is taken — hidden, held in the window, and
+    /// reported as raw movement — and the guest's mouse reports movement.
+    fn toggle_fullscreen(&mut self, events: &mut Vec<InputEvent>) {
         use sdl2::video::FullscreenType;
         self.fullscreen = !self.fullscreen;
         let _ = self.canvas.window_mut().set_fullscreen(if self.fullscreen {
@@ -230,6 +380,12 @@ impl Display {
         } else {
             FullscreenType::Off
         });
+        self.set_hover(false);
+        self.mouse.set_relative_mouse_mode(self.fullscreen);
+        events.push(InputEvent::MouseRelative(self.fullscreen));
+        self.hint_until = self
+            .fullscreen
+            .then(|| std::time::Instant::now() + std::time::Duration::from_secs(5));
         self.first = true;
     }
 
@@ -345,6 +501,7 @@ impl Display {
         }
         self.canvas.clear();
         let _ = self.canvas.copy(tex, None, Some(view));
+        self.draw_button();
         self.canvas.present();
     }
 
@@ -528,7 +685,9 @@ impl Display {
         fb: &[u8],
         cursor: Option<(usize, usize)>,
     ) {
-        let mut changed = self.first || cursor != self.last_cursor;
+        // The hint over the top goes away by the clock, not by anything the
+        // guest draws.
+        let mut changed = self.first || cursor != self.last_cursor || self.hint_until.is_some();
         for row in 0..VGA_TEXT_ROWS {
             for col in 0..VGA_TEXT_COLS {
                 let cell = vga.visible_cell_in(fb, row, col);
@@ -587,6 +746,7 @@ impl Display {
         let view = self.fit(FRAME_W as u32, FRAME_H as u32);
         self.canvas.clear();
         let _ = self.canvas.copy(&self.frame_tex, None, Some(view));
+        self.draw_button();
         self.canvas.present();
     }
 
@@ -633,9 +793,29 @@ impl Display {
                     sdl2::keyboard::Mod::LALTMOD | sdl2::keyboard::Mod::RALTMOD,
                 ) =>
                 {
-                    self.toggle_fullscreen();
+                    self.toggle_fullscreen(&mut events);
                     self.swallow_enter = true;
                 }
+                // The button at the top of the window does the same. The
+                // click is the window's from press to release: the guest
+                // would otherwise be clicked wherever its pointer then was.
+                sdl2::event::Event::MouseButtonDown {
+                    mouse_btn: sdl2::mouse::MouseButton::Left,
+                    x,
+                    y,
+                    ..
+                } if self.hover && self.button().contains_point((x, y)) => {
+                    self.toggle_fullscreen(&mut events);
+                    self.swallow_click = true;
+                }
+                sdl2::event::Event::MouseButtonUp {
+                    mouse_btn: sdl2::mouse::MouseButton::Left,
+                    ..
+                } if self.swallow_click => self.swallow_click = false,
+                sdl2::event::Event::Window {
+                    win_event: sdl2::event::WindowEvent::Leave,
+                    ..
+                } => self.set_hover(false),
                 // Repeats are the guest's business, not the host's: the
                 // keyboard controller and the guest's own driver decide the
                 // rate, and forwarding the host's autorepeat as well would
@@ -686,9 +866,16 @@ impl Display {
                 // Both forms: where the pointer is, for the absolute pointer an
                 // operating system drives, and how far it moved, for the boot
                 // mouse a BIOS reads. The device reports whichever it is.
+                //
+                // With the pointer taken there is no position, only movement:
+                // the host holds its pointer still and reports what the mouse
+                // did.
                 sdl2::event::Event::MouseMotion { x, y, xrel, yrel, .. } => {
-                    if let Some((ax, ay)) = self.pointer_at(x, y) {
-                        events.push(InputEvent::MousePosition { x: ax, y: ay });
+                    if !self.fullscreen {
+                        self.set_hover((0..BUTTON_REACH).contains(&y));
+                        if let Some((ax, ay)) = self.pointer_at(x, y) {
+                            events.push(InputEvent::MousePosition { x: ax, y: ay });
+                        }
                     }
                     if xrel != 0 || yrel != 0 {
                         events.push(InputEvent::MouseMove { dx: xrel, dy: yrel });

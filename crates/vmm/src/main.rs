@@ -3449,6 +3449,7 @@ fn main() {
                         usb.borrow_mut().mouse().push_mouse_buttons(b)
                     }
                     InputEvent::MouseWheel(w) => usb.borrow_mut().mouse().push_mouse_wheel(w),
+                    InputEvent::MouseRelative(on) => usb.borrow_mut().mouse().set_relative(on),
                     InputEvent::Scancode(_) | InputEvent::KeyboardReport { .. } => {}
                 }
             }

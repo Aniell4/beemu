@@ -17,8 +17,9 @@
 //! | `window`                 | opens a native window onto the screen  |
 //! | `kbd <mods> <usage>...`  | the USB keyboard's state, as a report  |
 //! | `sc <byte>...`           | bytes from the PS/2 keyboard, in hex   |
-//! | `move <dx> <dy>`         | moves the mouse (boot protocol)        |
+//! | `move <dx> <dy>`         | moves the mouse (after `rel 1`)        |
 //! | `pos <x> <y>`            | puts the pointer at x, y of 0..32767   |
+//! | `rel <0 or 1>`           | the mouse reports movement, or position|
 //! | `buttons <bits>`         | the mouse buttons held                 |
 //! | `wheel <n>`              | turns the wheel                        |
 //!
@@ -209,6 +210,10 @@ fn request(line: &str) -> Result<Request, String> {
             [b] => Request::Input(vec![InputEvent::MouseButtons(b as u8)]),
             _ => return Err("buttons needs one number".into()),
         },
+        "rel" => match nums(words, 10)?[..] {
+            [on] => Request::Input(vec![InputEvent::MouseRelative(on != 0)]),
+            _ => return Err("rel needs 0 or 1".into()),
+        },
         "wheel" => match nums(words, 10)?[..] {
             [w] => Request::Input(vec![InputEvent::MouseWheel(w as i32)]),
             _ => return Err("wheel needs one number".into()),
@@ -257,6 +262,7 @@ mod tests {
             request("move -3 7"),
             Ok(Request::Input(vec![InputEvent::MouseMove { dx: -3, dy: 7 }]))
         );
+        assert_eq!(request("rel 1"), Ok(Request::Input(vec![InputEvent::MouseRelative(true)])));
         assert!(request("move 1").is_err());
         assert!(request("launch missiles").is_err());
     }

@@ -239,32 +239,6 @@ fn run_window(
         }
         let frame_start = std::time::Instant::now();
 
-        for ev in display.poll_events() {
-            match ev {
-                InputEvent::Quit if owns_machine => {
-                    screen.quit.store(true, Ordering::Relaxed);
-                    return;
-                }
-                InputEvent::Quit => {
-                    display.hide();
-                    screen.want_window.store(false, Ordering::Release);
-                    visible = false;
-                }
-                // Every other kind is input, and the devices that take it
-                // belong to the thread running the machine. Hand it over
-                // rather than reaching for them.
-                other => {
-                    if keys.send(other).is_err() {
-                        return; // the machine has stopped
-                    }
-                    sent = true;
-                }
-            }
-        }
-        if std::mem::take(&mut sent) {
-            screen.input_queued();
-        }
-
         // Which of the two the adapter is doing is the guest's choice, and it
         // can change between any two frames — a bootloader draws text, the
         // kernel switches to a framebuffer, and a desktop never goes back.
@@ -282,8 +256,45 @@ fn run_window(
             }
         }
 
-        if let Some(rest) = frame_interval.checked_sub(frame_start.elapsed()) {
-            std::thread::sleep(rest);
+        // Input, once a frame — or, while the window has the pointer, every
+        // couple of milliseconds until the next frame is due. Someone aiming
+        // with the mouse feels sixteen milliseconds between their hand and
+        // the guest hearing of it; a pointer crossing a desktop does not, and
+        // is not worth waking for.
+        loop {
+            for ev in display.poll_events() {
+                match ev {
+                    InputEvent::Quit if owns_machine => {
+                        screen.quit.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    InputEvent::Quit => {
+                        display.hide();
+                        screen.want_window.store(false, Ordering::Release);
+                        visible = false;
+                    }
+                    // Every other kind is input, and the devices that take it
+                    // belong to the thread running the machine. Hand it over
+                    // rather than reaching for them.
+                    other => {
+                        if keys.send(other).is_err() {
+                            return; // the machine has stopped
+                        }
+                        sent = true;
+                    }
+                }
+            }
+            if std::mem::take(&mut sent) {
+                screen.input_queued();
+            }
+            let Some(rest) = frame_interval.checked_sub(frame_start.elapsed()) else {
+                break;
+            };
+            if !visible || !display.pointer_taken() {
+                std::thread::sleep(rest);
+                break;
+            }
+            std::thread::sleep(rest.min(std::time::Duration::from_millis(2)));
         }
     }
 }
@@ -317,6 +328,7 @@ pub fn deliver_input(
             InputEvent::MousePosition { x, y } => usb.borrow_mut().mouse().push_mouse_position(x, y),
             InputEvent::MouseButtons(b) => usb.borrow_mut().mouse().push_mouse_buttons(b),
             InputEvent::MouseWheel(w) => usb.borrow_mut().mouse().push_mouse_wheel(w),
+            InputEvent::MouseRelative(on) => usb.borrow_mut().mouse().set_relative(on),
             InputEvent::Quit => {}
         }
     }
