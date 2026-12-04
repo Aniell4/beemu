@@ -382,6 +382,12 @@ impl Display {
         });
         self.set_hover(false);
         self.mouse.set_relative_mouse_mode(self.fullscreen);
+        // The keyboard with it. Otherwise the host's desktop keeps the keys
+        // it has bound for itself: Alt+Tab switched the host's windows and
+        // the Windows key opened the host's menu, over a guest that fills
+        // the screen and was meant to get both. The chord above is the
+        // window's own and still leaves.
+        self.canvas.window_mut().set_keyboard_grab(self.fullscreen);
         events.push(InputEvent::MouseRelative(self.fullscreen));
         self.hint_until = self
             .fullscreen
