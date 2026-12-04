@@ -51,6 +51,10 @@ const NV_MIRROR_LEN: u64 = 0x1000;
 /// The first of an NVIDIA card's thirty-two GPIO line registers in BAR0,
 /// four bytes a line.
 const NV_GPIO: u64 = 0xD610;
+/// The first of its registers for working a port's data-channel wires by
+/// hand, 0x20 apart: bit 0 drives the clock and bit 1 the data line, bits
+/// 4 and 5 read their levels back.
+const NV_I2C_PAD: u64 = 0xD014;
 
 /// A bridge window: first and last byte.
 pub type Window = (u32, u32);
@@ -130,6 +134,15 @@ pub struct Passthrough {
     watched: Vec<u64>,
     /// GPIO lines whose sensed level is turned over: `BEEMU_NVHPD`.
     flipped: Vec<u8>,
+    /// A monitor that is not there, on one of the card's ports: the offset
+    /// in BAR0 of the register through which the driver works that port's
+    /// two data-channel wires, what it last wrote there, and the monitor's
+    /// end of the wires. `BEEMU_NVEDID` names the file with its EDID.
+    ///
+    /// An experiment, for a card whose ports are dead. The driver is told
+    /// a monitor is plugged in and is given its EDID; whether it then
+    /// brings a display up on that port is what is being found out.
+    monitor: Option<std::cell::RefCell<(u64, u32, crate::ddc::Ddc)>>,
     watch_seen: std::cell::RefCell<std::collections::HashSet<(u64, bool, u64, u8)>>,
 }
 
@@ -189,7 +202,31 @@ impl Passthrough {
                 .map(|v| v.split(',').filter_map(|l| l.trim().parse().ok()).collect())
                 .unwrap_or_default(),
             watch_seen: Default::default(),
+            monitor: None,
         };
+        // The pretended monitor: on the port whose wires are worked through
+        // pad `BEEMU_NVDDC` (the HDMI port's, six, on the card this was
+        // worked out on), with that port's hot-plug line, twenty-seven
+        // there, reading as plugged.
+        if let Ok(path) = std::env::var("BEEMU_NVEDID") {
+            match std::fs::read(&path) {
+                Ok(edid) if !edid.is_empty() && edid.len() % 128 == 0 => {
+                    let pad: u64 = std::env::var("BEEMU_NVDDC").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+                    let reg = NV_I2C_PAD + pad * 0x20;
+                    eprintln!("beemu: passthrough: a monitor from {path} on the wires at {reg:#x}");
+                    p.monitor = Some(std::cell::RefCell::new((reg, 7, crate::ddc::Ddc::new(edid))));
+                    if !p.watched.contains(&(reg & !0xFFF)) {
+                        p.watched.push(reg & !0xFFF);
+                        p.watched.sort_unstable();
+                    }
+                    if p.flipped.is_empty() {
+                        p.flipped.push(27);
+                    }
+                }
+                Ok(_) => eprintln!("beemu: {path} is not an EDID: not whole 128-byte blocks"),
+                Err(e) => eprintln!("beemu: cannot read {path}: {e}"),
+            }
+        }
         // Program the BARs where they were placed, as firmware would.
         for b in p.bars.clone() {
             let reg = 0x10 + b.index as u8 * 4;
@@ -210,6 +247,26 @@ impl Passthrough {
                 let mut rom = vec![0u8; r.size as usize];
                 match p.dev.read(REGION_ROM, 0, &mut rom).and_then(|()| std::fs::write(&path, &rom)) {
                     Ok(()) => eprintln!("beemu: passthrough ROM, {} bytes, written to {path}", rom.len()),
+                    Err(e) => eprintln!("beemu: passthrough ROM not written to {path}: {e}"),
+                }
+            }
+        }
+        // A card the host did not start from offers no ROM that way: VFIO
+        // has no region for it and the host's own file for it reads as an
+        // error. An NVIDIA card will still show its ROM through its
+        // registers, at BAR0 + 0x300000, once the shadowing that hides it
+        // there is switched off (bit 0 of configuration register 0x50).
+        // Done here, before anything of the guest's has touched the card,
+        // and put back.
+        if p.rom.is_none() && p.vendor == NVIDIA {
+            if let Ok(path) = std::env::var("BEEMU_ROMDUMP") {
+                let shadow = p.config_read(0x50);
+                p.config_write(0x50, shadow & !1);
+                let mut rom = vec![0u8; 0x40000];
+                let read = p.dev.read(REGION_BAR0, 0x30_0000, &mut rom);
+                p.config_write(0x50, shadow);
+                match read.and_then(|()| std::fs::write(&path, &rom)) {
+                    Ok(()) => eprintln!("beemu: passthrough ROM, read through the card's registers, written to {path}"),
                     Err(e) => eprintln!("beemu: passthrough ROM not written to {path}: {e}"),
                 }
             }
@@ -455,6 +512,17 @@ impl Mmio for Traps {
                 return u64::from_le_bytes(b);
             }
         }
+        // The wires the pretended monitor is on: their levels are what the
+        // driver and the monitor between them make of them, and the card,
+        // whose port has nothing on it, is not asked.
+        if let (Some(off), Some(m)) = (p.watched_at(at), &p.monitor) {
+            let m = m.borrow();
+            if off == m.0 {
+                let val = u64::from(m.1 & 7) | u64::from(m.2.scl()) << 4 | u64::from(m.2.sda()) << 5;
+                p.watch(off, false, val, len);
+                return val;
+            }
+        }
         // A watched page: the card answers, and the answer is noted.
         if let Some(off) = p.watched_at(at) {
             let mut b = [0u8; 8];
@@ -481,6 +549,20 @@ impl Mmio for Traps {
         let at = self.1 + offset;
         if p.rom.is_some_and(|(rom, size)| (rom..rom + size).contains(&at)) {
             return; // a ROM
+        }
+        if let (Some(off), Some(m)) = (p.watched_at(at), &p.monitor) {
+            let mut m = m.borrow_mut();
+            if off == m.0 {
+                let before = m.2.bytes_read;
+                m.1 = val as u32;
+                m.2.drive(val & 1 != 0, val & 2 != 0);
+                // Each sixteen bytes the driver takes of the EDID, said
+                // once: that it reads at all is the first thing to learn.
+                if m.2.bytes_read != before && m.2.bytes_read % 16 == 1 {
+                    eprintln!("beemu: passthrough: the driver has read {} bytes from the monitor", m.2.bytes_read);
+                }
+                return;
+            }
         }
         if let Some(off) = p.watched_at(at) {
             p.watch(off, true, val, len);

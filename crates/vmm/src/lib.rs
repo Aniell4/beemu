@@ -47,6 +47,9 @@ pub mod identity;
 /// wait on each other.
 pub mod screen;
 
+/// A monitor's EDID chip, as it answers on a card's two data-channel wires.
+pub mod ddc;
+
 /// Frames a program in the guest hands the window itself, found in guest
 /// memory by the tags on their pages.
 pub mod stream;
