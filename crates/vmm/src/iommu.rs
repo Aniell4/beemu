@@ -172,6 +172,9 @@ const LARGE: u64 = 1 << 7;
 
 /// The unit's state.
 pub struct Iommu {
+    /// For `BEEMU_DMATRACE`: the pages already reported, so each is
+    /// reported once.
+    traced: std::collections::HashSet<(u16, u64, Option<u64>)>,
     gcmd: u32,
     fsts: u32,
     fectl: u32,
@@ -243,6 +246,7 @@ impl Iommu {
             feaddr: 0,
             feuaddr: 0,
             inval_pending: false,
+            traced: std::collections::HashSet::new(),
             srs: false,
             sirtps: false,
             cfis: false,
@@ -448,6 +452,30 @@ impl Iommu {
         iova: u64,
         write: bool,
     ) -> Option<u64> {
+        let to = self.resolve(bus, requester, iova, write);
+        // `BEEMU_DMATRACE`: each page a device reaches for, once, and where
+        // it was sent. A device reading the wrong page reads plausible
+        // nothing, and no register anywhere says so.
+        // The sound card's in full, for being few; the rest only where the
+        // address was changed or refused, or the disk's alone would fill it.
+        if beemu_mem::debug_flag!("BEEMU_DMATRACE")
+            && (requester == RID_HDA || to != Some(iova))
+            && self.traced.len() < 4096
+        {
+            let page = (requester, iova >> 12, to.map(|p| p >> 12));
+            if self.traced.insert(page) {
+                eprintln!(
+                    "beemu: dma rid={requester:#06x} {iova:#x} -> {} (unit {}, {})",
+                    to.map_or("fault".into(), |p| format!("{p:#x}")),
+                    if self.enabled() { "on" } else { "off" },
+                    if write { "write" } else { "read" },
+                );
+            }
+        }
+        to
+    }
+
+    fn resolve(&mut self, bus: &dyn Bus, requester: u16, iova: u64, write: bool) -> Option<u64> {
         if !self.enabled() {
             // Untranslated DMA is still kept out of the protected regions:
             // that is what lets a hypervisor shield its own memory before it

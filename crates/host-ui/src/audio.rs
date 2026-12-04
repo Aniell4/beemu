@@ -22,6 +22,15 @@
 /// is worse than audio that skipped.
 const MAX_QUEUED_MS: u32 = 250;
 
+/// How much silence is put ahead of a stream that starts with nothing
+/// queued, as slack against samples arriving unevenly.
+const HEADROOM_MS: u32 = 40;
+
+/// How long after putting that silence in an empty queue is believed to be
+/// a stream that has fallen behind, rather than the host having just taken
+/// a bite.
+const REPRIME_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
 ///
 /// # Why SDL's own interface and not the crate's
 ///
@@ -39,6 +48,9 @@ pub struct HostAudio {
     open: Option<(u32, u8)>,
     /// So a host with no sound says so once rather than every buffer.
     complained: bool,
+    /// When the slack was last put ahead of the stream; never, for a stream
+    /// that has just started. See [`Self::play`].
+    primed: Option<std::time::Instant>,
 }
 
 impl HostAudio {
@@ -47,6 +59,7 @@ impl HostAudio {
             device: None,
             open: None,
             complained: false,
+            primed: None,
         }
     }
 
@@ -78,6 +91,7 @@ impl HostAudio {
 
     /// Give the host's device back.
     pub fn close(&mut self) {
+        self.primed = None;
         if let Some(id) = self.device.take() {
             // SAFETY: a device this opened and has not closed.
             unsafe { sdl2::sys::SDL_CloseAudioDevice(id) };
@@ -94,8 +108,30 @@ impl HostAudio {
         let bytes_per_ms = (rate * u32::from(channels) * 2 / 1000).max(1);
         // SAFETY: a device this opened; the bytes are read before it returns.
         unsafe {
-            if sdl2::sys::SDL_GetQueuedAudioSize(id) / bytes_per_ms > MAX_QUEUED_MS {
+            let queued = sdl2::sys::SDL_GetQueuedAudioSize(id);
+            if queued / bytes_per_ms > MAX_QUEUED_MS {
                 return;
+            }
+            // A little silence goes in ahead of a stream's first samples:
+            // they arrive a few milliseconds at a time and never quite
+            // evenly, the host takes them in larger bites than that, and
+            // with nothing in hand every bite finds the queue short — a gap
+            // the ear hears as a click. This is the slack that absorbs it.
+            //
+            // Once a stream, and again only if the queue is found empty a
+            // good while later, which is a stream that fell behind and would
+            // otherwise click for the rest of its life. Not whenever the
+            // queue reads empty: it reads empty for an instant after every
+            // bite, and silence put in each time was silence in the middle
+            // of the sound, thirty milliseconds of it several times a second.
+            let now = std::time::Instant::now();
+            let due = self
+                .primed
+                .is_none_or(|at| queued == 0 && now.duration_since(at) > REPRIME_AFTER);
+            if due {
+                self.primed = Some(now);
+                let silence = vec![0u8; ((bytes_per_ms * HEADROOM_MS) & !3) as usize];
+                sdl2::sys::SDL_QueueAudio(id, silence.as_ptr().cast(), silence.len() as u32);
             }
             // The guest's bytes are already the format the device was opened
             // with, so they go as they are. A trailing odd byte is half a
@@ -110,6 +146,7 @@ impl HostAudio {
     /// not wanted, and leaving it queued means it arrives over whatever plays
     /// next.
     pub fn stop(&mut self) {
+        self.primed = None;
         if let Some(id) = self.device {
             // SAFETY: a device this opened.
             unsafe { sdl2::sys::SDL_ClearQueuedAudio(id) };
@@ -138,9 +175,10 @@ fn open_queue(rate_hz: u32, channels: u8) -> Result<sdl2::sys::SDL_AudioDeviceID
         want.freq = rate_hz as i32;
         want.format = sys::AUDIO_S16LSB as sys::SDL_AudioFormat;
         want.channels = channels;
-        // Ten milliseconds or so a buffer. The default is several times
-        // that, and all of it is delay between a shot and its sound.
-        want.samples = 512;
+        // Five milliseconds or so a buffer. The default is several times
+        // that, and all of it is delay between a shot and its sound — and
+        // the larger the host's bites, the more slack it takes to feed them.
+        want.samples = 256;
         // No differences allowed: SDL converts if the host's device wants
         // another rate, rather than this having to.
         let id = sys::SDL_OpenAudioDevice(std::ptr::null(), 0, &want, std::ptr::null_mut(), 0);

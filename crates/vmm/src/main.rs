@@ -4087,6 +4087,10 @@ fn run_on_hardware(
     // Input from the window and the controls wakes this thread, as frames
     // from the wire do, rather than waiting for the periodic wakeup.
     screen.set_waker(this_thread);
+    beemu::audio::keep_time(this_thread);
+    // The disks read and write on threads of their own from here on, and
+    // bring this thread round when they have finished something.
+    ahci.borrow().set_notify(Box::new(move || this_thread.wake()));
     for (i, v) in others.into_iter().enumerate() {
         if let Err(e) =
             beemu_kvm::machine::processors::start(
@@ -4826,6 +4830,20 @@ fn run_on_hardware(
         if usb.borrow().wants_service() {
             let mut dma = beemu::iommu::DmaBus::new(bus, iommu.clone(), beemu::iommu::RID_XHCI);
             usb.borrow_mut().service(&mut dma);
+        }
+        // And the sound card's samples, which are owed to the clock: the
+        // audio clock below ends a round every few milliseconds while a
+        // stream plays, for exactly this.
+        if hda.borrow().wants_service() {
+            let mut dma = beemu::iommu::DmaBus::new(bus, iommu.clone(), beemu::iommu::RID_HDA);
+            hda.borrow_mut().service(&mut dma);
+        }
+        // And what the disks have finished, which they woke this thread to
+        // have collected: nothing the guest does would bring it round, since
+        // the guest is waiting for exactly this.
+        if ahci.borrow().wants_service() {
+            let mut dma = beemu::iommu::DmaBus::new(bus, iommu.clone(), beemu::iommu::RID_AHCI);
+            ahci.borrow_mut().service(&mut dma);
         }
         // The wire has been drained, so whoever is watching it may wait again.
         if let Some(t) = &net_waker {

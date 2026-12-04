@@ -89,6 +89,9 @@ const REG_DPLBASE: u64 = 0x70;
 const REG_DPUBASE: u64 = 0x74;
 
 /// Stream descriptors: input streams first, then output.
+/// Where the read-only copies of the wall clock and the streams' positions
+/// begin: each at its own offset, this much further up.
+const ALIAS_BASE: u64 = 0x2000;
 const STREAM_BASE: u64 = 0x80;
 const STREAM_STRIDE: u64 = 0x20;
 const NUM_INPUT: usize = 4;
@@ -149,6 +152,23 @@ pub trait AudioSink {
     fn stop(&mut self);
 }
 
+/// Whether `BEEMU_HDATRACE` asks for the streams' doings on standard error:
+/// what the driver programs, each buffer as it finishes and whether there
+/// was anything in it, and each acknowledgement. A driver and a card that
+/// disagree about who fills which buffer when produce sound that is wrong
+/// in ways no register shows.
+fn tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BEEMU_HDATRACE").is_some())
+}
+
+/// Milliseconds since the first trace line, for telling how far apart
+/// things happened.
+fn trace_ms() -> u128 {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_millis()
+}
+
 /// One stream DMA engine.
 #[derive(Default)]
 struct Stream {
@@ -167,6 +187,9 @@ struct Stream {
     /// away per tick.
     last: Option<Instant>,
     carry_ns_bytes: u128,
+    /// For the trace: how many bytes of the descriptor under the cursor
+    /// were something other than zero.
+    trace_nonzero: usize,
 }
 
 impl Stream {
@@ -621,6 +644,22 @@ impl Hda {
         let Some(last) = s.last.replace(now) else {
             // The first tick after starting establishes the clock; the data
             // starts flowing on the next.
+            if tracing() {
+                eprintln!(
+                    "hda {}ms sd{idx} starts: fmt={:#06x} cbl={} lvi={} ctl={:#x} dp={:#x}",
+                    trace_ms(), s.fmt, s.cbl, s.lvi, s.ctl, self.dp_base
+                );
+                let (bdp, lvi) = (s.bdp, u64::from(s.lvi));
+                for i in 0..=lvi.min(31) {
+                    let e = bdp + i * 16;
+                    eprintln!(
+                        "hda   entry {i}: addr={:#x} len={} ioc={}",
+                        u64::from(bus.read32(e)) | (u64::from(bus.read32(e + 4)) << 32),
+                        bus.read32(e + 8),
+                        bus.read32(e + 12) & 1
+                    );
+                }
+            }
             return;
         };
 
@@ -668,12 +707,24 @@ impl Hda {
                 bus.write_bytes(addr + u64::from(self.streams[idx].entry_offset), &zeros);
             }
 
+            if is_output && tracing() {
+                let fresh = &moved[moved.len() - n..];
+                self.streams[idx].trace_nonzero += fresh.iter().filter(|&&b| b != 0).count();
+            }
+
             let s = &mut self.streams[idx];
             s.entry_offset += n as u32;
             s.lpib = (s.lpib + n as u32) % s.cbl.max(1);
             budget -= n;
 
             if s.entry_offset >= len {
+                if tracing() {
+                    eprintln!(
+                        "hda {}ms sd{idx} entry {} done: {len} bytes, {} not zero, ioc={} lpib={}",
+                        trace_ms(), s.entry, s.trace_nonzero, u8::from(ioc), s.lpib
+                    );
+                    s.trace_nonzero = 0;
+                }
                 s.entry_offset = 0;
                 if ioc {
                     // Whether this interrupts is `intsts`' business: it
@@ -785,6 +836,9 @@ impl Hda {
     fn stream_write(&mut self, idx: usize, off: u64, v: u32, len: u8) {
         let is_output = idx >= NUM_INPUT;
         let Some(s) = self.streams.get_mut(idx) else { return };
+        if tracing() {
+            eprintln!("hda {}ms sd{idx} write +{off:#04x} = {v:#x} ({len} bytes)", trace_ms());
+        }
         match off {
             SD_CTL => {
                 let was_running = s.running();
@@ -835,6 +889,36 @@ impl Hda {
 
 impl Mmio for Hda {
     fn mmio_read(&self, offset: u64, len: u8) -> u64 {
+        if tracing() {
+            // Each register and width a driver reads, once: which of them
+            // it reads at all is the question, and it reads them constantly.
+            static SEEN: std::sync::Mutex<Vec<(u64, u8)>> = std::sync::Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.contains(&(offset, len)) {
+                seen.push((offset, len));
+                eprintln!("hda {}ms first read of +{offset:#06x} ({len} bytes)", trace_ms());
+            }
+        }
+        // The aliases. The link positions and the wall clock are repeated
+        // two pages up, where an operating system can map them into a
+        // program without mapping the controls beside them — and where
+        // Windows' driver reads a stream's position from. Unanswered, they
+        // read zero: the stream was always at the start of its buffer as
+        // far as Windows could tell, so it filled the same half of the
+        // buffer every time and never the other, and what was heard was ten
+        // milliseconds of sound and ten of silence, a hundred times a
+        // second.
+        if offset == ALIAS_BASE + REG_WALCLK {
+            return self.mmio_read(REG_WALCLK, len);
+        }
+        let alias = ALIAS_BASE + STREAM_BASE;
+        if offset >= alias && offset < alias + NUM_STREAMS as u64 * STREAM_STRIDE {
+            let (idx, off) = Self::stream_of(offset - ALIAS_BASE);
+            return match off {
+                SD_LPIB => u64::from(self.stream_read(idx, SD_LPIB)),
+                _ => 0,
+            };
+        }
         if offset >= STREAM_BASE && offset < STREAM_BASE + NUM_STREAMS as u64 * STREAM_STRIDE {
             let (idx, off) = Self::stream_of(offset);
             // Sub-register reads land on their own offsets: the status byte
@@ -1294,6 +1378,13 @@ mod tests {
         assert_eq!(record.borrow().0.len(), 1920, "paced, not dumped");
         assert_eq!(&record.borrow().0[..64], &pattern[..64], "and the guest's bytes");
         assert_eq!(c.streams[out].lpib, 1920, "the position followed");
+        // And in the copy two pages up, which is where Windows reads it.
+        // That copy answering zero is a stream that never leaves the start
+        // of its buffer: Windows refilled one half of it for ever and the
+        // other half played as silence.
+        let sd = STREAM_BASE + out as u64 * STREAM_STRIDE;
+        assert_eq!(c.mmio_read(ALIAS_BASE + sd + SD_LPIB, 4), 1920, "the alias follows too");
+        assert_eq!(c.mmio_read(ALIAS_BASE + sd + SD_CBL, 4), 0, "and is of the position alone");
 
         // Enough further time to finish the first buffer and raise its
         // completion interrupt.

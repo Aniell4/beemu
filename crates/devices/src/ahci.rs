@@ -185,6 +185,114 @@ const ATA_VERIFY_EXT: u8 = 0x42;
 /// guest writes. Well past what any driver issues in one go.
 const MAX_TRANSFER: usize = 8 * 1024 * 1024;
 
+/// What a disk is asked to do.
+enum Work {
+    Read { lba: u64, len: usize },
+    Write { lba: u64, data: Vec<u8> },
+    Flush,
+}
+
+/// One command's worth of work for a disk, and what is needed to finish the
+/// command when the disk has done it.
+struct Job {
+    work: Work,
+    slot: u32,
+    /// Which life of the port this belongs to: see `Port::epoch`.
+    epoch: u64,
+    /// Whether it was a queued command, which is reported differently.
+    queued: bool,
+    /// The command header, where the count of bytes moved goes.
+    header: u64,
+    /// Where the guest wants what was read.
+    prdt: u64,
+    prdt_len: usize,
+}
+
+/// What became of a command slot when it was run.
+enum Ran {
+    /// Finished, as a queued command.
+    Queued,
+    /// Finished the ordinary way, or refused.
+    Plain,
+    /// Given to the disk; it finishes when the disk does.
+    WithDisk,
+}
+
+/// A job the disk has finished.
+struct Done {
+    job: Job,
+    /// What was read, for a read; how much was written, for a write.
+    outcome: std::io::Result<(Vec<u8>, usize)>,
+}
+
+/// Called when a disk has finished something, from the disk's thread: it
+/// brings the machine round to collect it.
+type Notify = std::sync::Arc<std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>>;
+
+/// A disk, on a thread of its own.
+///
+/// The disk used to be read where the command was decoded, on the thread
+/// that runs the machine. That thread is the one every processor's device
+/// accesses queue for, so for as long as a read took — ten milliseconds, on
+/// a disk with a head to move — nothing else in the machine was answered: no
+/// timer read, no interrupt acknowledged, no key delivered. A guest opening
+/// a menu stalled for the sum of every read behind it. A real disk is given
+/// a command and interrupts when it is done; in between the machine runs.
+///
+/// One thread a disk, in order. Commands a guest queues together may not
+/// depend on each other's order, but one thread makes that nobody's problem.
+struct DiskWorker {
+    sectors: u64,
+    jobs: std::sync::mpsc::Sender<Job>,
+    done: std::sync::mpsc::Receiver<Done>,
+    /// How many finished jobs are waiting to be collected.
+    ready: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl DiskWorker {
+    fn spawn(mut disk: Box<dyn Disk>, notify: Notify) -> Self {
+        use std::sync::atomic::Ordering;
+        let sectors = disk.sectors();
+        let (jobs, work) = std::sync::mpsc::channel::<Job>();
+        let (finished, done) = std::sync::mpsc::channel();
+        let ready = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = ready.clone();
+        let spawned = std::thread::Builder::new().name("disk".into()).spawn(move || {
+            // Ends when the controller is dropped and the channel with it.
+            for mut job in work {
+                let outcome = match std::mem::replace(&mut job.work, Work::Flush) {
+                    Work::Read { lba, len } => {
+                        let mut buf = vec![0u8; len];
+                        disk.read(lba, &mut buf).map(|()| (buf, 0))
+                    }
+                    Work::Write { lba, data } => disk.write(lba, &data).map(|()| (Vec::new(), data.len())),
+                    // A guest asking for this is about to depend on the
+                    // answer — a journal commit, or an installer saying it
+                    // has finished. Its failure is not the command's, though:
+                    // the command has only ever been acknowledged.
+                    Work::Flush => {
+                        let _ = disk.flush();
+                        Ok((Vec::new(), 0))
+                    }
+                };
+                counter.fetch_add(1, Ordering::Release);
+                if finished.send(Done { job, outcome }).is_err() {
+                    return;
+                }
+                if let Some(n) = notify.get() {
+                    n();
+                }
+            }
+        });
+        // No thread, no disk: every command sent to it fails for want of a
+        // listener, which the guest sees as a drive that reports errors.
+        if let Err(e) = spawned {
+            eprintln!("beemu: cannot start a disk's thread: {e}");
+        }
+        Self { sectors, jobs, done, ready }
+    }
+}
+
 /// One port, and the disk on it.
 struct Port {
     clb: u64,
@@ -204,17 +312,34 @@ struct Port {
     /// What the link is actually doing, which follows from the above rather
     /// than being fixed.
     ssts: u32,
-    disk: Option<Box<dyn Disk>>,
+    disk: Option<DiskWorker>,
     /// An optical drive, on a port that has one instead of a disk.
     optical: Option<Optical>,
+    /// Slots whose command is with the disk: issued, not yet finished, and
+    /// not to be started a second time by the next doorbell.
+    busy: u32,
+    /// Counts the port's lives. Stopping or resetting a port forgets what
+    /// was issued on it, but the disk may still be working on some of it;
+    /// what it finishes for an earlier life is thrown away rather than
+    /// reported against whatever now occupies the slot.
+    epoch: u64,
 }
 
 impl Port {
-    fn new(disk: Option<Box<dyn Disk>>) -> Self {
+    fn new(disk: Option<DiskWorker>) -> Self {
         Self::with(disk, None)
     }
 
-    fn with(disk: Option<Box<dyn Disk>>, optical: Option<Optical>) -> Self {
+    /// Forget everything the disk is still doing for this port.
+    fn abandon(&mut self) {
+        self.epoch += 1;
+        self.busy = 0;
+        if self.tfd & ATA_BUSY != 0 {
+            self.tfd = ATA_READY;
+        }
+    }
+
+    fn with(disk: Option<DiskWorker>, optical: Option<Optical>) -> Self {
         // A port comes up with its link already established if something is on
         // it. There is no wire to negotiate over, and a driver that finds a
         // device present can get on with it.
@@ -239,6 +364,8 @@ impl Port {
             tfd: ATA_READY,
             disk,
             optical,
+            busy: 0,
+            epoch: 0,
         }
     }
 
@@ -260,10 +387,15 @@ pub struct Ahci {
     /// descriptors with, so it records which port was poked. Same arrangement
     /// as the network card's doorbell.
     pending: Vec<usize>,
+    /// How the disks say they have finished something. Until it is set
+    /// ([`Self::set_notify`]) nobody would come for the answer, so each
+    /// command waits for its disk before the next is looked at.
+    notify: Notify,
 }
 
 impl Ahci {
     pub fn new(bdf: u32, disks: Vec<Option<Box<dyn Disk>>>) -> Self {
+        let notify = Notify::default();
         let mut config = [0u32; 64];
         config[0] = VENDOR | (DEVICE << 16);
         config[1] = 0x0000_0006; // memory space, bus master
@@ -280,11 +412,22 @@ impl Ahci {
             sizing: false,
             ghc: 0,
             is: 0,
-            ports: disks.into_iter().map(Port::new).collect(),
+            ports: disks
+                .into_iter()
+                .map(|d| Port::new(d.map(|d| DiskWorker::spawn(d, notify.clone()))))
+                .collect(),
             pic: None,
             irq: DEFAULT_IRQ,
             pending: Vec::new(),
+            notify,
         }
+    }
+
+    /// Let the disks work while the machine runs: `wake` is called, from a
+    /// disk's thread, whenever one has finished something, and must bring
+    /// the machine round to [`Self::service`].
+    pub fn set_notify(&self, wake: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.notify.set(wake);
     }
 
     /// Fit an optical drive holding `disc` on `port`.
@@ -332,7 +475,14 @@ impl Ahci {
 
     /// Whether the machine has anything to do.
     pub fn wants_service(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.is_empty() || self.ports.iter().any(Self::has_finished)
+    }
+
+    /// Whether a port's disk has finished something not yet collected.
+    fn has_finished(p: &Port) -> bool {
+        p.disk
+            .as_ref()
+            .is_some_and(|d| d.ready.load(std::sync::atomic::Ordering::Acquire) != 0)
     }
 
     /// What the controller is holding, for when a guest has stopped talking
@@ -356,8 +506,101 @@ impl Ahci {
 
     /// Run the commands whose doorbells have been rung.
     pub fn service(&mut self, bus: &mut dyn Bus) {
+        // What the disks have finished first: it frees slots, and a driver
+        // that is told of a completion issues its next command at once.
+        for port in 0..self.ports.len() {
+            if Self::has_finished(&self.ports[port]) {
+                self.collect(bus, port, false);
+            }
+        }
         for port in std::mem::take(&mut self.pending) {
             self.run_port(bus, port);
+        }
+    }
+
+    /// Finish the commands a port's disk has done: put what was read where
+    /// the guest asked, free the slots, and say so. With `wait`, not before
+    /// everything the port has with its disk is done.
+    fn collect(&mut self, bus: &mut dyn Bus, port: usize, wait: bool) {
+        let mut queued_done = 0u32;
+        let mut plain_done = false;
+        loop {
+            let p = &self.ports[port];
+            let Some(disk) = &p.disk else { break };
+            let next = if wait && p.busy != 0 {
+                disk.done.recv().ok()
+            } else {
+                disk.done.try_recv().ok()
+            };
+            let Some(Done { job, outcome }) = next else { break };
+            disk.ready.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            if job.epoch != p.epoch {
+                continue; // for a life of the port that is over
+            }
+            let ok = match outcome {
+                Ok((data, written)) => {
+                    let moved = if data.is_empty() {
+                        written
+                    } else {
+                        self.scatter(bus, job.prdt, job.prdt_len, &data)
+                    };
+                    // How much was moved goes back in the command header,
+                    // which is what a driver checks to see it got everything
+                    // it asked for.
+                    bus.write32(job.header + 4, moved as u32);
+                    self.ports[port].tfd = ATA_READY;
+                    true
+                }
+                Err(_) => {
+                    self.fail(port);
+                    false
+                }
+            };
+            let p = &mut self.ports[port];
+            p.busy &= !(1 << job.slot);
+            // Clearing the bit is how the controller says the slot is free
+            // again; a driver polls exactly this to know its command finished.
+            p.ci &= !(1 << job.slot);
+            if ok && job.queued {
+                queued_done |= 1 << job.slot;
+            } else {
+                plain_done = true;
+            }
+        }
+        if queued_done != 0 {
+            self.complete_queued(bus, port, queued_done);
+        }
+        if plain_done {
+            self.complete(bus, port);
+        }
+    }
+
+    /// Give a command to the port's disk. Returns false, with the port
+    /// marked failed, if there is no disk to give it to.
+    #[allow(clippy::too_many_arguments)]
+    fn hand_over(
+        &mut self,
+        port: usize,
+        slot: u32,
+        queued: bool,
+        header: u64,
+        prdt: u64,
+        prdt_len: usize,
+        work: Work,
+    ) -> bool {
+        let p = &mut self.ports[port];
+        let job = Job { work, slot, epoch: p.epoch, queued, header, prdt, prdt_len };
+        if p.disk.as_ref().is_some_and(|d| d.jobs.send(job).is_ok()) {
+            p.busy |= 1 << slot;
+            // A drive is busy for as long as an ordinary command takes; a
+            // queued one leaves it ready for the next, which is the point.
+            if !queued {
+                p.tfd = ATA_BUSY;
+            }
+            true
+        } else {
+            self.fail(port);
+            false
         }
     }
 
@@ -373,14 +616,25 @@ impl Ahci {
         // the ordinary way: they are reported differently.
         let mut queued_done = 0u32;
         let mut plain_done = false;
+        let mut with_disk = false;
         for slot in 0..COMMAND_SLOTS {
-            if self.ports[port].ci & (1 << slot) == 0 {
+            // Issued, and not already with the disk from an earlier doorbell.
+            if self.ports[port].ci & !self.ports[port].busy & (1 << slot) == 0 {
                 continue;
             }
-            if self.ports[port].optical.is_none() && self.run_slot(bus, port, slot) {
-                queued_done |= 1 << slot;
-                self.ports[port].ci &= !(1 << slot);
-                continue;
+            if self.ports[port].optical.is_none() {
+                match self.run_slot(bus, port, slot) {
+                    Ran::WithDisk => {
+                        with_disk = true;
+                        continue;
+                    }
+                    Ran::Queued => {
+                        queued_done |= 1 << slot;
+                        self.ports[port].ci &= !(1 << slot);
+                        continue;
+                    }
+                    Ran::Plain => {}
+                }
             }
             // An ordinary command, already run above if this is a disk.
             plain_done = true;
@@ -399,8 +653,14 @@ impl Ahci {
         if queued_done != 0 {
             self.complete_queued(bus, port, queued_done);
         }
-        if plain_done || queued_done == 0 {
+        // Not when all the doorbell found was with the disk already: that
+        // would announce the end of a command still being carried out.
+        if plain_done || (queued_done == 0 && !with_disk && self.ports[port].busy == 0) {
             self.complete(bus, port);
+        }
+        // With nobody to call when a disk finishes, it is waited for here.
+        if with_disk && self.notify.get().is_none() {
+            self.collect(bus, port, true);
         }
     }
 
@@ -480,13 +740,13 @@ impl Ahci {
 
     /// Execute one command slot. Returns whether it was a queued command
     /// that succeeded, which is finished differently from the others.
-    fn run_slot(&mut self, bus: &mut dyn Bus, port: usize, slot: u32) -> bool {
+    fn run_slot(&mut self, bus: &mut dyn Bus, port: usize, slot: u32) -> Ran {
         let header = self.ports[port].clb + u64::from(slot) * 32;
         let dw0 = bus.read32(header);
         let prdt_len = (dw0 >> 16) as usize;
         let table = u64::from(bus.read32(header + 8)) | (u64::from(bus.read32(header + 12)) << 32);
         if table == 0 {
-            return false;
+            return Ran::Plain;
         }
 
         // The command FIS sits at the front of the table. Byte 2 is the ATA
@@ -561,55 +821,38 @@ impl Ahci {
                 let id = self.identify(port);
                 self.scatter(bus, prdt, prdt_len, &id)
             }
-            ATA_READ_DMA | ATA_READ_DMA_EXT | ATA_READ_FPDMA_QUEUED => {
+            // Reading, writing and flushing are the disk's to do, on its own
+            // thread; the command finishes in `collect` when it has.
+            ATA_READ_DMA | ATA_READ_DMA_EXT | ATA_READ_FPDMA_QUEUED
+            | ATA_WRITE_DMA | ATA_WRITE_DMA_EXT | ATA_WRITE_FPDMA_QUEUED
+            | ATA_FLUSH_CACHE | ATA_FLUSH_CACHE_EXT => {
                 let len = (count as usize).saturating_mul(SECTOR as usize);
-                if len > MAX_TRANSFER {
-                    self.fail(port);
-                    return false;
-                }
-                let mut buf = vec![0u8; len];
-                let Some(disk) = self.ports[port].disk.as_mut() else {
-                    self.fail(port);
-                    return false;
+                let work = match command {
+                    ATA_FLUSH_CACHE | ATA_FLUSH_CACHE_EXT => Work::Flush,
+                    _ if len > MAX_TRANSFER => {
+                        self.fail(port);
+                        return Ran::Plain;
+                    }
+                    ATA_READ_DMA | ATA_READ_DMA_EXT | ATA_READ_FPDMA_QUEUED => {
+                        Work::Read { lba, len }
+                    }
+                    // What is to be written is taken from the guest now: the
+                    // disk's thread has no way into guest memory, and the
+                    // guest is free to reuse the buffer once told it is done.
+                    _ => Work::Write { lba, data: self.gather(bus, prdt, prdt_len, len) },
                 };
-                if disk.read(lba, &mut buf).is_err() {
-                    self.fail(port);
-                    return false;
-                }
-                self.scatter(bus, prdt, prdt_len, &buf)
-            }
-            ATA_WRITE_DMA | ATA_WRITE_DMA_EXT | ATA_WRITE_FPDMA_QUEUED => {
-                let len = (count as usize).saturating_mul(SECTOR as usize);
-                if len > MAX_TRANSFER {
-                    self.fail(port);
-                    return false;
-                }
-                let data = self.gather(bus, prdt, prdt_len, len);
-                let Some(disk) = self.ports[port].disk.as_mut() else {
-                    self.fail(port);
-                    return false;
+                return if self.hand_over(port, slot, queued, header, prdt, prdt_len, work) {
+                    Ran::WithDisk
+                } else {
+                    Ran::Plain
                 };
-                if disk.write(lba, &data).is_err() {
-                    self.fail(port);
-                    return false;
-                }
-                data.len()
-            }
-            ATA_FLUSH_CACHE | ATA_FLUSH_CACHE_EXT => {
-                if let Some(disk) = self.ports[port].disk.as_mut() {
-                    // A guest asking for this is about to depend on the
-                    // answer — a journal commit, or an installer saying it has
-                    // finished.
-                    let _ = disk.flush();
-                }
-                0
             }
             // Accepted and does nothing: a driver sets transfer modes and
             // waits for the acknowledgement before going on.
             ATA_SET_FEATURES | ATA_VERIFY_EXT => 0,
             _ => {
                 self.fail(port);
-                return false;
+                return Ran::Plain;
             }
         };
 
@@ -617,7 +860,11 @@ impl Ahci {
         // driver checks to see it got everything it asked for.
         bus.write32(header + 4, bytes as u32);
         self.ports[port].tfd = ATA_READY;
-        queued
+        if queued {
+            Ran::Queued
+        } else {
+            Ran::Plain
+        }
     }
 
     fn fail(&mut self, port: usize) {
@@ -676,7 +923,7 @@ impl Ahci {
         let sectors = self.ports[port]
             .disk
             .as_ref()
-            .map(|d| d.sectors())
+            .map(|d| d.sectors)
             .unwrap_or(0);
         let mut w = [0u16; 256];
         w[0] = 0x0040; // not removable, fixed device
@@ -846,6 +1093,7 @@ impl Ahci {
                 if c & CMD_START == 0 {
                     p.ci = 0;
                     p.sact = 0;
+                    p.abandon();
                     if p.tfd & ATA_ERR != 0 {
                         p.tfd = ATA_READY;
                     }
@@ -860,6 +1108,10 @@ impl Ahci {
             // timeout it has before deciding to carry on anyway.
             P_SCTL => {
                 p.sctl = v;
+                // A link held in reset has no commands on it.
+                if v & SCTL_DET == SCTL_DET_INIT {
+                    p.abandon();
+                }
                 p.ssts = match (v & SCTL_DET, p.present()) {
                     // Held in reset: something is there, but nothing is
                     // talking to it.
@@ -944,7 +1196,11 @@ impl Mmio for Ahci {
                     for p in &mut self.ports {
                         let disk = p.disk.take();
                         let optical = p.optical.take();
+                        // The count of lives goes on: what the disk is still
+                        // doing was for the port as it was before this.
+                        let epoch = p.epoch + 1;
                         *p = Port::with(disk, optical);
+                        p.epoch = epoch;
                     }
                     self.is = 0;
                     self.ghc = GHC_AHCI_ENABLE;
@@ -1160,6 +1416,108 @@ mod tests {
         assert_eq!(bus.read8(0x20058), 0xA1, "a Set Device Bits FIS");
         assert_eq!(bus.read32(0x2005C), (1 << 3) | (1 << 5), "naming both tags");
         assert_eq!(c.mmio_read(port0(P_IS), 4) as u32, INT_SET_DEVICE_BITS, "one cause, not a register FIS");
+    }
+
+    /// A disk that does nothing until it is told to, as one with a head to
+    /// move does nothing for ten milliseconds.
+    struct Slow(MemoryDisk, std::sync::mpsc::Receiver<()>);
+
+    impl Disk for Slow {
+        fn sectors(&self) -> u64 {
+            self.0.sectors()
+        }
+        fn read(&mut self, lba: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            let _ = self.1.recv();
+            self.0.read(lba, buf)
+        }
+        fn write(&mut self, lba: u64, data: &[u8]) -> std::io::Result<()> {
+            self.0.write(lba, data)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// With somebody to call when it has finished, the disk works while the
+    /// machine runs: the command stays issued and says nothing until the
+    /// disk is done, and then finishes as it always did. And a port stopped
+    /// in the meantime hears nothing of what was issued before the stop.
+    #[test]
+    fn a_slow_disk_does_not_hold_the_machine() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut bus = PhysBus::new(1 << 20);
+        let (go, gate) = std::sync::mpsc::channel();
+        let mut disk = MemoryDisk::new(2048);
+        disk.write(40, &[0x5A; 512]).unwrap();
+        let mut c = Ahci::new(0, vec![Some(Box::new(Slow(disk, gate)))]);
+        let called = std::sync::Arc::new(AtomicUsize::new(0));
+        let n = called.clone();
+        c.set_notify(Box::new(move || {
+            n.fetch_add(1, Ordering::SeqCst);
+        }));
+        let finished = |want| {
+            while called.load(Ordering::SeqCst) < want {
+                std::thread::yield_now();
+            }
+        };
+
+        c.mmio_write(REG_GHC, 4, u64::from(GHC_AHCI_ENABLE | GHC_INTERRUPT_ENABLE));
+        c.mmio_write(port0(P_CLB), 4, 0x10000);
+        c.mmio_write(port0(P_FB), 4, 0x20000);
+        c.mmio_write(port0(P_IE), 4, u64::from(INT_SET_DEVICE_BITS));
+        let start = u64::from(CMD_START | CMD_FIS_RECEIVE_ENABLE);
+        c.mmio_write(port0(P_CMD), 4, start);
+        // Slot 5 reads sector 40 to 0x60000, queued.
+        let (slot, table) = (5u64, 0x31000u64);
+        bus.write32(0x10000 + slot * 32, 1 << 16);
+        bus.write32(0x10008 + slot * 32, table as u32);
+        bus.write8(table, 0x27);
+        bus.write8(table + 1, 0x80);
+        bus.write8(table + 2, ATA_READ_FPDMA_QUEUED);
+        bus.write8(table + 3, 1);
+        bus.write8(table + 4, 40);
+        bus.write8(table + 12, (slot as u8) << 3);
+        bus.write32(table + 0x80, 0x60000);
+        bus.write32(table + 0x8C, 511);
+
+        c.mmio_write(port0(P_SACT), 4, 1 << 5);
+        c.mmio_write(port0(P_CI), 4, 1 << 5);
+        c.service(&mut bus);
+        assert_eq!(c.mmio_read(port0(P_CI), 4), 1 << 5, "still issued: the disk has it");
+        assert_eq!(c.mmio_read(port0(P_IS), 4), 0, "and nothing has happened yet");
+        assert!(!c.wants_service(), "nor is there anything to do meanwhile");
+        // A second doorbell while it is out must not start it again.
+        c.mmio_write(port0(P_CI), 4, 1 << 5);
+        c.service(&mut bus);
+        assert_eq!(c.mmio_read(port0(P_IS), 4), 0);
+
+        go.send(()).unwrap();
+        finished(1);
+        assert!(c.wants_service(), "the disk has finished, and said so");
+        c.service(&mut bus);
+        let mut back = [0u8; 512];
+        bus.read_bytes(0x60000, &mut back);
+        assert_eq!(back, [0x5A; 512]);
+        assert_eq!(c.mmio_read(port0(P_CI), 4), 0);
+        assert_eq!(c.mmio_read(port0(P_SACT), 4), 0);
+        assert_eq!(bus.read32(0x2005C), 1 << 5, "the tag, in a Set Device Bits FIS");
+        assert_eq!(c.mmio_read(port0(P_IS), 4) as u32, INT_SET_DEVICE_BITS);
+
+        // Again, and this time the port is stopped while the disk works.
+        c.mmio_write(port0(P_IS), 4, u64::from(INT_SET_DEVICE_BITS));
+        bus.write_bytes(0x60000, &[0; 512]);
+        c.mmio_write(port0(P_SACT), 4, 1 << 5);
+        c.mmio_write(port0(P_CI), 4, 1 << 5);
+        c.service(&mut bus);
+        c.mmio_write(port0(P_CMD), 4, 0);
+        c.mmio_write(port0(P_CMD), 4, start);
+        go.send(()).unwrap();
+        finished(2);
+        c.service(&mut bus);
+        assert_eq!(c.mmio_read(port0(P_IS), 4), 0, "nothing is said of a command the stop forgot");
+        bus.read_bytes(0x60000, &mut back);
+        assert_eq!(back, [0; 512], "and nothing written into the guest for it");
+        assert!(!c.wants_service());
     }
 
     fn issue(bus: &mut PhysBus, c: &mut Ahci, command: u8, lba: u64, count: u16, buf: u64, len: u32) {

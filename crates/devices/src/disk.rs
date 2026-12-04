@@ -33,7 +33,10 @@ pub const SECTOR: u64 = 512;
 ///
 /// The unit is the sector, because that is the unit the controller above
 /// speaks in and the one the guest's own requests arrive in.
-pub trait Disk {
+///
+/// `Send`, because the SATA controller does its reading and writing on a
+/// thread of the disk's own: see `ahci::DiskWorker`.
+pub trait Disk: Send {
     /// How many sectors the guest sees.
     fn sectors(&self) -> u64;
 

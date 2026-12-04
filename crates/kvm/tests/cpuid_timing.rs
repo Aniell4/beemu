@@ -120,8 +120,26 @@ fn run(code: &[u8]) -> Option<u64> {
     Some(u64::from(lo) | (u64::from(hi) << 32))
 }
 
+/// Whether the host's KVM module is compensating at all.
+///
+/// It is a switch on the module, for every guest on the host at once, and it
+/// is off whenever a guest that runs a hypervisor of its own is up: there the
+/// compensation over-corrects, and that guest's clock ran at more than twice
+/// the wall's. So the test does not turn it on — that would be done to
+/// whatever machine is running beside it — and with it off there is nothing
+/// here to test. It failed instead, every time a Windows guest was up, which
+/// taught nothing and hid whatever failed after it.
+fn compensating() -> bool {
+    std::fs::read_to_string("/sys/module/kvm_intel/parameters/lab_cpuid_compensate")
+        .is_ok_and(|v| v.trim() == "Y")
+}
+
 #[test]
 fn cpuid_is_not_paid_for_out_of_the_guest_clock() {
+    if !compensating() {
+        eprintln!("skipping: the host's KVM is not compensating CPUID (lab_cpuid_compensate)");
+        return;
+    }
     let Some(a) = run(&sequence(true)) else { return };
     let Some(b) = run(&sequence(false)) else { return };
     let ratio = a as f64 / b.max(1) as f64;

@@ -24,6 +24,36 @@ pub fn set_audible(on: bool) {
     AUDIBLE.store(on, Ordering::Release);
 }
 
+/// Whether the guest has a stream playing.
+static PLAYING: AtomicBool = AtomicBool::new(false);
+
+/// How often the machine is brought round to move samples while a stream
+/// plays.
+const TICK: std::time::Duration = std::time::Duration::from_millis(4);
+
+/// Bring the machine round every few milliseconds for as long as a stream
+/// plays.
+///
+/// The card moves samples when the machine's loop services it, and the loop
+/// comes round when the guest does something that needs it — or, with the
+/// guest idle, ten times a second. So a tenth of a second of sound arrived
+/// at once, then nothing for a tenth of a second: the host's device ran dry
+/// between deliveries and the guest was told its buffers had finished late
+/// and in clumps. It played, and it crackled. A sound card has a clock of
+/// its own; this is it.
+pub fn keep_time(machine: beemu_kvm::VcpuWaker) {
+    let _ = std::thread::Builder::new().name("audio-clock".into()).spawn(move || loop {
+        if PLAYING.load(Ordering::Acquire) {
+            machine.wake();
+            std::thread::sleep(TICK);
+        } else {
+            // Nothing playing: only how soon a new stream gets its first
+            // tick, and its start has brought the machine round already.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    });
+}
+
 /// The host's speakers, as the sound card sees them.
 #[derive(Default)]
 pub struct HostSink {
@@ -51,6 +81,7 @@ impl AudioSink for HostSink {
         // decided as the samples arrive, and may change while it plays.
         self.stream = Some((rate_hz, channels));
         self.playing = false;
+        PLAYING.store(true, Ordering::Release);
     }
 
     fn play(&mut self, pcm: &[u8]) {
@@ -73,6 +104,7 @@ impl AudioSink for HostSink {
     }
 
     fn stop(&mut self) {
+        PLAYING.store(false, Ordering::Release);
         self.audio.stop();
         self.stream = None;
         self.playing = false;
