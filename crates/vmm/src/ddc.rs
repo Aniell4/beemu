@@ -43,6 +43,14 @@ pub struct Ddc {
     sending: u8,
     /// How many bytes the source has read, for whoever is watching.
     pub bytes_read: u64,
+    /// Every address the source has called, with how often it was answered
+    /// and how often not: `[address] = (answered, unanswered)`. A source
+    /// that keeps calling an address nothing answers at is waiting for a
+    /// part of a monitor this is not being.
+    pub called: [(u32, u32); 128],
+    /// What the source last wrote to the status and control registers, by
+    /// register, in the order written: a short history for the curious.
+    pub scdc_writes: Vec<(u8, u8)>,
 }
 
 /// What the next byte on the wire is.
@@ -90,6 +98,8 @@ impl Ddc {
             first_written: false,
             sending: 0xFF,
             bytes_read: 0,
+            called: [(0, 0); 128],
+            scdc_writes: Vec::new(),
         }
     }
 
@@ -210,7 +220,14 @@ impl Ddc {
         self.device = device;
         self.reading = reading;
         self.first_written = false;
-        matches!(device, EDID | SEGMENT | SCDC)
+        let here = matches!(device, EDID | SEGMENT | SCDC);
+        let count = &mut self.called[usize::from(device & 0x7F)];
+        if here {
+            count.0 = count.0.saturating_add(1);
+        } else {
+            count.1 = count.1.saturating_add(1);
+        }
+        here
     }
 
     /// A data byte has arrived for the device addressed.
@@ -221,6 +238,9 @@ impl Ddc {
             SEGMENT => self.segment = byte,
             SCDC if !self.first_written => self.scdc_at = byte,
             SCDC => {
+                if self.scdc_writes.len() < 64 {
+                    self.scdc_writes.push((self.scdc_at, byte));
+                }
                 self.scdc[usize::from(self.scdc_at)] = byte;
                 // Scrambling asked for is scrambling reported: the source
                 // reads this back before it trusts the link.

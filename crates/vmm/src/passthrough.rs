@@ -144,6 +144,8 @@ pub struct Passthrough {
     /// brings a display up on that port is what is being found out.
     monitor: Option<std::cell::RefCell<(u64, u32, crate::ddc::Ddc)>>,
     watch_seen: std::cell::RefCell<std::collections::HashSet<(u64, bool, u64, u8)>>,
+    /// Accesses to trapped pages since the last summary, by register.
+    tallied: std::cell::RefCell<(std::time::Instant, std::collections::HashMap<u64, u32>)>,
 }
 
 impl Passthrough {
@@ -202,6 +204,7 @@ impl Passthrough {
                 .map(|v| v.split(',').filter_map(|l| l.trim().parse().ok()).collect())
                 .unwrap_or_default(),
             watch_seen: Default::default(),
+            tallied: std::cell::RefCell::new((std::time::Instant::now(), Default::default())),
             monitor: None,
         };
         // The pretended monitor: on the port whose wires are worked through
@@ -340,8 +343,48 @@ impl Passthrough {
         self.watched.contains(&(off & !0xFFF)).then_some(off)
     }
 
+    /// Count an access to a trapped page, and every five seconds say which
+    /// registers were busiest and what the driver has been asking the
+    /// pretended monitor. The first-time log says what a driver does; this
+    /// says what it keeps doing, which is where a driver that is waiting
+    /// for something shows itself.
+    fn tally(&self, off: u64) {
+        let mut t = self.tallied.borrow_mut();
+        *t.1.entry(off).or_insert(0) += 1;
+        if t.0.elapsed().as_secs() < 5 {
+            return;
+        }
+        let secs = t.0.elapsed().as_secs_f64();
+        let mut busiest: Vec<(u64, u32)> = t.1.drain().collect();
+        busiest.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        let total: u32 = busiest.iter().map(|b| b.1).sum();
+        let top: Vec<String> =
+            busiest.iter().take(8).map(|(o, n)| format!("{o:#x}:{:.0}/s", f64::from(*n) / secs)).collect();
+        eprintln!("beemu: nv traps {:.0}/s; busiest {}", f64::from(total) / secs, top.join(" "));
+        if let Some(m) = &self.monitor {
+            if let Ok(m) = m.try_borrow() {
+                let called: Vec<String> = m
+                    .2
+                    .called
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.0 + c.1 > 0)
+                    .map(|(a, c)| format!("{a:#04x}: {} answered, {} not", c.0, c.1))
+                    .collect();
+                eprintln!(
+                    "beemu: nv monitor: called {}; {} bytes read; status registers written {:02x?}",
+                    called.join("; "),
+                    m.2.bytes_read,
+                    m.2.scdc_writes
+                );
+            }
+        }
+        t.0 = std::time::Instant::now();
+    }
+
     /// Note an access to a watched page, the first time it is seen.
     fn watch(&self, off: u64, write: bool, val: u64, len: u8) {
+        self.tally(off);
         let mut seen = self.watch_seen.borrow_mut();
         if seen.len() < 20_000 && seen.insert((off, write, val, len)) {
             eprintln!(
@@ -554,6 +597,7 @@ impl Mmio for Traps {
             let mut m = m.borrow_mut();
             if off == m.0 {
                 let before = m.2.bytes_read;
+                drop(p.tallied.try_borrow_mut().map(|mut t| *t.1.entry(off).or_insert(0) += 1));
                 m.1 = val as u32;
                 m.2.drive(val & 1 != 0, val & 2 != 0);
                 // Each sixteen bytes the driver takes of the EDID, said
