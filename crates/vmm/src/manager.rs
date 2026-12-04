@@ -122,6 +122,9 @@ pub fn render(c: &MachineConfig) -> String {
     if let Some(d) = &c.passthrough {
         s.push_str(&format!("passthrough = {d}\n"));
     }
+    if let Some(m) = &c.monitor {
+        s.push_str(&format!("monitor = {}\n", m.display()));
+    }
     if let Some(b) = &c.boot_image {
         s.push_str(&format!("boot = {}\n", b.display()));
     }
@@ -202,6 +205,7 @@ pub fn parse(text: &str) -> MachineConfig {
             "secure_boot" => c.secure_boot = matches!(value, "yes" | "true" | "1" | "on"),
             "resolution" => c.resolution = crate::config::parse_resolution(value),
             "passthrough" => c.passthrough = Some(value.to_string()).filter(|v| v != "none"),
+            "monitor" => c.monitor = Some(value).filter(|v| *v != "none").map(PathBuf::from),
             "boot" => c.boot_image = Some(PathBuf::from(value)),
             "disk" => c.disks.push(parse_disk_line(value)),
             "network" => {
@@ -283,6 +287,10 @@ pub fn launch_command(exe: &Path, c: &MachineConfig) -> Vec<String> {
     v.push(resolution_text(c.resolution));
     v.push("--passthrough".into());
     v.push(c.passthrough.clone().unwrap_or_else(|| "none".into()));
+    // Said even when there is none: the dashboard's own environment may
+    // name one, and a machine without must not inherit it.
+    v.push("--monitor".into());
+    v.push(c.monitor.as_ref().map_or_else(|| "none".into(), |m| m.display().to_string()));
     for d in &c.disks {
         v.push(
             match d.bus {
@@ -542,6 +550,7 @@ mod tests {
             secure_boot: true,
             resolution: Some((1600, 900)),
             passthrough: Some("0000:01:00.0".into()),
+            monitor: Some("/edid/hdmi 240.bin".into()),
             boot_image: Some("/iso/win.iso".into()),
             ..MachineConfig::default()
         };
@@ -635,6 +644,7 @@ mod tests {
         assert!(rebuilt.secure_boot);
         assert_eq!(rebuilt.resolution, Some((1600, 900)));
         assert_eq!(rebuilt.passthrough.as_deref(), Some("0000:01:00.0"));
+        assert_eq!(rebuilt.monitor.as_deref(), Some(std::path::Path::new("/edid/hdmi 240.bin")));
         assert_eq!(rest, vec!["/iso/win.iso"], "the boot image is positional");
     }
 

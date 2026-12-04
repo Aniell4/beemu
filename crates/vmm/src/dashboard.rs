@@ -424,7 +424,8 @@ fn config_json(c: &MachineConfig) -> String {
         })
         .collect();
     format!(
-        "{{\"passthrough\":{},\"name\":{},\"resolution\":{},\"engine\":{},\"memory_mib\":{},\"cpus\":{},\"firmware\":{},\"tpm\":{},\"secure_boot\":{},\"boot\":{},\"boot_exists\":{},\"disks\":[{}],\"network\":{},\"display\":{}}}",
+        "{{\"monitor\":{},\"passthrough\":{},\"name\":{},\"resolution\":{},\"engine\":{},\"memory_mib\":{},\"cpus\":{},\"firmware\":{},\"tpm\":{},\"secure_boot\":{},\"boot\":{},\"boot_exists\":{},\"disks\":[{}],\"network\":{},\"display\":{}}}",
+        c.monitor.is_some(),
         c.passthrough.as_ref().map_or("null".into(), |d| js(d)),
         js(&c.name),
         js(&manager::resolution_text(c.resolution)),

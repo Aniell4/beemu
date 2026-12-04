@@ -90,6 +90,11 @@ pub struct MachineConfig {
     /// A host PCI device handed to the guest whole (`0000:01:00.0`): the
     /// graphics card, on a host booted to give it up.
     pub passthrough: Option<String>,
+    /// A monitor for the passed-through card to find on its HDMI port: the
+    /// file holding its EDID. For a card with nothing plugged in, or whose
+    /// ports are dead — without one its driver lights no display, and the
+    /// guest falls back to the firmware's 60 Hz picture.
+    pub monitor: Option<PathBuf>,
     /// What to boot: an optical image, or nothing.
     pub boot_image: Option<PathBuf>,
     pub disks: Vec<DiskSpec>,
@@ -118,6 +123,7 @@ impl Default for MachineConfig {
             vbs: false,
             resolution: None,
             passthrough: None,
+            monitor: None,
             boot_image: None,
             disks: Vec::new(),
             network: Some("beemu0".into()),
@@ -166,6 +172,7 @@ impl MachineConfig {
         c.vbs = var("BEEMU_VBS").is_some_and(|v| v == "on" || v == "1");
         c.resolution = var("BEEMU_RESOLUTION").and_then(|v| parse_resolution(&v));
         c.passthrough = var("BEEMU_PASSTHROUGH").filter(|v| !v.is_empty());
+        c.monitor = var("BEEMU_NVEDID").filter(|v| !v.is_empty()).map(PathBuf::from);
         if var("BEEMU_NETWORK").is_some_and(|v| v == "none") {
             c.network = None;
         }
@@ -229,6 +236,8 @@ impl MachineConfig {
                 "--resolution" => self.resolution = it.next().and_then(|v| parse_resolution(&v)),
                 // A PCI address, or `none`.
                 "--passthrough" => self.passthrough = it.next().filter(|v| v != "none"),
+                // An EDID file, or `none`.
+                "--monitor" => self.monitor = it.next().filter(|v| v != "none").map(PathBuf::from),
                 "--no-network" => self.network = None,
                 "--network" => self.network = it.next(),
                 // `--disk path[:size][:bus]`, so a whole disk is one argument
@@ -326,6 +335,10 @@ impl MachineConfig {
         match &self.passthrough {
             Some(d) => put("BEEMU_PASSTHROUGH", d),
             None => std::env::remove_var("BEEMU_PASSTHROUGH"),
+        }
+        match &self.monitor {
+            Some(m) => put("BEEMU_NVEDID", m.display().to_string()),
+            None => std::env::remove_var("BEEMU_NVEDID"),
         }
         flag("BEEMU_HEADLESS", !self.display);
         match &self.network {

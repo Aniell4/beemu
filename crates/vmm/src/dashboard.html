@@ -399,7 +399,7 @@ const devices = m => {
   d.push(["display", "Display", `${c.resolution === "host" ? `${esc(data.host.monitor || "1024x768")} (this computer's monitor)` : esc(c.resolution)} · ${c.display ? "own window" : "dashboard console"}`]);
   if (c.passthrough) {
     const g = (data.host.gpus || []).find(x => x.address === c.passthrough);
-    d.push(["chip", "Graphics Card", `${esc(gpuName(g, c.passthrough))} · passed through${g && g.driver !== "vfio-pci" ? ` · <span class="muted">not on this boot: this computer is using it (${esc(g.driver || "no driver")})</span>` : ""}`]);
+    d.push(["chip", "Graphics Card", `${esc(gpuName(g, c.passthrough))} · passed through${c.monitor ? " · with a monitor of its own" : ""}${g && g.driver !== "vfio-pci" ? ` · <span class="muted">not on this boot: this computer is using it (${esc(g.driver || "no driver")})</span>` : ""}`]);
   }
   d.push(["tpm", "Trusted Platform Module", c.tpm ? "TPM 2.0 (CRB)" : `<span class="muted">Not present</span>`]);
   d.push(["fw", "Firmware", c.firmware === "uefi" ? `beemu UEFI · Secure Boot ${c.secure_boot ? "on" : "off"}` : "beemu BIOS"]);
