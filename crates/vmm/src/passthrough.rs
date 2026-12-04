@@ -48,6 +48,9 @@ const MSI_GSI: u32 = 24;
 const NVIDIA: u16 = 0x10DE;
 const NV_MIRROR: u64 = 0x88000;
 const NV_MIRROR_LEN: u64 = 0x1000;
+/// The first of an NVIDIA card's thirty-two GPIO line registers in BAR0,
+/// four bytes a line.
+const NV_GPIO: u64 = 0xD610;
 
 /// A bridge window: first and last byte.
 pub type Window = (u32, u32);
@@ -116,6 +119,18 @@ pub struct Passthrough {
     pub intx: Option<(OwnedFd, OwnedFd)>,
     msi_fd: Option<OwnedFd>,
     pub line: u8,
+    /// Pages of BAR0 trapped so that what the driver does to them can be
+    /// seen: `BEEMU_NVWATCH`, a list of page offsets in hexadecimal. Each
+    /// access still reaches the card; each distinct one is logged once.
+    ///
+    /// A card's registers are mapped straight into the guest, which is the
+    /// point of passing it through and also means nothing here ever sees
+    /// the driver use them. Working out how a closed driver decides that a
+    /// monitor is plugged in starts with watching it look.
+    watched: Vec<u64>,
+    /// GPIO lines whose sensed level is turned over: `BEEMU_NVHPD`.
+    flipped: Vec<u8>,
+    watch_seen: std::cell::RefCell<std::collections::HashSet<(u64, bool, u64, u8)>>,
 }
 
 impl Passthrough {
@@ -157,6 +172,23 @@ impl Passthrough {
             intx: None,
             msi_fd: None,
             line,
+            watched: std::env::var("BEEMU_NVWATCH")
+                .map(|v| {
+                    let mut pages: Vec<u64> = v
+                        .split(',')
+                        .filter_map(|p| u64::from_str_radix(p.trim(), 16).ok())
+                        .map(|p| p & !0xFFF)
+                        .filter(|&p| p != NV_MIRROR)
+                        .collect();
+                    pages.sort_unstable();
+                    pages.dedup();
+                    pages
+                })
+                .unwrap_or_default(),
+            flipped: std::env::var("BEEMU_NVHPD")
+                .map(|v| v.split(',').filter_map(|l| l.trim().parse().ok()).collect())
+                .unwrap_or_default(),
+            watch_seen: Default::default(),
         };
         // Program the BARs where they were placed, as firmware would.
         for b in p.bars.clone() {
@@ -172,6 +204,15 @@ impl Passthrough {
             let at = end.div_ceil(r.size) * r.size;
             p.rom = Some((at, r.size));
             p.config_write(0x30, at as u32);
+            // `BEEMU_ROMDUMP`: the card's ROM to a file. Its tables say
+            // which pins and buses each of the card's connectors uses.
+            if let Ok(path) = std::env::var("BEEMU_ROMDUMP") {
+                let mut rom = vec![0u8; r.size as usize];
+                match p.dev.read(REGION_ROM, 0, &mut rom).and_then(|()| std::fs::write(&path, &rom)) {
+                    Ok(()) => eprintln!("beemu: passthrough ROM, {} bytes, written to {path}", rom.len()),
+                    Err(e) => eprintln!("beemu: passthrough ROM not written to {path}: {e}"),
+                }
+            }
         }
         p.config_write(0x3C, (p.config_read(0x3C) & !0xFF) | u32::from(line));
         p.msi_cap = p.find_capability(0x05);
@@ -226,9 +267,32 @@ impl Passthrough {
             if self.vendor == NVIDIA && b0.size > NV_MIRROR + NV_MIRROR_LEN {
                 t.push((b0.at + NV_MIRROR, NV_MIRROR_LEN));
             }
+            t.extend(self.watched.iter().filter(|&&p| p + 0x1000 <= b0.size).map(|&p| (b0.at + p, 0x1000)));
         }
+        // In order of address: `start` maps what lies between them, walking
+        // up the BAR.
+        t.sort_unstable();
         t.extend(self.rom);
         t
+    }
+
+    /// If `at` is in a watched page of BAR0, its offset in the BAR.
+    fn watched_at(&self, at: u64) -> Option<u64> {
+        let b0 = self.bars.iter().find(|b| b.index == 0 && !b.io)?;
+        let off = at.checked_sub(b0.at)?;
+        self.watched.contains(&(off & !0xFFF)).then_some(off)
+    }
+
+    /// Note an access to a watched page, the first time it is seen.
+    fn watch(&self, off: u64, write: bool, val: u64, len: u8) {
+        let mut seen = self.watch_seen.borrow_mut();
+        if seen.len() < 20_000 && seen.insert((off, write, val, len)) {
+            eprintln!(
+                "beemu: nv {} {off:#08x} {} {val:#x} ({len})",
+                if write { "write" } else { "read " },
+                if write { "<-" } else { "->" },
+            );
+        }
     }
 
     /// Map the card's memory BARs, all but the trapped pages, and wire its
@@ -391,6 +455,23 @@ impl Mmio for Traps {
                 return u64::from_le_bytes(b);
             }
         }
+        // A watched page: the card answers, and the answer is noted.
+        if let Some(off) = p.watched_at(at) {
+            let mut b = [0u8; 8];
+            let _ = p.dev.read(REGION_BAR0, off, &mut b[..usize::from(len)]);
+            let mut val = u64::from_le_bytes(b);
+            // An experiment (`BEEMU_NVHPD`, GPIO line numbers): turn over
+            // what a line senses. A connector's hot-plug pin is one of
+            // these lines, and its level is bit 14 of the line's register.
+            if off & 3 == 0 && (NV_GPIO..NV_GPIO + 32 * 4).contains(&off) {
+                let line = ((off - NV_GPIO) / 4) as u8;
+                if p.flipped.contains(&line) {
+                    val ^= 0x4000;
+                }
+            }
+            p.watch(off, false, val, len);
+            return val;
+        }
         // The mirror: its offset is the configuration offset.
         u64::from(p.cfg_read((at & (NV_MIRROR_LEN - 1)) & 0xFFF, usize::from(len.min(4))))
     }
@@ -400,6 +481,11 @@ impl Mmio for Traps {
         let at = self.1 + offset;
         if p.rom.is_some_and(|(rom, size)| (rom..rom + size).contains(&at)) {
             return; // a ROM
+        }
+        if let Some(off) = p.watched_at(at) {
+            p.watch(off, true, val, len);
+            let _ = p.dev.write(REGION_BAR0, off, &val.to_le_bytes()[..usize::from(len)]);
+            return;
         }
         p.cfg_write(at & (NV_MIRROR_LEN - 1), usize::from(len.min(4)), val as u32);
     }
