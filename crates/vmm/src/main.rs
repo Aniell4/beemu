@@ -1751,6 +1751,14 @@ fn main() {
     } else {
         1
     };
+    // Each on a host processor of its own (`BEEMU_PIN`), planned here
+    // because no thread has been made yet: see `plan_pinning`.
+    if kvm_requested && env::var_os("BEEMU_PIN").is_some() {
+        match beemu_kvm::plan_pinning(cpus) {
+            Ok(said) => println!("beemu: {said}"),
+            Err(why) => eprintln!("beemu: processors not pinned: {why}"),
+        }
+    }
     let guest_mem = if kvm_requested {
         match beemu_kvm::GuestMemory::new(ram_size) {
             Ok(m) => Some(m),
@@ -4177,6 +4185,11 @@ fn run_on_hardware(
     const KEYS_IDLE_ROUNDS: u32 = 30;
     const KEYS_MAX: u32 = 3;
     let mut sci_asserted = false;
+
+    // The first processor runs on this thread, and goes to its own host
+    // processor only now: every thread this one made above was to stay on
+    // the cores left over, and a thread stays where its maker was.
+    beemu_kvm::pin_processor(0);
 
     'run: loop {
         if dbg && rounds.is_multiple_of(16) {

@@ -128,6 +128,9 @@ pub fn render(c: &MachineConfig) -> String {
     if c.card_screen {
         s.push_str("card_screen = yes\n");
     }
+    if c.pin_cpus {
+        s.push_str("pin_cpus = yes\n");
+    }
     if let Some(b) = &c.boot_image {
         s.push_str(&format!("boot = {}\n", b.display()));
     }
@@ -210,6 +213,7 @@ pub fn parse(text: &str) -> MachineConfig {
             "passthrough" => c.passthrough = Some(value.to_string()).filter(|v| v != "none"),
             "monitor" => c.monitor = Some(value).filter(|v| *v != "none").map(PathBuf::from),
             "card_screen" => c.card_screen = matches!(value, "yes" | "true" | "1" | "on"),
+            "pin_cpus" => c.pin_cpus = matches!(value, "yes" | "true" | "1" | "on"),
             "boot" => c.boot_image = Some(PathBuf::from(value)),
             "disk" => c.disks.push(parse_disk_line(value)),
             "network" => {
@@ -297,6 +301,8 @@ pub fn launch_command(exe: &Path, c: &MachineConfig) -> Vec<String> {
     v.push(c.monitor.as_ref().map_or_else(|| "none".into(), |m| m.display().to_string()));
     v.push("--card-screen".into());
     v.push(if c.card_screen { "on" } else { "off" }.into());
+    v.push("--pin-cpus".into());
+    v.push(if c.pin_cpus { "on" } else { "off" }.into());
     for d in &c.disks {
         v.push(
             match d.bus {
@@ -558,6 +564,7 @@ mod tests {
             passthrough: Some("0000:01:00.0".into()),
             monitor: Some("/edid/hdmi 240.bin".into()),
             card_screen: true,
+            pin_cpus: true,
             boot_image: Some("/iso/win.iso".into()),
             ..MachineConfig::default()
         };
@@ -653,6 +660,7 @@ mod tests {
         assert_eq!(rebuilt.passthrough.as_deref(), Some("0000:01:00.0"));
         assert_eq!(rebuilt.monitor.as_deref(), Some(std::path::Path::new("/edid/hdmi 240.bin")));
         assert!(rebuilt.card_screen);
+        assert!(rebuilt.pin_cpus);
         assert_eq!(rest, vec!["/iso/win.iso"], "the boot image is positional");
     }
 

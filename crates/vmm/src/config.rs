@@ -100,6 +100,12 @@ pub struct MachineConfig {
     /// the card's own resolution and rate, and the screens nothing in the
     /// guest may capture.
     pub card_screen: bool,
+    /// Give each guest processor a host processor of its own, in pairs
+    /// that share a core as the guest is told they do. Where the guest has
+    /// fewer cores than the host, the rest of the machine's threads are
+    /// kept to the cores left over; a guest with all of them — as many as
+    /// the processor it reports has — leaves none.
+    pub pin_cpus: bool,
     /// What to boot: an optical image, or nothing.
     pub boot_image: Option<PathBuf>,
     pub disks: Vec<DiskSpec>,
@@ -130,6 +136,7 @@ impl Default for MachineConfig {
             passthrough: None,
             monitor: None,
             card_screen: false,
+            pin_cpus: false,
             boot_image: None,
             disks: Vec::new(),
             network: Some("beemu0".into()),
@@ -180,6 +187,7 @@ impl MachineConfig {
         c.passthrough = var("BEEMU_PASSTHROUGH").filter(|v| !v.is_empty());
         c.monitor = var("BEEMU_NVEDID").filter(|v| !v.is_empty()).map(PathBuf::from);
         c.card_screen = var("BEEMU_NVSCAN").is_some();
+        c.pin_cpus = var("BEEMU_PIN").is_some();
         if var("BEEMU_NETWORK").is_some_and(|v| v == "none") {
             c.network = None;
         }
@@ -246,6 +254,7 @@ impl MachineConfig {
                 // An EDID file, or `none`.
                 "--monitor" => self.monitor = it.next().filter(|v| v != "none").map(PathBuf::from),
                 "--card-screen" => self.card_screen = it.next().as_deref() == Some("on"),
+                "--pin-cpus" => self.pin_cpus = it.next().as_deref() == Some("on"),
                 "--no-network" => self.network = None,
                 "--network" => self.network = it.next(),
                 // `--disk path[:size][:bus]`, so a whole disk is one argument
@@ -349,6 +358,7 @@ impl MachineConfig {
             None => std::env::remove_var("BEEMU_NVEDID"),
         }
         flag("BEEMU_NVSCAN", self.card_screen);
+        flag("BEEMU_PIN", self.pin_cpus);
         flag("BEEMU_HEADLESS", !self.display);
         match &self.network {
             None => put("BEEMU_NETWORK", "none"),

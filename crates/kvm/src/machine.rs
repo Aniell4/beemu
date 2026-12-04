@@ -621,6 +621,7 @@ pub mod processors {
                 // instead, it would interrupt a processor that has nothing to
                 // come back for, and the machine's devices would miss a tick.
                 block_on_this_thread(&[libc::SIGALRM, crate::WAKE_SIGNAL]);
+                crate::pin_processor(cpu);
                 let (answers_to, answers) = mpsc::channel();
                 let stop = |why: String, reset: bool| {
                     let _ = machine_inbox.send(Message::Stopped { cpu, why, reset });

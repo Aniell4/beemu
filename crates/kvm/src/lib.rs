@@ -1410,6 +1410,85 @@ pub fn set_process_name(name: &str) {
     }
 }
 
+/// Which host processor each of the guest's runs on, when they are pinned.
+static PINS: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+
+fn stay_on(cpus: &[usize]) {
+    // SAFETY: a set built here and passed with its own size, for the
+    // calling thread.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        for &c in cpus {
+            libc::CPU_SET(c, &mut set);
+        }
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    }
+}
+
+/// Give each of `cpus` guest processors a host processor of its own, and
+/// keep everything else this process runs off those. Says what it did, or
+/// why it could not.
+///
+/// The guest is told its processors come in pairs sharing a core, and is
+/// given pairs that really do: it schedules on that belief. Left to the
+/// host, a guest processor moved between host ones several thousand times a
+/// second, shared a core with whatever the host put beside it, and was
+/// taken off altogether whenever a browser on the host wanted its turn —
+/// and a game in the guest showed each of those as a frame come late.
+///
+/// The host's first cores are the ones left over, for the host and for
+/// this process's own threads (the window, the disks, the sound): they are
+/// where the host's interrupts go by default.
+///
+/// To be called on the first thread, before any other is made: threads
+/// take the set of the thread that makes them, which from here on is the
+/// left-over cores. Each guest processor's thread then calls
+/// [`pin_processor`].
+pub fn plan_pinning(cpus: u32) -> Result<String, String> {
+    let host = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut cores: Vec<Vec<usize>> = Vec::new();
+    for c in 0..host {
+        let list = std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list"))
+            .map_err(|e| format!("cannot read the host's processor layout ({e})"))?;
+        let mut pair: Vec<usize> = list.trim().split([',', '-']).filter_map(|v| v.parse().ok()).collect();
+        pair.sort_unstable();
+        if !cores.contains(&pair) {
+            cores.push(pair);
+        }
+    }
+    cores.sort();
+    let wanted = cpus as usize;
+    if cores.iter().any(|c| c.len() != 2) || wanted % 2 != 0 {
+        return Err("processors are pinned in pairs sharing a core, which needs an even count and a host with two threads a core".into());
+    }
+    let spare = cores
+        .len()
+        .checked_sub(wanted / 2)
+        .ok_or_else(|| format!("{wanted} guest processors are more than the host's {} cores hold", cores.len()))?;
+    let map: Vec<usize> = cores[spare..].iter().flatten().copied().collect();
+    let rest: Vec<usize> = cores[..spare].iter().flatten().copied().collect();
+    // A guest given every core — which it must be, to have as many as the
+    // processor it is told it runs on has — leaves none over: its
+    // processors still each get their own, and the rest of this process
+    // goes wherever the host puts it.
+    let said = if rest.is_empty() {
+        format!("guest processors pinned to host {map:?}; no core is left over for anything else")
+    } else {
+        stay_on(&rest);
+        format!("guest processors pinned to host {map:?}; everything else on {rest:?}")
+    };
+    let _ = PINS.set(map);
+    Ok(said)
+}
+
+/// Put the calling thread, which runs guest processor `cpu`, on the host
+/// processor planned for it, if any were.
+pub fn pin_processor(cpu: u32) {
+    if let Some(&host) = PINS.get().and_then(|m| m.get(cpu as usize)) {
+        stay_on(&[host]);
+    }
+}
+
 /// Page-aligned guest RAM.
 ///
 /// KVM requires the host address of a memory region to be page-aligned, and
