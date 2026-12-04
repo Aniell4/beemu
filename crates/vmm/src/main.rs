@@ -2315,9 +2315,13 @@ fn main() {
         }
             .with_irq(pic.clone(), beemu_devices::hda::DEFAULT_IRQ),
     ));
+    // Always fitted; whether anything is heard follows the window (see
+    // `audio::set_audible`), which a machine started without one may be
+    // given later.
+    hda.borrow_mut()
+        .set_sink(Box::new(beemu::audio::HostSink::new()));
     if env::var("BEEMU_HEADLESS").is_err() {
-        hda.borrow_mut()
-            .set_sink(Box::new(beemu::audio::HostSink::new()));
+        beemu::audio::set_audible(true);
     }
     pci_hb
         .borrow_mut()

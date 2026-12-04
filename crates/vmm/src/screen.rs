@@ -223,6 +223,7 @@ fn run_window(
     // from the published atomics rather than shared with the machine.
     let mut vga = beemu_gpu::VgaText::new();
     let mut visible = true;
+    crate::audio::set_audible(true);
     let mut sent = false;
 
     while !screen.quit.load(Ordering::Relaxed) {
@@ -232,12 +233,17 @@ fn run_window(
             if screen.want_window.load(Ordering::Acquire) {
                 display.show();
                 visible = true;
+                crate::audio::set_audible(true);
             } else {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 continue;
             }
         }
         let frame_start = std::time::Instant::now();
+        // As often as the monitor shows a frame, and never less often than
+        // asked. A frame the guest has not changed costs a glance at it, not
+        // a drawing: see `Display::present_framebuffer`.
+        let frame_interval = display.frame_interval().min(frame_interval);
 
         // Which of the two the adapter is doing is the guest's choice, and it
         // can change between any two frames — a bootloader draws text, the
@@ -272,6 +278,7 @@ fn run_window(
                         display.hide();
                         screen.want_window.store(false, Ordering::Release);
                         visible = false;
+                        crate::audio::set_audible(false);
                     }
                     // Every other kind is input, and the devices that take it
                     // belong to the thread running the machine. Hand it over

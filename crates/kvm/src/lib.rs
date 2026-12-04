@@ -1423,12 +1423,15 @@ pub struct GuestMemory {
 
 impl GuestMemory {
     pub fn new(len: usize) -> io::Result<Self> {
+        const LARGE: usize = 2 << 20;
         let len = (len + 0xFFF) & !0xFFF;
+        // Room to start on a two-megabyte boundary; see below.
+        let span = len + LARGE;
         // SAFETY: an anonymous private mapping of our own.
         let p = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                len,
+                span,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
                 -1,
@@ -1438,8 +1441,32 @@ impl GuestMemory {
         if p == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
+        let base = p as usize;
+        let start = (base + LARGE - 1) & !(LARGE - 1);
+        // SAFETY: the two ends of the mapping made just above, outside what
+        // is kept; and then the kept part.
+        unsafe {
+            if start > base {
+                libc::munmap(p, start - base);
+            }
+            let end = start + len;
+            if base + span > end {
+                libc::munmap(end as *mut libc::c_void, base + span - end);
+            }
+            // Ask for two-megabyte pages. Hosts commonly give them only to
+            // mappings that ask, and without them every guest page is mapped
+            // singly in the processor's second set of page tables: eight
+            // gigabytes of guest memory showed not one large page behind it,
+            // and a guest that runs a hypervisor of its own walks three sets
+            // of tables for one address. The kernel maps a large page for
+            // the guest only where the guest's address and this one agree in
+            // their low twenty-one bits, which is what starting on a
+            // boundary is for: guest memory begins at zero. Advice only:
+            // refused, the machine runs as it did.
+            libc::madvise(start as *mut libc::c_void, len, libc::MADV_HUGEPAGE);
+        }
         Ok(Self {
-            ptr: p.cast(),
+            ptr: start as *mut u8,
             len,
         })
     }

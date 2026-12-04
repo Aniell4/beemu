@@ -22,8 +22,18 @@
 /// is worse than audio that skipped.
 const MAX_QUEUED_MS: u32 = 250;
 
+///
+/// # Why SDL's own interface and not the crate's
+///
+/// The Rust wrapper lets one thread initialise SDL and refuses every other:
+/// "Cannot initialize `Sdl` from more than one thread." The window is opened
+/// on a thread of its own, the sound card belongs to the thread running the
+/// machine, and whichever came second was turned away. The window always
+/// came first, so the card never had speakers — the guest played, the
+/// stream ran, and nothing was heard. SDL itself has no such rule for audio:
+/// the subsystem is counted, and a queue may be fed from any thread.
 pub struct HostAudio {
-    device: Option<sdl2::audio::AudioQueue<i16>>,
+    device: Option<sdl2::sys::SDL_AudioDeviceID>,
     /// The format currently open, so a stream that changes format reopens
     /// rather than playing on at the old rate.
     open: Option<(u32, u8)>,
@@ -48,23 +58,13 @@ impl HostAudio {
     pub fn start(&mut self, rate_hz: u32, channels: u8) {
         let channels = channels.max(1);
         if self.open == Some((rate_hz, channels)) {
-            if let Some(q) = &self.device {
-                q.clear();
-            }
+            self.stop();
             return;
         }
-        let spec = sdl2::audio::AudioSpecDesired {
-            freq: Some(rate_hz as i32),
-            channels: Some(channels),
-            samples: None,
-        };
-        match sdl2::init()
-            .and_then(|sdl| sdl.audio())
-            .and_then(|audio| audio.open_queue::<i16, _>(None, &spec))
-        {
-            Ok(q) => {
-                q.resume();
-                self.device = Some(q);
+        self.close();
+        match open_queue(rate_hz, channels) {
+            Ok(id) => {
+                self.device = Some(id);
                 self.open = Some((rate_hz, channels));
             }
             Err(e) => {
@@ -72,41 +72,83 @@ impl HostAudio {
                     self.complained = true;
                     eprintln!("beemu: no host audio ({e}); the guest's card still works");
                 }
-                self.device = None;
-                self.open = None;
             }
         }
     }
 
+    /// Give the host's device back.
+    pub fn close(&mut self) {
+        if let Some(id) = self.device.take() {
+            // SAFETY: a device this opened and has not closed.
+            unsafe { sdl2::sys::SDL_CloseAudioDevice(id) };
+        }
+        self.open = None;
+    }
+
     /// Hand over the next stretch of PCM, little-endian as the guest wrote it.
     pub fn play(&mut self, pcm: &[u8]) {
-        let (Some(q), Some((rate, channels))) = (&self.device, self.open) else {
+        let (Some(id), Some((rate, channels))) = (self.device, self.open) else {
             return;
         };
 
         let bytes_per_ms = (rate * u32::from(channels) * 2 / 1000).max(1);
-        if q.size() / bytes_per_ms > MAX_QUEUED_MS {
-            return;
+        // SAFETY: a device this opened; the bytes are read before it returns.
+        unsafe {
+            if sdl2::sys::SDL_GetQueuedAudioSize(id) / bytes_per_ms > MAX_QUEUED_MS {
+                return;
+            }
+            // The guest's bytes are already the format the device was opened
+            // with, so they go as they are. A trailing odd byte is half a
+            // sample: leaving it unsent keeps the pairing correct, and the
+            // stream is continuous so it comes back round.
+            let whole = pcm.len() & !1;
+            sdl2::sys::SDL_QueueAudio(id, pcm.as_ptr().cast(), whole as u32);
         }
-
-        // The guest's bytes are already the format SDL wants, so this is a
-        // reinterpretation rather than a conversion. A trailing odd byte is
-        // half a sample: leaving it unsent keeps the pairing correct, and the
-        // stream is continuous so it comes back round.
-        let mut samples = Vec::with_capacity(pcm.len() / 2);
-        for pair in pcm.chunks_exact(2) {
-            samples.push(i16::from_le_bytes([pair[0], pair[1]]));
-        }
-        let _ = q.queue_audio(&samples);
     }
 
     /// The stream stopped. Its tail is dropped rather than played out — it is
     /// not wanted, and leaving it queued means it arrives over whatever plays
     /// next.
     pub fn stop(&mut self) {
-        if let Some(q) = &self.device {
-            q.clear();
+        if let Some(id) = self.device {
+            // SAFETY: a device this opened.
+            unsafe { sdl2::sys::SDL_ClearQueuedAudio(id) };
         }
+    }
+}
+
+impl Drop for HostAudio {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Open the host's default output as a queue of sixteen-bit little-endian
+/// samples, playing.
+fn open_queue(rate_hz: u32, channels: u8) -> Result<sdl2::sys::SDL_AudioDeviceID, String> {
+    use sdl2::sys;
+    // SAFETY: plain calls into SDL. The subsystem is reference-counted and
+    // may be started from any thread; the specification is a plain structure
+    // that SDL copies, with no callback, which is what makes it a queue.
+    unsafe {
+        if sys::SDL_InitSubSystem(sys::SDL_INIT_AUDIO) != 0 {
+            return Err(sdl2::get_error());
+        }
+        let mut want: sys::SDL_AudioSpec = std::mem::zeroed();
+        want.freq = rate_hz as i32;
+        want.format = sys::AUDIO_S16LSB as sys::SDL_AudioFormat;
+        want.channels = channels;
+        // Ten milliseconds or so a buffer. The default is several times
+        // that, and all of it is delay between a shot and its sound.
+        want.samples = 512;
+        // No differences allowed: SDL converts if the host's device wants
+        // another rate, rather than this having to.
+        let id = sys::SDL_OpenAudioDevice(std::ptr::null(), 0, &want, std::ptr::null_mut(), 0);
+        if id == 0 {
+            return Err(sdl2::get_error());
+        }
+        sys::SDL_PauseAudioDevice(id, 0);
+        Ok(id)
     }
 }
 

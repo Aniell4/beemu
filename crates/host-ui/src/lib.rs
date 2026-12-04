@@ -112,7 +112,12 @@ pub struct Display {
     texture_creator: &'static sdl2::render::TextureCreator<sdl2::video::WindowContext>,
     /// The texture a graphics mode is drawn through, with the size it was made
     /// for. A mode change builds a new one rather than stretching the old.
-    gfx: Option<(u32, u32, sdl2::render::Texture<'static>)>,
+    /// The flag says whether it takes the guest's bytes as they are.
+    gfx: Option<(u32, u32, bool, sdl2::render::Texture<'static>)>,
+    /// A sample of the last frame uploaded, and when that was: see
+    /// [`Self::present_framebuffer`].
+    last_sig: u64,
+    last_upload: std::time::Instant,
     /// Where guest pixels are converted into what the texture wants. Reused
     /// between frames: at 1080p this is eight megabytes, and allocating it
     /// sixty times a second would cost more than the drawing.
@@ -191,7 +196,14 @@ impl Display {
         // The guest draws its own pointer, and the absolute mouse puts it
         // under the host's; showing both is two arrows, one a frame late.
         sdl.mouse().show_cursor(false);
-        let canvas = window.into_canvas().build().map_err(|e| e.to_string())?;
+        // Frames are shown on the monitor's own beat where the host can do
+        // that. Timed by sleeping instead, they drift across it: one frame
+        // shown twice and the next not at all, a few times a second.
+        let canvas = window
+            .into_canvas()
+            .present_vsync()
+            .build()
+            .map_err(|e| e.to_string())?;
 
         let font = load_cell_font(ttf)?;
 
@@ -220,6 +232,8 @@ impl Display {
             first: true,
             texture_creator,
             gfx: None,
+            last_sig: 0,
+            last_upload: std::time::Instant::now(),
             gfx_buf: Vec::new(),
             held: Vec::new(),
             buttons: 0,
@@ -231,6 +245,16 @@ impl Display {
             swallow_click: false,
             hint_until: None,
         })
+    }
+
+    /// How long one frame lasts on the monitor the window is on.
+    ///
+    /// The guest's picture was looked at sixty times a second whatever the
+    /// monitor, so a guest drawing two hundred frames showed sixty of them
+    /// on a monitor that could show them all.
+    pub fn frame_interval(&self) -> std::time::Duration {
+        let hz = self.canvas.window().display_mode().map_or(60, |m| m.refresh_rate);
+        std::time::Duration::from_micros(1_000_000 / hz.clamp(30, 500) as u64)
     }
 
     /// Whether the window has the pointer to itself, and is being given
@@ -447,12 +471,51 @@ impl Display {
             return;
         }
 
+        // Thirty-two bits a pixel is what every desktop picks, and the
+        // guest's bytes are then already a format the host draws: blue,
+        // green, red, one spare. They are uploaded as they lie in video
+        // memory. Converting each pixel first, as the other depths need,
+        // took most of a processor at sixty frames a second — a processor
+        // the guest's own were queueing for.
+        let direct = bpp == 32
+            && stride as usize >= w as usize * 4
+            && src.len() >= stride as usize * (h as usize - 1) + w as usize * 4;
+
         // A mode change gets a texture of its own size, and the window is
         // resized to match rather than scaling a smaller image up.
-        let need_new = !matches!(self.gfx, Some((tw, th, _)) if tw == w && th == h);
+        let need_new =
+            !matches!(self.gfx, Some((tw, th, td, _)) if tw == w && th == h && td == direct);
+
+        // The window asks for a frame as often as the host's monitor shows
+        // one, which may be four times as often as the guest draws one. A
+        // frame that is the last one again is not uploaded: a sparse sample
+        // of video memory says whether anything moved. A change too small
+        // for the sample to land on — a caret, a clock — waits for the
+        // sixtieth of a second below, which is how often every frame used
+        // to be drawn.
+        let sig = sample(src, w, h, stride);
+        let now = std::time::Instant::now();
+        if !need_new
+            && !std::mem::take(&mut self.first)
+            && sig == self.last_sig
+            && !self.hover
+            && self.hint_until.is_none()
+            && now.duration_since(self.last_upload) < std::time::Duration::from_millis(16)
+        {
+            return;
+        }
+        self.last_sig = sig;
+        self.last_upload = now;
+
         if need_new {
             let tex = match self.texture_creator.create_texture_streaming(
-                sdl2::pixels::PixelFormatEnum::RGB24,
+                if direct {
+                    // "RGB888" is SDL's name for a 32-bit word of spare,
+                    // red, green, blue — little-endian, the bytes above.
+                    sdl2::pixels::PixelFormatEnum::RGB888
+                } else {
+                    sdl2::pixels::PixelFormatEnum::RGB24
+                },
                 w,
                 h,
             ) {
@@ -481,28 +544,39 @@ impl Display {
                 }
                 let _ = self.canvas.window_mut().set_size(ww.max(1), wh.max(1));
             }
-            self.gfx = Some((w, h, tex));
-            self.gfx_buf = vec![0; (w as usize) * (h as usize) * BPP];
+            self.gfx = Some((w, h, direct, tex));
+            self.gfx_buf = if direct {
+                Vec::new()
+            } else {
+                vec![0; (w as usize) * (h as usize) * BPP]
+            };
             self.first = true;
         }
 
         let dst_pitch = w as usize * BPP;
         let src_pitch = stride as usize;
-        for y in 0..h as usize {
-            let at = y * src_pitch;
-            if at >= src.len() {
-                break;
+        if !direct {
+            for y in 0..h as usize {
+                let at = y * src_pitch;
+                if at >= src.len() {
+                    break;
+                }
+                let line = &src[at..src.len().min(at + src_pitch)];
+                let row = &mut self.gfx_buf[y * dst_pitch..(y + 1) * dst_pitch];
+                convert_line(line, row, bpp, w as usize);
             }
-            let line = &src[at..src.len().min(at + src_pitch)];
-            let row = &mut self.gfx_buf[y * dst_pitch..(y + 1) * dst_pitch];
-            convert_line(line, row, bpp, w as usize);
         }
 
         let view = self.fit(w, h);
-        let Some((_, _, tex)) = &mut self.gfx else {
+        let Some((_, _, _, tex)) = &mut self.gfx else {
             return;
         };
-        if tex.update(None, &self.gfx_buf, dst_pitch).is_err() {
+        let uploaded = if direct {
+            tex.update(None, src, src_pitch)
+        } else {
+            tex.update(None, &self.gfx_buf, dst_pitch)
+        };
+        if uploaded.is_err() {
             return;
         }
         self.canvas.clear();
@@ -964,11 +1038,29 @@ fn blend(bg: u8, fg: u8, a: u32) -> u8 {
     ((bg as u32 * (255 - a) + fg as u32 * a) / 255) as u8
 }
 
-/// Rasterise every code point once into a `CELL_W * CELL_H` coverage mask.
-///
-/// The glyphs are drawn white on black and only their brightness is kept, so
-/// one mask serves every foreground/background pair the attribute byte can
-/// name.
+/// A number that changes when the picture does: eight bytes read every
+/// couple of hundred, on every fourth row. A few thousand reads against the
+/// eight million bytes of the frame, which is the point of it.
+fn sample(src: &[u8], w: u32, h: u32, stride: u32) -> u64 {
+    let (w, h, stride) = (w as usize, h as usize, stride as usize);
+    let mut sig = (w as u64) << 32 | h as u64;
+    for y in (0..h).step_by(4) {
+        let row = y * stride;
+        // Staggered from row to row, so that a thin upright line is met
+        // somewhere on its way down.
+        let mut x = (y * 29) % 232;
+        while x + 8 <= w * 4 {
+            let Some(b) = src.get(row + x..row + x + 8) else {
+                return sig;
+            };
+            let v = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            sig = (sig.rotate_left(5) ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            x += 232;
+        }
+    }
+    sig
+}
+
 /// Convert one scanline of guest video memory into the RGB24 the texture
 /// wants.
 ///
@@ -1025,6 +1117,11 @@ fn convert_line(src: &[u8], dst: &mut [u8], bpp: u16, width: usize) {
     }
 }
 
+/// Rasterise every code point once into a `CELL_W * CELL_H` coverage mask.
+///
+/// The glyphs are drawn white on black and only their brightness is kept, so
+/// one mask serves every foreground/background pair the attribute byte can
+/// name.
 fn rasterise_glyphs(font: &sdl2::ttf::Font) -> Vec<u8> {
     let n = (CELL_W * CELL_H) as usize;
     let mut out = vec![0u8; 256 * n];

@@ -7,11 +7,32 @@
 
 use beemu_devices::hda::AudioSink;
 use beemu_host_ui::audio::HostAudio;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Whether the machine is to be heard: it has a window on the screen.
+///
+/// A machine is heard when it is seen. One started without a window — by a
+/// test, or from the dashboard — is silent until a window is opened onto it,
+/// and silent again when that is closed. Deciding this once, at start, from
+/// whether a window was asked for then, left every machine the dashboard
+/// starts without speakers for good: it starts them all without a window and
+/// opens one afterwards.
+static AUDIBLE: AtomicBool = AtomicBool::new(false);
+
+/// Say whether the machine is to be heard from here on.
+pub fn set_audible(on: bool) {
+    AUDIBLE.store(on, Ordering::Release);
+}
 
 /// The host's speakers, as the sound card sees them.
 #[derive(Default)]
 pub struct HostSink {
     audio: HostAudio,
+    /// The stream the guest has running, if it has one: its rate and
+    /// channels.
+    stream: Option<(u32, u8)>,
+    /// Whether the host's device is open and being fed.
+    playing: bool,
 }
 
 impl HostSink {
@@ -26,14 +47,34 @@ impl AudioSink for HostSink {
         // card offers is sixteen-bit, because that is all its codec claims
         // to support and a driver will not ask for what it was not offered.
         let _ = bits;
-        self.audio.start(rate_hz, channels);
+        // Remembered, not opened: whether there is anyone to hear it is
+        // decided as the samples arrive, and may change while it plays.
+        self.stream = Some((rate_hz, channels));
+        self.playing = false;
     }
 
     fn play(&mut self, pcm: &[u8]) {
+        let Some((rate, channels)) = self.stream else {
+            return;
+        };
+        if !AUDIBLE.load(Ordering::Acquire) {
+            // The window went away mid-stream. The device is given back, so
+            // the host's mixer does not list a machine nobody is listening to.
+            if std::mem::take(&mut self.playing) {
+                self.audio.close();
+            }
+            return;
+        }
+        if !self.playing {
+            self.audio.start(rate, channels);
+            self.playing = true;
+        }
         self.audio.play(pcm);
     }
 
     fn stop(&mut self) {
         self.audio.stop();
+        self.stream = None;
+        self.playing = false;
     }
 }
