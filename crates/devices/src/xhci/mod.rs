@@ -29,6 +29,7 @@
 //! Everything else is rings and contexts in guest memory. See [`trb`].
 
 pub mod hid;
+pub mod likeness;
 pub mod trb;
 
 use crate::pci::PciDevice;
@@ -403,7 +404,7 @@ impl Xhci {
         }
         self.port_changed = [true; NUM_PORTS];
         for d in &mut self.devices {
-            *d = HidDevice::new(d.kind());
+            d.unplugged();
         }
         self.drive_line();
     }
@@ -1049,7 +1050,11 @@ impl Xhci {
                 continue;
             }
 
-            let Some(report) = self.devices[port].take_report() else {
+            // A likeness of a real device has several endpoints and reports
+            // on one: a buffer queued on any other waits, as it would for
+            // the real device with nothing to say there.
+            let here = self.devices[port].input_endpoint().is_none_or(|e| usize::from(e) * 2 + 1 == dci);
+            let Some(report) = here.then(|| self.devices[port].take_report()).flatten() else {
                 if let Some(ep) = self.endpoint(id, dci) {
                     ep.ring.dequeue = mark.0;
                     ep.ring.cycle = mark.1;

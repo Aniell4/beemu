@@ -106,6 +106,11 @@ pub struct MachineConfig {
     /// kept to the cores left over; a guest with all of them — as many as
     /// the processor it reports has — leaves none.
     pub pin_cpus: bool,
+    /// A keyboard and a mouse plugged into this host (vendor and product,
+    /// `046d:c53f`) for the machine's own to be likenesses of: the same
+    /// descriptors, the same reports. Read from the host at each start.
+    pub keyboard_like: Option<String>,
+    pub mouse_like: Option<String>,
     /// What to boot: an optical image, or nothing.
     pub boot_image: Option<PathBuf>,
     pub disks: Vec<DiskSpec>,
@@ -137,6 +142,8 @@ impl Default for MachineConfig {
             monitor: None,
             card_screen: false,
             pin_cpus: false,
+            keyboard_like: None,
+            mouse_like: None,
             boot_image: None,
             disks: Vec::new(),
             network: Some("beemu0".into()),
@@ -188,6 +195,8 @@ impl MachineConfig {
         c.monitor = var("BEEMU_NVEDID").filter(|v| !v.is_empty()).map(PathBuf::from);
         c.card_screen = var("BEEMU_NVSCAN").is_some();
         c.pin_cpus = var("BEEMU_PIN").is_some();
+        c.keyboard_like = var("BEEMU_KBDLIKE").filter(|v| !v.is_empty());
+        c.mouse_like = var("BEEMU_MOUSELIKE").filter(|v| !v.is_empty());
         if var("BEEMU_NETWORK").is_some_and(|v| v == "none") {
             c.network = None;
         }
@@ -255,6 +264,9 @@ impl MachineConfig {
                 "--monitor" => self.monitor = it.next().filter(|v| v != "none").map(PathBuf::from),
                 "--card-screen" => self.card_screen = it.next().as_deref() == Some("on"),
                 "--pin-cpus" => self.pin_cpus = it.next().as_deref() == Some("on"),
+                // A vendor and product number, or `none`.
+                "--keyboard-like" => self.keyboard_like = it.next().filter(|v| v != "none"),
+                "--mouse-like" => self.mouse_like = it.next().filter(|v| v != "none"),
                 "--no-network" => self.network = None,
                 "--network" => self.network = it.next(),
                 // `--disk path[:size][:bus]`, so a whole disk is one argument
@@ -359,6 +371,12 @@ impl MachineConfig {
         }
         flag("BEEMU_NVSCAN", self.card_screen);
         flag("BEEMU_PIN", self.pin_cpus);
+        for (k, v) in [("BEEMU_KBDLIKE", &self.keyboard_like), ("BEEMU_MOUSELIKE", &self.mouse_like)] {
+            match v {
+                Some(id) => put(k, id),
+                None => std::env::remove_var(k),
+            }
+        }
         flag("BEEMU_HEADLESS", !self.display);
         match &self.network {
             None => put("BEEMU_NETWORK", "none"),

@@ -2123,6 +2123,20 @@ fn main() {
         }
         .with_irq(pic.clone(), beemu_devices::xhci::DEFAULT_IRQ),
     ));
+    // The keyboard and mouse as likenesses of ones plugged into this host
+    // (`BEEMU_KBDLIKE`, `BEEMU_MOUSELIKE`: vendor and product, `046d:c53f`),
+    // where that was asked for and the device is there to be read.
+    for (var, what) in [("BEEMU_KBDLIKE", "keyboard"), ("BEEMU_MOUSELIKE", "mouse")] {
+        let Some(id) = env::var(var).ok().filter(|v| !v.is_empty()) else { continue };
+        let made = beemu::usblike::from_host(&id).and_then(|l| {
+            let mut usb = usb.borrow_mut();
+            if what == "keyboard" { usb.keyboard().be_like(l) } else { usb.mouse().be_like(l) }
+        });
+        match made {
+            Ok(()) => println!("beemu: the {what} is a likeness of this computer's {id}"),
+            Err(why) => eprintln!("beemu: the {what} stays the plain one: {why}"),
+        }
+    }
     pci_hb
         .borrow_mut()
         .register(Box::new(beemu_devices::xhci::XhciPci(usb.clone())));
@@ -3942,11 +3956,14 @@ fn run_on_hardware(
     // The card's own picture, copied off it by a channel beside its
     // driver's (`BEEMU_NVSCAN`): what shows a UAC prompt or a logon screen,
     // which nothing running in the guest is allowed to capture.
+    let mut card_share: Option<std::sync::Arc<beemu::nvscan::Share>> = None;
+    let mut steering = beemu::nvscan::Steering::default();
     if std::env::var_os("BEEMU_NVSCAN").is_some() {
         match passthrough.as_ref().and_then(|p| p.borrow().scan_card()) {
             Some(card) => {
                 let card = std::sync::Arc::new(card);
                 let share = std::sync::Arc::new(beemu::nvscan::Share::new());
+                card_share = Some(share.clone());
                 screen.set_scanout(share.clone());
                 if let Some(p) = &passthrough {
                     p.borrow_mut().set_scan(card.clone(), share.clone());
@@ -4850,6 +4867,20 @@ fn run_on_hardware(
         // because the keyboard controller is the machine's and only this
         // thread may touch it.
         beemu::screen::deliver_input(&key_rx, &kbc, &usb);
+        // A mouse that is a likeness of a real one cannot be told where the
+        // pointer should be, so it is steered there by what the card says
+        // of where the pointer is: a movement, once the last has been
+        // collected. The pointer's answer comes as a trapped write, which
+        // brings this loop round again for the next.
+        if let Some(share) = &card_share {
+            let mut usb = usb.borrow_mut();
+            let mouse = usb.mouse();
+            if let Some(wanted) = mouse.wanted().filter(|_| !mouse.has_report()) {
+                if let Some((dx, dy)) = steering.step(share, wanted) {
+                    mouse.steer(dx, dy);
+                }
+            }
+        }
         if let Some(p) = &passthrough {
             serve_passthrough(&mut vm, p, &mut msi_wired, split_irq.as_deref());
         }

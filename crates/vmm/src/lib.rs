@@ -54,6 +54,10 @@ pub mod ddc;
 /// memory by the tags on their pages.
 pub mod stream;
 
+/// A keyboard or mouse of the host's, read for the machine's to be taken
+/// for.
+pub mod usblike;
+
 /// The picture a passed-through NVIDIA card is showing, copied off the card
 /// by a channel of our own beside its driver's.
 pub mod nvscan;

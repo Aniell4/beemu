@@ -98,6 +98,12 @@ pub struct Share {
     pub quit: AtomicBool,
     /// Where the driver last put the pointer: `y << 16 | x`, each signed.
     pub pointer_at: std::sync::atomic::AtomicU32,
+    /// How many times the driver has put it anywhere: what tells a pointer
+    /// that has answered a movement from one that has yet to.
+    pub pointer_moves: std::sync::atomic::AtomicU32,
+    /// The size of the frames being copied, `width << 16 | height`; zero
+    /// before the first.
+    pub size: std::sync::atomic::AtomicU32,
     /// Whether the card is showing a pointer at all.
     pub pointer_on: AtomicBool,
     /// The pointer's picture, replaced when the card's changes.
@@ -126,6 +132,8 @@ impl Share {
             wanted: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             pointer_at: std::sync::atomic::AtomicU32::new(0),
+            pointer_moves: std::sync::atomic::AtomicU32::new(0),
+            size: std::sync::atomic::AtomicU32::new(0),
             pointer_on: AtomicBool::new(false),
             pointer: Mutex::new(None),
             up: AtomicBool::new(false),
@@ -139,6 +147,78 @@ impl Share {
 impl Default for Share {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Steering the guest's pointer to where the host wants it, with a mouse
+/// that can only say how far it moved.
+///
+/// A real mouse cannot be told where to put the pointer, and the emulated
+/// one, made a likeness of a real one, cannot either. But the card is told
+/// where the pointer is every time it moves, and that is trapped here; so
+/// the mouse is moved a part of the way, the pointer is seen to answer, and
+/// it is moved again, until the two agree. The guest sees a hand on a mouse.
+///
+/// A part of the way, not all of it: Windows multiplies a mouse's movement
+/// by how fast it is going, by more than three for a fast one, and the whole
+/// distance sent at once lands past the mark and comes back past it again.
+pub struct Steering {
+    answered: u32,
+    sent: Instant,
+    stirred: bool,
+}
+
+impl Default for Steering {
+    fn default() -> Self {
+        Self { answered: 0, sent: Instant::now(), stirred: false }
+    }
+}
+
+impl Steering {
+    /// How far to move the mouse now, for a pointer wanted at `wanted` (0
+    /// to 0x7FFF across and down the screen). Nothing, if it is there, if
+    /// the card shows no pointer to steer by, or if the last movement has
+    /// not been answered yet and may still be.
+    pub fn step(&mut self, share: &Share, wanted: (u16, u16)) -> Option<(i32, i32)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let size = share.size.load(Relaxed);
+        if size == 0 {
+            return None;
+        }
+        // No pointer to steer by: Windows shows none until a mouse has
+        // moved, and hides it again while keys are typed. Waiting for one
+        // to appear was waiting for ever; the mouse is stirred instead, a
+        // step one way and then the other, until the pointer shows.
+        if !share.pointer_on.load(Ordering::Acquire) {
+            if self.sent.elapsed() < Duration::from_millis(100) {
+                return None;
+            }
+            self.sent = Instant::now();
+            self.stirred = !self.stirred;
+            return Some((if self.stirred { 1 } else { -1 }, 0));
+        }
+        let moves = share.pointer_moves.load(Relaxed);
+        // A pointer at the screen's edge, or moved less than a pixel, is
+        // not put anywhere new, and would be waited on for ever.
+        if moves == self.answered && self.sent.elapsed() < Duration::from_millis(30) {
+            return None;
+        }
+        let at = share.pointer_at.load(Relaxed);
+        let have = (i32::from(at as u16 as i16), i32::from((at >> 16) as u16 as i16));
+        let (w, h) = ((size >> 16) as i32, (size & 0xFFFF) as i32);
+        let want = (i32::from(wanted.0) * w / 0x8000, i32::from(wanted.1) * h / 0x8000);
+        let part = |off: i32| match off.abs() {
+            0 => 0,
+            1..=3 => off.signum(),
+            far => off.signum() * (far / 3).clamp(1, 50),
+        };
+        let by = (part(want.0 - have.0), part(want.1 - have.1));
+        if by == (0, 0) {
+            return None;
+        }
+        self.answered = moves;
+        self.sent = Instant::now();
+        Some(by)
     }
 }
 
@@ -165,7 +245,10 @@ pub struct Pointer {
 pub fn wrote(card: &Card, share: &Share, off: u64, val: u32) {
     use std::sync::atomic::Ordering::Relaxed;
     match off {
-        POINTER_AT => share.pointer_at.store(val, Relaxed),
+        POINTER_AT => {
+            share.pointer_at.store(val, Relaxed);
+            share.pointer_moves.fetch_add(1, Relaxed);
+        }
         0x2270 => share.their_2270.store(1 << 32 | u64::from(val), Relaxed),
         0x2274 if (val >> 20) & 0xF == RUNL && share.up.load(Ordering::Acquire) => {
             let _held = share.lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -932,6 +1015,7 @@ pub fn run(card: Arc<Card>, share: Arc<Share>) {
             said = true;
             eprintln!("beemu: first frame off the card: {}x{}", s.width, s.height);
         }
+        share.size.store(s.width << 16 | s.height, Ordering::Relaxed);
         let frame = Frame { number, width: s.width, height: s.height, bytes: std::mem::take(&mut buf) };
         let waiting = share.latest.lock().unwrap_or_else(|e| e.into_inner()).replace(frame);
         buf = match waiting {

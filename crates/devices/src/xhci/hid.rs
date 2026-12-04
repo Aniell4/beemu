@@ -20,6 +20,8 @@
 //! the interface class wrong and the right driver never binds.
 
 /// Standard request codes, from the setup packet's `bRequest`.
+use super::likeness::{Input, Likeness, MouseLayout};
+
 mod request {
     pub const GET_DESCRIPTOR: u8 = 6;
     pub const SET_ADDRESS: u8 = 5;
@@ -130,6 +132,19 @@ pub struct HidDevice {
     /// button down, and a report that moved the pointer while forgetting the
     /// button would end the drag halfway through it.
     buttons: u8,
+    /// A real device this one answers as, when it has been given one: see
+    /// [`super::likeness`].
+    like: Option<Like>,
+    /// Whether the host has ever said where it wants the pointer.
+    placed: bool,
+}
+
+/// A likeness, and what was worked out from it once: where its input
+/// interface is, and for a mouse how its report is laid out.
+struct Like {
+    as_said: Likeness,
+    input: Input,
+    mouse: Option<MouseLayout>,
 }
 
 impl HidDevice {
@@ -146,7 +161,55 @@ impl HidDevice {
             pending: std::collections::VecDeque::new(),
             last: Vec::new(),
             buttons: 0,
+            like: None,
+            placed: false,
         }
+    }
+
+    /// Answer as the real device `likeness` describes from here on, and
+    /// report input the way it does. Refused, with the reason, if the
+    /// likeness has no boot keyboard or mouse in it to be, or reports in a
+    /// shape this cannot fill in; the device is then as it was.
+    pub fn be_like(&mut self, likeness: Likeness) -> Result<(), String> {
+        let input = likeness.input(match self.kind {
+            Kind::Keyboard => 1,
+            Kind::Mouse => 2,
+        })?;
+        let mouse = match self.kind {
+            Kind::Mouse => Some(likeness.mouse_layout(input.interface)?),
+            Kind::Keyboard if !likeness.is_plain_keyboard(input.interface) => {
+                return Err("its keyboard reports are not the plain eight bytes".into());
+            }
+            Kind::Keyboard => None,
+        };
+        if likeness.device.len() != 18 || likeness.configuration.len() < 9 {
+            return Err("its descriptors are cut short".into());
+        }
+        self.like = Some(Like { as_said: likeness, input, mouse });
+        self.last.clear();
+        Ok(())
+    }
+
+    /// As it is when first plugged in: nothing the host set kept, the
+    /// likeness kept.
+    pub fn unplugged(&mut self) {
+        let like = self.like.take();
+        *self = Self::new(self.kind);
+        self.like = like;
+    }
+
+    /// Which endpoint the input reports go in on, when the device is a
+    /// likeness of one with several: the others are never heard from, as on
+    /// the real device left alone.
+    pub fn input_endpoint(&self) -> Option<u8> {
+        self.like.as_ref().map(|l| l.input.endpoint)
+    }
+
+    /// Whether this mouse can only say how far it moved: a likeness of a
+    /// real mouse, none of which can say where the pointer is. Whoever
+    /// wants the pointer somewhere has then to steer it there.
+    pub fn only_moves(&self) -> bool {
+        self.kind == Kind::Mouse && self.like.is_some()
     }
 
     pub fn kind(&self) -> Kind {
@@ -155,17 +218,24 @@ impl HidDevice {
 
     /// How big this device's input report is.
     pub fn report_len(&self) -> usize {
-        match self.kind {
-            Kind::Keyboard => 8,
-            Kind::Mouse if self.protocol == REPORT_PROTOCOL => 7,
-            Kind::Mouse => 4,
+        match (self.kind, self.like.as_ref().and_then(|l| l.mouse)) {
+            (Kind::Keyboard, _) => 8,
+            (Kind::Mouse, Some(m)) if self.protocol == REPORT_PROTOCOL => m.bytes,
+            (Kind::Mouse, None) if self.protocol == REPORT_PROTOCOL => 7,
+            (Kind::Mouse, _) => 4,
         }
     }
 
     /// Whether the mouse reports where the pointer is rather than how far it
     /// moved.
     fn absolute(&self) -> bool {
-        self.kind == Kind::Mouse && self.protocol == REPORT_PROTOCOL && !self.relative
+        self.kind == Kind::Mouse && self.protocol == REPORT_PROTOCOL && !self.relative && self.like.is_none()
+    }
+
+    /// The layout of a likeness's movement report, while it is what is
+    /// being sent: report protocol, not the boot mouse a firmware asks for.
+    fn layout(&self) -> Option<MouseLayout> {
+        self.like.as_ref().and_then(|l| l.mouse).filter(|_| self.protocol == REPORT_PROTOCOL)
     }
 
     /// Report movement (`true`) or position (`false`) from here on.
@@ -175,6 +245,11 @@ impl HidDevice {
     /// other: left alone, the first would hold it down for ever.
     pub fn set_relative(&mut self, on: bool) {
         if self.kind != Kind::Mouse || self.relative == on {
+            return;
+        }
+        // A likeness is one mouse either way, with nothing to hand over.
+        if self.like.is_some() {
+            self.relative = on;
             return;
         }
         // A boot mouse has one shape of report and no second mouse to move
@@ -228,6 +303,24 @@ impl HidDevice {
             ];
             let idle = r[1..].iter().all(|&b| b == 0);
             self.queue(r, idle);
+        } else if let Some(m) = self.layout() {
+            // A likeness: the real mouse's own report. Movement not yet
+            // collected is added to, for the reason given below, and under
+            // the same conditions.
+            if wheel == 0 {
+                if let Some(back) = self.pending.back_mut() {
+                    let (had_x, had_y) = m.motion(back);
+                    if back.len() == m.bytes
+                        && m.buttons_and_still_wheel(back) == (buttons, true)
+                        && (had_x, had_y) != (0, 0)
+                    {
+                        m.set_motion(back, had_x.saturating_add(dx), had_y.saturating_add(dy));
+                        self.last.clone_from(back);
+                        return;
+                    }
+                }
+            }
+            self.queue(m.report(buttons, dx, dy, i32::from(wheel as i8)), dx == 0 && dy == 0 && wheel == 0);
         } else if self.relative {
             let (dx, dy) = (dx.clamp(-32767, 32767) as i16, dy.clamp(-32767, 32767) as i16);
             // Movement the guest has not collected yet is added to, not
@@ -277,7 +370,10 @@ impl HidDevice {
     /// Movement, carrying whatever buttons are held. Only a relative mouse
     /// reports it.
     pub fn push_mouse_move(&mut self, dx: i32, dy: i32) {
-        if !self.absolute() {
+        // A mouse being steered to a place (see `wanted`) is moved by the
+        // steering alone: the host's own movement is the same journey, and
+        // sent as well would make it twice.
+        if !self.absolute() && self.wanted().is_none() {
             self.push_mouse(self.buttons, dx, dy, 0);
         }
     }
@@ -287,8 +383,29 @@ impl HidDevice {
     pub fn push_mouse_position(&mut self, x: u16, y: u16) {
         self.x = x.min(ABS_MAX);
         self.y = y.min(ABS_MAX);
+        self.placed = true;
         if self.absolute() {
             self.push_mouse(self.buttons, 0, 0, 0);
+        }
+    }
+
+    /// Where the host wants the pointer, 0 to `ABS_MAX` each way, when this
+    /// mouse cannot be told so and has to be steered there: a likeness of
+    /// a real mouse, in report protocol, with the window not holding the
+    /// pointer, and a place having been asked for at all.
+    ///
+    /// This is the absolute pointer kept without the guest ever seeing
+    /// one. Whoever can see where the guest's pointer is moves it towards
+    /// this with [`Self::steer`] until it is there.
+    pub fn wanted(&self) -> Option<(u16, u16)> {
+        (self.only_moves() && self.protocol == REPORT_PROTOCOL && !self.relative && self.placed)
+            .then_some((self.x, self.y))
+    }
+
+    /// Move the pointer by this much, towards where it is wanted.
+    pub fn steer(&mut self, dx: i32, dy: i32) {
+        if self.wanted().is_some() {
+            self.push_mouse(self.buttons, dx, dy, 0);
         }
     }
 
@@ -360,7 +477,10 @@ impl HidDevice {
             request::GET_DESCRIPTOR => {
                 let which = (setup.value >> 8) as u8;
                 let index = setup.value as u8;
-                let mut d = self.descriptor(which, index)?;
+                let mut d = match &self.like {
+                    Some(l) => like_descriptor(&l.as_said, which, index, setup.index as u8)?,
+                    None => self.descriptor(which, index)?,
+                };
                 // The host asks for as much as it has room for and expects to
                 // be given the shorter of that and the real thing. Handing
                 // back more overruns a buffer it sized from a previous reply.
@@ -385,6 +505,20 @@ impl HidDevice {
     }
 
     fn class(&mut self, setup: &Setup) -> Option<Vec<u8>> {
+        // A likeness has interfaces besides the one input goes through, and
+        // a host sets each of them up in turn. They take what they are
+        // told and have nothing to report: what is kept here — the
+        // protocol, the last report — is the input interface's alone.
+        if let Some(l) = &self.like {
+            if setup.index as u8 != l.input.interface {
+                return match setup.request {
+                    request::GET_REPORT => Some(vec![0; setup.length as usize]),
+                    request::GET_PROTOCOL => Some(vec![REPORT_PROTOCOL]),
+                    request::SET_IDLE | request::SET_PROTOCOL | request::SET_REPORT => Some(Vec::new()),
+                    _ => None,
+                };
+            }
+        }
         match setup.request {
             request::GET_REPORT => {
                 // The host is asking for the current state rather than waiting
@@ -394,6 +528,17 @@ impl HidDevice {
                 // The mouse has two reports and the host names the one it
                 // wants; the last thing sent may have been the other.
                 let id = setup.value as u8;
+                if let Some(m) = self.layout() {
+                    // A likeness has the one report this sends; asked for
+                    // any other, it has nothing in it.
+                    r = if m.id.is_none_or(|own| own == id) {
+                        m.report(self.buttons, 0, 0, 0)
+                    } else {
+                        vec![id]
+                    };
+                    r.resize((setup.length as usize).clamp(1, 64), 0);
+                    return Some(r);
+                }
                 if self.kind == Kind::Mouse
                     && self.protocol == REPORT_PROTOCOL
                     && r.first() != Some(&id)
@@ -690,6 +835,20 @@ impl HidDevice {
                 0xC0, // End Collection
             ],
         }
+    }
+}
+
+/// A descriptor of a likeness: the real device's, as it gave it.
+fn like_descriptor(l: &Likeness, which: u8, index: u8, interface: u8) -> Option<Vec<u8>> {
+    match which {
+        descriptor::DEVICE => Some(l.device.clone()),
+        descriptor::CONFIGURATION => Some(l.configuration.clone()),
+        descriptor::STRING => Some(l.string(index)),
+        descriptor::HID => l.hid_descriptor(interface),
+        descriptor::HID_REPORT => l.reports.get(interface as usize).cloned(),
+        // The real devices here run at full speed only and refuse this one,
+        // as the plain ones do.
+        _ => None,
     }
 }
 

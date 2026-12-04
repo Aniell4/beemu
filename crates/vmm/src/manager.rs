@@ -131,6 +131,11 @@ pub fn render(c: &MachineConfig) -> String {
     if c.pin_cpus {
         s.push_str("pin_cpus = yes\n");
     }
+    for (key, v) in [("keyboard_like", &c.keyboard_like), ("mouse_like", &c.mouse_like)] {
+        if let Some(id) = v {
+            s.push_str(&format!("{key} = {id}\n"));
+        }
+    }
     if let Some(b) = &c.boot_image {
         s.push_str(&format!("boot = {}\n", b.display()));
     }
@@ -214,6 +219,8 @@ pub fn parse(text: &str) -> MachineConfig {
             "monitor" => c.monitor = Some(value).filter(|v| *v != "none").map(PathBuf::from),
             "card_screen" => c.card_screen = matches!(value, "yes" | "true" | "1" | "on"),
             "pin_cpus" => c.pin_cpus = matches!(value, "yes" | "true" | "1" | "on"),
+            "keyboard_like" => c.keyboard_like = Some(value.to_string()).filter(|v| v != "none"),
+            "mouse_like" => c.mouse_like = Some(value.to_string()).filter(|v| v != "none"),
             "boot" => c.boot_image = Some(PathBuf::from(value)),
             "disk" => c.disks.push(parse_disk_line(value)),
             "network" => {
@@ -303,6 +310,10 @@ pub fn launch_command(exe: &Path, c: &MachineConfig) -> Vec<String> {
     v.push(if c.card_screen { "on" } else { "off" }.into());
     v.push("--pin-cpus".into());
     v.push(if c.pin_cpus { "on" } else { "off" }.into());
+    v.push("--keyboard-like".into());
+    v.push(c.keyboard_like.clone().unwrap_or_else(|| "none".into()));
+    v.push("--mouse-like".into());
+    v.push(c.mouse_like.clone().unwrap_or_else(|| "none".into()));
     for d in &c.disks {
         v.push(
             match d.bus {
@@ -565,6 +576,8 @@ mod tests {
             monitor: Some("/edid/hdmi 240.bin".into()),
             card_screen: true,
             pin_cpus: true,
+            keyboard_like: Some("0c45:8009".into()),
+            mouse_like: Some("046d:c53f".into()),
             boot_image: Some("/iso/win.iso".into()),
             ..MachineConfig::default()
         };
@@ -661,6 +674,8 @@ mod tests {
         assert_eq!(rebuilt.monitor.as_deref(), Some(std::path::Path::new("/edid/hdmi 240.bin")));
         assert!(rebuilt.card_screen);
         assert!(rebuilt.pin_cpus);
+        assert_eq!(rebuilt.keyboard_like.as_deref(), Some("0c45:8009"));
+        assert_eq!(rebuilt.mouse_like.as_deref(), Some("046d:c53f"));
         assert_eq!(rest, vec!["/iso/win.iso"], "the boot image is positional");
     }
 
