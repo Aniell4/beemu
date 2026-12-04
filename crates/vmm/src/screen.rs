@@ -83,6 +83,21 @@ pub struct Screen {
     stream: std::sync::Mutex<Option<Arc<crate::stream::Region>>>,
     /// Whether a thread is out looking for one.
     seeking: AtomicBool,
+    /// The newest frame copied out of the region, waiting for the window.
+    fetched: std::sync::Mutex<Option<Fetched>>,
+    /// Buffers the window has finished with, to copy the next frames into:
+    /// eight megabytes is not allocated two hundred times a second.
+    spare: std::sync::Mutex<Vec<Vec<u8>>>,
+    /// Set when the region read as gone, so the window hears of it at once
+    /// rather than by noticing that frames have stopped.
+    stream_gone: AtomicBool,
+}
+
+/// A frame copied out of guest memory, whole.
+struct Fetched {
+    region: Arc<crate::stream::Region>,
+    number: u64,
+    bytes: Vec<u8>,
 }
 
 // SAFETY: `fb` points into a mapping that outlives both threads and is never
@@ -116,6 +131,9 @@ impl Screen {
             ram: (std::ptr::null(), 0),
             stream: std::sync::Mutex::new(None),
             seeking: AtomicBool::new(false),
+            fetched: std::sync::Mutex::new(None),
+            spare: std::sync::Mutex::new(Vec::new()),
+            stream_gone: AtomicBool::new(false),
         }
     }
 
@@ -180,6 +198,70 @@ impl Screen {
         });
         if spawned.is_err() {
             self.seeking.store(false, Ordering::Release);
+            return;
+        }
+        let screen = self.clone();
+        let _ = std::thread::Builder::new()
+            .name("stream-fetch".into())
+            .spawn(move || screen.fetch_frames());
+    }
+
+    /// Copy each frame out of the region as it is published, for the window
+    /// to pick up.
+    ///
+    /// On a thread of its own because the window's has a deadline. A frame
+    /// is gathered from two thousand pages scattered through guest memory,
+    /// then uploaded, then shown, and at two hundred and forty frames a
+    /// second there are four milliseconds for all of it. Done in turn on
+    /// one thread they took longer, and every other frame was missed: a
+    /// hundred and forty-five shown of two hundred and forty sent. Here the
+    /// gathering of one frame overlaps the showing of the one before.
+    fn fetch_frames(&self) {
+        use crate::stream::Read;
+        let mut region: Option<Arc<crate::stream::Region>> = None;
+        let mut last = 0u64;
+        let mut buf: Vec<u8> = Vec::new();
+        let nap = |us| std::thread::sleep(std::time::Duration::from_micros(us));
+        while !self.quit.load(Ordering::Relaxed) {
+            let Some(r) = self.stream() else {
+                region = None;
+                nap(50_000);
+                continue;
+            };
+            if !region.as_ref().is_some_and(|s| Arc::ptr_eq(s, &r)) {
+                region = Some(r.clone());
+                last = 0;
+            }
+            match r.read(last, &mut buf) {
+                Read::Frame(number) => {
+                    last = number;
+                    let bytes = std::mem::take(&mut buf);
+                    let waiting = self
+                        .fetched
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .replace(Fetched { region: r, number, bytes });
+                    // A frame the window never came for gives its buffer
+                    // straight back; otherwise one the window is done with.
+                    buf = match waiting {
+                        Some(f) => f.bytes,
+                        None => self
+                            .spare
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .pop()
+                            .unwrap_or_default(),
+                    };
+                }
+                // A fraction of a frame's time: long enough to cost nothing,
+                // short enough that a frame is not left waiting.
+                Read::Same => nap(200),
+                Read::Torn => std::thread::yield_now(),
+                Read::Gone => {
+                    self.stream_gone.store(true, Ordering::Release);
+                    nap(20_000);
+                }
+            }
         }
     }
 
@@ -366,7 +448,27 @@ fn run_window(
                 }
             }
             display.set_pointer(pointer.showing.then_some((pointer.x, pointer.y)));
-            match r.read(stream_last, &mut stream_frame) {
+            // The newest frame the fetching thread has copied out, if it is
+            // of this region and has not been shown.
+            let taken = screen
+                .fetched
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .filter(|f| Arc::ptr_eq(&f.region, &r));
+            let read = match taken {
+                Some(f) => {
+                    let done = std::mem::replace(&mut stream_frame, f.bytes);
+                    let mut spare = screen.spare.lock().unwrap_or_else(|e| e.into_inner());
+                    if spare.len() < 2 {
+                        spare.push(done);
+                    }
+                    Read::Frame(f.number)
+                }
+                None if screen.stream_gone.swap(false, Ordering::AcqRel) => Read::Gone,
+                None => Read::Same,
+            };
+            match read {
                 Read::Frame(n) => {
                     stream_last = n;
                     stream_seen = frame_start;

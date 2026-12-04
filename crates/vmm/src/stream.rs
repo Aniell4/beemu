@@ -81,6 +81,10 @@ pub struct Region {
 /// The largest pointer picture carried, each way.
 const SHAPE_MAX: usize = 128;
 
+/// How many threads gather a large frame. Four: the copy is bound by
+/// memory, not arithmetic, and more than a few threads stop helping.
+const GATHERERS: usize = 4;
+
 /// Where the guest's pointer is and whether it is showing, and which
 /// picture of it is current.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -288,25 +292,55 @@ impl Region {
             return Read::Same;
         }
         let first = 1 + self.shape_pages + (latest % self.buffers) as usize * self.buffer_pages;
-        out.clear();
-        out.reserve(self.frame_bytes);
-        for i in 0..self.buffer_pages {
-            let index = first + i;
-            let take = PAYLOAD.min(self.frame_bytes - out.len());
-            let p = self.pages[index];
-            // SAFETY: a page of guest memory, and less than a page from it.
-            out.extend_from_slice(unsafe { std::slice::from_raw_parts(p.add(TAG), take) });
-            // After the copy, not before: the writer stamps a page and then
-            // writes it, so a page whose bytes may have changed under the
-            // copy has a stamp that already has.
-            if !self.still(index) {
-                return Read::Gone;
+        // Kept at a frame's length from one call to the next, so this
+        // touches nothing when the buffer is one that held a frame before.
+        out.resize(self.frame_bytes, 0);
+
+        // A large frame is gathered by several threads at once, each taking
+        // a run of pages. One thread took four milliseconds over a screen's
+        // worth — two thousand pages from all over guest memory, read while
+        // the guest's processors use the same memory — which is the whole
+        // of a frame's time at two hundred and forty a second.
+        let hands = if self.frame_bytes >= 1 << 20 { GATHERERS } else { 1 };
+        let share = self.buffer_pages.div_ceil(hands);
+        let gather = |from: usize, part: &mut [u8]| {
+            for (i, to) in part.chunks_mut(PAYLOAD).enumerate() {
+                let index = first + from + i;
+                let p = self.pages[index];
+                // SAFETY: a page of guest memory, and at most a page's
+                // payload from it.
+                to.copy_from_slice(unsafe { std::slice::from_raw_parts(p.add(TAG), to.len()) });
+                // After the copy, not before: the writer stamps a page and
+                // then writes it, so a page whose bytes may have changed
+                // under the copy has a stamp that already has.
+                if !self.still(index) {
+                    return Read::Gone;
+                }
+                if u32_at(p, 24) != latest as u32 {
+                    return Read::Torn;
+                }
             }
-            if u32_at(p, 24) != latest as u32 {
-                return Read::Torn;
+            Read::Frame(latest)
+        };
+        let mut parts = out.chunks_mut(share * PAYLOAD).enumerate();
+        let Some((_, mine)) = parts.next() else {
+            return Read::Same;
+        };
+        std::thread::scope(|s| {
+            let others: Vec<_> =
+                parts.map(|(n, part)| s.spawn(move || gather(n * share, part))).collect();
+            let mut read = gather(0, mine);
+            for other in others {
+                match other.join() {
+                    // Gone outranks torn: one says look again, the other
+                    // says there is nothing here to look at.
+                    Ok(Read::Gone) | Err(_) => read = Read::Gone,
+                    Ok(Read::Torn) if read != Read::Gone => read = Read::Torn,
+                    Ok(_) => {}
+                }
             }
-        }
-        Read::Frame(latest)
+            read
+        })
     }
 }
 
@@ -432,6 +466,37 @@ mod tests {
         g.frame(2, 0x22);
         assert_eq!(r.read(1, &mut out), Read::Frame(2));
         assert!(out.iter().all(|&b| b == 0x22));
+    }
+
+    /// A frame large enough to be gathered by several threads comes out the
+    /// same as one gathered by one: every byte in its place, and a page
+    /// written over in any thread's share spoils the whole frame.
+    #[test]
+    fn a_large_frame_is_gathered_whole_by_several_threads() {
+        let mut g = Guest::new(7, 640, 480);
+        assert!(g.frame_bytes >= 1 << 20, "large enough to be shared out");
+        // Each page filled with its own number, so a page out of place shows.
+        let n = 1u64;
+        let first = 1 + SHAPES + (n % 3) as usize * g.buffer_pages;
+        for i in 0..g.buffer_pages {
+            let p = g.at[first + i] * PAGE;
+            g.ram[p + 24..p + 28].copy_from_slice(&(n as u32).to_le_bytes());
+            g.ram[p + TAG..p + PAGE].fill(i as u8);
+        }
+        let h0 = g.at[0] * PAGE + TAG;
+        g.ram[h0 + 32..h0 + 40].copy_from_slice(&n.to_le_bytes());
+
+        let r = g.find().expect("found");
+        let mut out = Vec::new();
+        assert_eq!(r.read(0, &mut out), Read::Frame(1));
+        assert_eq!(out.len(), g.frame_bytes);
+        for (i, chunk) in out.chunks(PAYLOAD).enumerate() {
+            assert!(chunk.iter().all(|&b| b == i as u8), "page {i} is where it belongs");
+        }
+        // The last page, which is in the last thread's share.
+        let p = g.at[first + g.buffer_pages - 1] * PAGE;
+        g.ram[p + 24..p + 28].copy_from_slice(&9u32.to_le_bytes());
+        assert_eq!(r.read(0, &mut out), Read::Torn);
     }
 
     /// A frame being written over while it is read is not shown: the page
