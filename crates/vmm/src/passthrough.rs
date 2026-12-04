@@ -118,6 +118,11 @@ pub struct Passthrough {
     msi_cap: Option<u8>,
     msi_on: bool,
     needs: Vec<Need>,
+    /// Where each memory BAR is mapped in this process, whole, once the
+    /// card has been started: index, address, length.
+    host_bars: Vec<(u32, *mut u8, u64)>,
+    /// Memory of ours the card can reach by DMA: see `arena`.
+    arena: Option<(*mut u8, usize)>,
     /// The line's eventfds, kept open as long as the device: trigger, and
     /// the one KVM signals when the guest acknowledges.
     pub intx: Option<(OwnedFd, OwnedFd)>,
@@ -153,6 +158,7 @@ impl Passthrough {
     /// `memory` mapped for it and its interrupt line on `line`.
     pub fn open(name: &str, bdf: u32, memory: &[(u64, u64, *mut u8)], line: u8) -> std::io::Result<Self> {
         let dev = Device::open(name, memory)?;
+        let arena = arena(&dev);
         let cfg32 = |dev: &Device, at: u64| -> u32 {
             let mut b = [0u8; 4];
             let _ = dev.read(REGION_CONFIG, at, &mut b);
@@ -184,6 +190,8 @@ impl Passthrough {
             msi_cap: None,
             msi_on: false,
             needs: Vec::new(),
+            host_bars: Vec::new(),
+            arena,
             intx: None,
             msi_fd: None,
             line,
@@ -405,6 +413,7 @@ impl Passthrough {
                 continue; // trapped whole, through `Mmio`
             }
             let host = self.dev.map(REGION_BAR0 + b.index)?;
+            self.host_bars.push((b.index, host, b.size));
             // Split around any trapped page inside this BAR.
             let mut from = 0u64;
             for &(t, len) in traps.iter().filter(|(t, _)| *t >= b.at && *t < b.at + b.size) {
@@ -428,6 +437,22 @@ impl Passthrough {
             self.intx = Some((trigger, resample));
         }
         Ok(())
+    }
+
+    /// The card as [`crate::nvscan`] reaches it, when it is an NVIDIA card
+    /// that has been started and there is an arena for it.
+    pub fn scan_card(&self) -> Option<crate::nvscan::Card> {
+        let bar = |i: u32| self.host_bars.iter().find(|b| b.0 == i).map(|b| (b.1, b.2 as usize));
+        let (arena, arena_len) = self.arena?;
+        let (bar0, len0) = bar(0)?;
+        let (bar1, bar1_len) = bar(1)?;
+        (self.vendor == 0x10DE && len0 >= 16 << 20).then_some(crate::nvscan::Card {
+            bar0,
+            bar1,
+            bar1_len,
+            arena,
+            arena_len,
+        })
     }
 
     /// What the run loop has to do now.
@@ -500,6 +525,58 @@ impl Passthrough {
         let _ = self.dev.write(REGION_CONFIG, at, &v.to_le_bytes()[..len]);
         if at < 256 {
             self.watch_msi(at as u8 & !3);
+        }
+    }
+}
+
+/// Where the card finds the arena below: a bus address far above any guest
+/// RAM, and inside the 39 bits the narrowest host IOMMU translates.
+pub const ARENA_IOVA: u64 = 0x40_0000_0000;
+
+/// Memory the card can read and write by DMA that is not the guest's: what
+/// a frame copied off the card behind its driver's back lands in, and where
+/// the structures that tell the card to make that copy live. Neither may be
+/// a page Windows owns.
+///
+/// Made when the card's picture is to be taken that way (`BEEMU_NVSCAN`),
+/// sixty-four megabytes of it, or of the size `BEEMU_NVARENA=<MiB>` gives.
+/// It is a file in /dev/shm (`beemu-nvarena-<pid>`), so that a tool on the
+/// host can share it: that is how the copying was worked out.
+fn arena(dev: &Device) -> Option<(*mut u8, usize)> {
+    let asked = std::env::var("BEEMU_NVARENA").ok().and_then(|v| v.parse::<u64>().ok());
+    let mib = asked.or(std::env::var_os("BEEMU_NVSCAN").map(|_| 64)).filter(|&m| m > 0)?;
+    let path = format!("/dev/shm/beemu-nvarena-{}", std::process::id());
+    let size = mib << 20;
+    let made = (|| -> std::io::Result<*mut u8> {
+        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path)?;
+        f.set_len(size)?;
+        // SAFETY: a fresh shared mapping of a file just sized to `size`.
+        let at = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_POPULATE,
+                f.as_raw_fd(),
+                0,
+            )
+        };
+        if at == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the mapping is never unmapped: it lasts as long as the
+        // process, which is as long as the device is open.
+        unsafe { dev.map_dma(ARENA_IOVA, size, at.cast())? };
+        Ok(at.cast())
+    })();
+    match made {
+        Ok(at) => {
+            eprintln!("beemu: passthrough: {mib} MiB for the card at {ARENA_IOVA:#x}, shared as {path}");
+            Some((at, size as usize))
+        }
+        Err(e) => {
+            eprintln!("beemu: passthrough: no arena for the card ({e})");
+            None
         }
     }
 }

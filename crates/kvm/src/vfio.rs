@@ -184,6 +184,19 @@ pub struct Device {
 }
 
 impl Device {
+    /// Let the device reach `size` bytes of this process's memory at bus
+    /// address `iova`, besides the guest's RAM: memory the guest does not
+    /// know of, for the device to be told to write into from outside it.
+    ///
+    /// # Safety
+    /// `vaddr..vaddr + size` must stay mapped for as long as the device is
+    /// open: the kernel pins the pages, and the device writes to them
+    /// whether or not anything here still holds them.
+    pub unsafe fn map_dma(&self, iova: u64, size: u64, vaddr: *mut u8) -> io::Result<()> {
+        let mut map = DmaMap { argsz: 32, flags: DMA_MAP_READ | DMA_MAP_WRITE, vaddr: vaddr as u64, iova, size };
+        ioctl(self._container.as_raw_fd(), VFIO_IOMMU_MAP_DMA, &mut map).map(|_| ())
+    }
+
     /// Open `name` (`0000:01:00.0`) from its IOMMU group, put the group in a
     /// container whose IOMMU maps guest memory, and reset the device.
     ///

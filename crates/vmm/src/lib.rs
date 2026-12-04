@@ -54,6 +54,10 @@ pub mod ddc;
 /// memory by the tags on their pages.
 pub mod stream;
 
+/// The picture a passed-through NVIDIA card is showing, copied off the card
+/// by a channel of our own beside its driver's.
+pub mod nvscan;
+
 /// Optional developer bring-up harness: load a Linux `bzImage` directly via the
 /// x86 boot protocol (our own loader). This is a convenience for CPU validation,
 /// analogous to QEMU's `-kernel`; it is NOT the machine's boot architecture. The

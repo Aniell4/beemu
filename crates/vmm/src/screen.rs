@@ -91,6 +91,9 @@ pub struct Screen {
     /// Set when the region read as gone, so the window hears of it at once
     /// rather than by noticing that frames have stopped.
     stream_gone: AtomicBool,
+    /// Frames copied off a passed-through card itself, when there is one
+    /// being asked for them: see [`crate::nvscan`].
+    scanout: std::sync::OnceLock<Arc<crate::nvscan::Share>>,
 }
 
 /// A frame copied out of guest memory, whole.
@@ -134,7 +137,13 @@ impl Screen {
             fetched: std::sync::Mutex::new(None),
             spare: std::sync::Mutex::new(Vec::new()),
             stream_gone: AtomicBool::new(false),
+            scanout: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Take the picture from a passed-through card whenever it has one.
+    pub fn set_scanout(&self, share: Arc<crate::nvscan::Share>) {
+        let _ = self.scanout.set(share);
     }
 
     /// Say where the guest's memory is, so frames sent through it are found.
@@ -394,6 +403,9 @@ fn run_window(
     let mut stream_shown = 0u64;
     // Which picture of the guest's pointer the window has; zero is none.
     let mut stream_shape = 0u32;
+    // The last frame copied off a passed-through card, and when it came.
+    let mut card_frame: Vec<u8> = Vec::new();
+    let mut card_seen: Option<std::time::Instant> = None;
     let mut sent = false;
 
     while !screen.quit.load(Ordering::Relaxed) {
@@ -405,6 +417,9 @@ fn run_window(
                 visible = true;
                 crate::audio::set_audible(true);
             } else {
+                if let Some(share) = screen.scanout.get() {
+                    share.wanted.store(false, Ordering::Release);
+                }
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 continue;
             }
@@ -419,6 +434,28 @@ fn run_window(
         // the adapter for as long as they keep coming: they are the same
         // picture sooner and more often. A second without one and the
         // adapter has it back — the program was closed, or has stopped.
+        // A frame copied off a passed-through card comes before either: it
+        // is what the card is really showing, which a program in the guest
+        // may not be allowed to see (a UAC prompt, the logon screen) and
+        // the adapter never does. A second without one and the others have
+        // the window back.
+        let mut carding = false;
+        if let Some(share) = screen.scanout.get() {
+            share.wanted.store(true, Ordering::Release);
+            let taken = share.latest.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(f) = taken {
+                let done = std::mem::replace(&mut card_frame, f.bytes);
+                let mut spare = share.spare.lock().unwrap_or_else(|e| e.into_inner());
+                if spare.len() < 2 {
+                    spare.push(done);
+                }
+                drop(spare);
+                display.present_packed(&card_frame, f.width, f.height, beemu_host_ui::Packed::Bgrx);
+                card_seen = Some(frame_start);
+            }
+            carding = card_seen.is_some_and(|t| frame_start.duration_since(t) < std::time::Duration::from_secs(1));
+        }
+
         let mut streaming = false;
         if let Some(r) = screen.stream() {
             if !stream.as_ref().is_some_and(|s| Arc::ptr_eq(s, &r)) {
@@ -479,7 +516,12 @@ fn run_window(
                         Format::Nv12 => beemu_host_ui::Packed::Nv12,
                         Format::I420 => beemu_host_ui::Packed::I420,
                     };
-                    display.present_packed(&stream_frame, r.width, r.height, layout);
+                    // The program's frames are still counted while the card's
+                    // own are shown instead: it is where the pointer comes
+                    // from, and the picture to fall back to.
+                    if !carding {
+                        display.present_packed(&stream_frame, r.width, r.height, layout);
+                    }
                     streaming = true;
                 }
                 Read::Same | Read::Torn => {
@@ -509,7 +551,7 @@ fn run_window(
         // can change between any two frames — a bootloader draws text, the
         // kernel switches to a framebuffer, and a desktop never goes back.
         match screen.mode.get() {
-            _ if streaming => {}
+            _ if streaming || carding => {}
             Some(m) => {
                 if let Some(px) = screen.pixels(&m) {
                     display.present_framebuffer(px, m.width, m.height, m.bpp, m.stride);

@@ -3931,6 +3931,29 @@ fn run_on_hardware(
         )
         .with_ram(mem.as_ptr(), mem.len())
     });
+    // The card's own picture, copied off it by a channel beside its
+    // driver's (`BEEMU_NVSCAN`): what shows a UAC prompt or a logon screen,
+    // which nothing running in the guest is allowed to capture.
+    if std::env::var_os("BEEMU_NVSCAN").is_some() {
+        match passthrough.as_ref().and_then(|p| p.borrow().scan_card()) {
+            Some(card) => {
+                let share = std::sync::Arc::new(beemu::nvscan::Share {
+                    latest: std::sync::Mutex::new(None),
+                    spare: std::sync::Mutex::new(Vec::new()),
+                    wanted: std::sync::atomic::AtomicBool::new(false),
+                    quit: std::sync::atomic::AtomicBool::new(false),
+                });
+                screen.set_scanout(share.clone());
+                let spawned =
+                    std::thread::Builder::new().name("nv-scanout".into()).spawn(move || beemu::nvscan::run(card, share));
+                if let Err(e) = spawned {
+                    eprintln!("beemu: no thread to copy the card's picture: {e}");
+                }
+            }
+            None => eprintln!("beemu: BEEMU_NVSCAN wants a started NVIDIA card and an arena for it; there is none"),
+        }
+    }
+
     // The machine's controls, for a dashboard or anything else on this host
     // that wants to see the screen, type, or press the power button. Kept
     // alive to the end of the run: dropping it takes the controls away.
