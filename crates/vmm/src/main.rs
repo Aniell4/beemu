@@ -3966,7 +3966,7 @@ fn run_on_hardware(
                 card_share = Some(share.clone());
                 screen.set_scanout(share.clone());
                 if let Some(p) = &passthrough {
-                    p.borrow_mut().set_scan(card.clone(), share.clone());
+                    p.borrow_mut().set_scan(share.clone());
                 }
                 let spawned =
                     std::thread::Builder::new().name("nv-scanout".into()).spawn(move || beemu::nvscan::run(card, share));

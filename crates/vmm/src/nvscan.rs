@@ -83,9 +83,19 @@ const DST_POINTER: u64 = 0x8_0000;
 /// channel of the first head, which on this card is channel 17. It cannot
 /// be read back, so the page is trapped and the writes noted.
 const POINTER_AT: u64 = 0x65_1084;
-/// The pages of BAR0 the guest's accesses must trap on while this runs: the
-/// one the run lists are committed through, and the pointer's.
-pub const TRAP_PAGES: [u64; 2] = [0x2000, 0x65_1000];
+/// The pages of BAR0 the guest's accesses must trap on while this runs:
+/// the pointer's, which is written when the pointer moves and at no other
+/// time.
+///
+/// The page the run lists are committed through (0x2000) was trapped too,
+/// for a while, so that the driver's commit could be followed by ours at
+/// once. It is the page the driver's interrupt handler reads on every
+/// interrupt and polls in a loop whenever it waits for the card, with the
+/// processor held; each read became a round trip through this process, a
+/// few hundred times slower, and Windows stopped with
+/// DPC_WATCHDOG_VIOLATION at the next logon. Menus and boot were slower
+/// for it as well. Nothing on a page the driver polls is to be trapped.
+pub const TRAP_PAGES: [u64; 1] = [0x65_1000];
 
 /// What the window, the copying thread and the trapped registers share.
 pub struct Share {
@@ -108,20 +118,11 @@ pub struct Share {
     pub pointer_on: AtomicBool,
     /// The pointer's picture, replaced when the card's changes.
     pub pointer: Mutex<Option<Arc<Pointer>>>,
-    /// Whether the channel is up: the trapped registers leave the card
-    /// alone until it is.
+    /// Whether the channel is up.
     up: AtomicBool,
     /// Held to read through the PRAMIN window, to move it, or to commit a
-    /// run list: the copying thread and a processor's trapped write would
-    /// otherwise each find the window where the other had put it.
+    /// run list.
     lock: Mutex<()>,
-    /// The run list the driver believes the copy engine is running: what it
-    /// last committed, base register and length. Its reads are answered
-    /// with these, not with ours.
-    theirs: std::sync::atomic::AtomicU64,
-    /// What the driver last wrote to the register a run list's address is
-    /// handed over in, with bit 32 set once it has written any.
-    their_2270: std::sync::atomic::AtomicU64,
 }
 
 impl Share {
@@ -138,8 +139,6 @@ impl Share {
             pointer: Mutex::new(None),
             up: AtomicBool::new(false),
             lock: Mutex::new(()),
-            theirs: std::sync::atomic::AtomicU64::new(0),
-            their_2270: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -232,52 +231,12 @@ pub struct Pointer {
 }
 
 /// The guest wrote `val` to the trapped register at `off` in BAR0, and the
-/// card has it.
-///
-/// The pointer's place is noted. A run list committed for the copy engine
-/// is followed at once by ours, the driver's with this channel added. The
-/// driver commits one whenever its channels on the engine change, and the
-/// card then runs that list, which this channel is not on. Noticing from
-/// the copying thread a moment later worked, but left a moment in which
-/// the list being run was a copy of the driver's *previous* one, naming a
-/// channel the driver might just have torn down. Here the copy is taken at
-/// the very write that replaces it.
-pub fn wrote(card: &Card, share: &Share, off: u64, val: u32) {
+/// card has it: the pointer's place is noted.
+pub fn wrote(share: &Share, off: u64, val: u32) {
     use std::sync::atomic::Ordering::Relaxed;
-    match off {
-        POINTER_AT => {
-            share.pointer_at.store(val, Relaxed);
-            share.pointer_moves.fetch_add(1, Relaxed);
-        }
-        0x2270 => share.their_2270.store(1 << 32 | u64::from(val), Relaxed),
-        0x2274 if (val >> 20) & 0xF == RUNL && share.up.load(Ordering::Acquire) => {
-            let _held = share.lock.lock().unwrap_or_else(|e| e.into_inner());
-            card.join(share);
-        }
-        _ => {}
-    }
-}
-
-/// What the guest is to read from the trapped register at `off`, the card
-/// having said `real`: the driver's own run list where the card would name
-/// ours.
-pub fn read(share: &Share, off: u64, real: u32) -> u32 {
-    use std::sync::atomic::Ordering::Relaxed;
-    if !share.up.load(Ordering::Acquire) {
-        return real;
-    }
-    let theirs = share.theirs.load(Relaxed);
-    let reg = 0x2280 + u64::from(RUNL) * 8;
-    match off {
-        0x2270 => match share.their_2270.load(Relaxed) {
-            v if v >> 32 != 0 => v as u32,
-            _ => real,
-        },
-        o if o == reg && theirs != 0 => theirs as u32,
-        // The length is the driver's; whether a commit is still being
-        // taken up is the card's to say.
-        o if o == reg + 4 && theirs != 0 => (real & !0xFFFF) | (theirs >> 32) as u32 & 0xFFFF,
-        _ => real,
+    if off == POINTER_AT {
+        share.pointer_at.store(val, Relaxed);
+        share.pointer_moves.fetch_add(1, Relaxed);
     }
 }
 
@@ -518,11 +477,14 @@ impl Card {
     /// that is not ours. The driver's list is in card memory, read through
     /// the PRAMIN window moved there and put straight back.
     ///
-    /// Called with `Share::lock` held: from [`wrote`], at the driver's own
-    /// commit, and from the copying thread, which is how the channel gets
-    /// on the list the first time and what puts it back should a commit
-    /// ever get past the trap.
-    fn join(&self, share: &Share) -> bool {
+    /// Between the driver committing its list and this noticing, the card
+    /// runs the driver's list and this channel waits: a frame late, no
+    /// more. What this commits is a copy of the list the driver has just
+    /// committed, never of an older one. (Following the driver's commit at
+    /// the very write, by trapping it, was tried: see `TRAP_PAGES`.)
+    ///
+    /// Called with `Share::lock` held.
+    fn join(&self) -> bool {
         let reg = 0x2280 + RUNL as usize * 8;
         let base = self.r(reg);
         if base == self.runl_word() {
@@ -532,7 +494,6 @@ impl Card {
         if !(1..=400).contains(&n) || base >> 28 != 0 || self.r(0x1700) != WINDOW_HOME {
             return false;
         }
-        share.theirs.store(n << 32 | u64::from(base), Ordering::Relaxed);
         // The card is still taking up the driver's list, if this is on the
         // heels of its commit: one at a time.
         let began = Instant::now();
@@ -921,7 +882,7 @@ pub fn run(card: Arc<Card>, share: Arc<Share>) {
         }
         let (joined, shown, pointer) = {
             let _held = held();
-            (card.join(&share), card.shown(), card.pointer())
+            (card.join(), card.shown(), card.pointer())
         };
         if !joined {
             nap(2_000);

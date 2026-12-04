@@ -125,7 +125,7 @@ pub struct Passthrough {
     arena: Option<(*mut u8, usize)>,
     /// The card's picture being copied off it ([`crate::nvscan`]), once
     /// that has been started: what a few trapped registers are told of.
-    scan: Option<(std::sync::Arc<crate::nvscan::Card>, std::sync::Arc<crate::nvscan::Share>)>,
+    scan: Option<std::sync::Arc<crate::nvscan::Share>>,
     /// Trapped pages that are not being watched: nothing is logged or
     /// counted for them. The pointer's register is written at the rate a
     /// mouse reports.
@@ -481,8 +481,8 @@ impl Passthrough {
 
     /// The card's picture is being copied off it: tell `nvscan` of what
     /// the guest does to the registers it has trapped.
-    pub fn set_scan(&mut self, card: std::sync::Arc<crate::nvscan::Card>, share: std::sync::Arc<crate::nvscan::Share>) {
-        self.scan = Some((card, share));
+    pub fn set_scan(&mut self, share: std::sync::Arc<crate::nvscan::Share>) {
+        self.scan = Some(share);
     }
 
     /// What the run loop has to do now.
@@ -687,9 +687,6 @@ impl Mmio for Traps {
                     val ^= 0x4000;
                 }
             }
-            if let (Some((_, share)), 4) = (&p.scan, len) {
-                val = u64::from(crate::nvscan::read(share, off, val as u32));
-            }
             p.watch(off, false, val, len);
             return val;
         }
@@ -721,8 +718,8 @@ impl Mmio for Traps {
         if let Some(off) = p.watched_at(at) {
             p.watch(off, true, val, len);
             let _ = p.dev.write(REGION_BAR0, off, &val.to_le_bytes()[..usize::from(len)]);
-            if let (Some((card, share)), 4) = (&p.scan, len) {
-                crate::nvscan::wrote(card, share, off, val as u32);
+            if let (Some(share), 4) = (&p.scan, len) {
+                crate::nvscan::wrote(share, off, val as u32);
             }
             return;
         }
