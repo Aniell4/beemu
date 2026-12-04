@@ -47,6 +47,10 @@ pub mod identity;
 /// wait on each other.
 pub mod screen;
 
+/// Frames a program in the guest hands the window itself, found in guest
+/// memory by the tags on their pages.
+pub mod stream;
+
 /// Optional developer bring-up harness: load a Linux `bzImage` directly via the
 /// x86 boot protocol (our own loader). This is a convenience for CPU validation,
 /// analogous to QEMU's `-kernel`; it is NOT the machine's boot architecture. The

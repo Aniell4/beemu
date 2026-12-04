@@ -112,8 +112,8 @@ pub struct Display {
     texture_creator: &'static sdl2::render::TextureCreator<sdl2::video::WindowContext>,
     /// The texture a graphics mode is drawn through, with the size it was made
     /// for. A mode change builds a new one rather than stretching the old.
-    /// The flag says whether it takes the guest's bytes as they are.
-    gfx: Option<(u32, u32, bool, sdl2::render::Texture<'static>)>,
+    /// And how the bytes it is given are laid out.
+    gfx: Option<(u32, u32, Layout, sdl2::render::Texture<'static>)>,
     /// A sample of the last frame uploaded, and when that was: see
     /// [`Self::present_framebuffer`].
     last_sig: u64,
@@ -148,6 +148,30 @@ pub struct Display {
     swallow_click: bool,
     /// Until when the way out of full screen is written across the top.
     hint_until: Option<std::time::Instant>,
+}
+
+/// How the bytes of a frame are laid out, which decides the texture they go
+/// into and whether they are converted on the way.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// A depth the host does not draw as it is; converted a pixel at a time.
+    Converted,
+    /// Blue, green, red and a spare byte: uploaded as it lies.
+    Bgrx,
+    /// Luma, then interleaved chroma at half size; the host's graphics card
+    /// does the arithmetic.
+    Nv12,
+    /// Luma, then each chroma plane at half size.
+    I420,
+}
+
+/// The layouts a frame sent by a program in the guest may have. See
+/// [`Display::present_packed`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Packed {
+    Bgrx,
+    Nv12,
+    I420,
 }
 
 /// How far down from the window's top edge the pointer brings the
@@ -196,6 +220,15 @@ impl Display {
         // The guest draws its own pointer, and the absolute mouse puts it
         // under the host's; showing both is two arrows, one a frame late.
         sdl.mouse().show_cursor(false);
+        // Frames that arrive as luma and chroma are high-definition video's
+        // and use its arithmetic; SDL assumes the older standard's unless
+        // told, and the reds come out orange.
+        // SAFETY: a plain setter, with SDL initialised just above.
+        unsafe {
+            sdl2::sys::SDL_SetYUVConversionMode(
+                sdl2::sys::SDL_YUV_CONVERSION_MODE::SDL_YUV_CONVERSION_BT709,
+            );
+        }
         // Frames are shown on the monitor's own beat where the host can do
         // that. Timed by sleeping instead, they drift across it: one frame
         // shown twice and the next not at all, a few times a second.
@@ -470,7 +503,6 @@ impl Display {
         if w == 0 || h == 0 {
             return;
         }
-
         // Thirty-two bits a pixel is what every desktop picks, and the
         // guest's bytes are then already a format the host draws: blue,
         // green, red, one spare. They are uploaded as they lie in video
@@ -480,11 +512,36 @@ impl Display {
         let direct = bpp == 32
             && stride as usize >= w as usize * 4
             && src.len() >= stride as usize * (h as usize - 1) + w as usize * 4;
+        let layout = if direct { Layout::Bgrx } else { Layout::Converted };
+        self.draw_frame(src, w, h, bpp, stride, layout);
+    }
+
+    /// Present a frame a program in the guest sent, rows packed end to end
+    /// in one of the layouts the host draws as it is.
+    ///
+    /// Nothing if `src` is shorter than a frame of that shape: it came from
+    /// the guest, which may say anything about its size.
+    pub fn present_packed(&mut self, src: &[u8], w: u32, h: u32, layout: Packed) {
+        let (wu, hu) = (w as usize, h as usize);
+        let chroma = wu.div_ceil(2) * hu.div_ceil(2) * 2;
+        let (layout, need, bpp, stride) = match layout {
+            Packed::Bgrx => (Layout::Bgrx, wu * hu * 4, 32, w * 4),
+            Packed::Nv12 => (Layout::Nv12, wu * hu + chroma, 12, w),
+            Packed::I420 => (Layout::I420, wu * hu + chroma, 12, w),
+        };
+        if w == 0 || h == 0 || src.len() < need {
+            return;
+        }
+        self.draw_frame(src, w, h, bpp, stride, layout);
+    }
+
+    fn draw_frame(&mut self, src: &[u8], w: u32, h: u32, bpp: u16, stride: u32, layout: Layout) {
+        let direct = layout != Layout::Converted;
 
         // A mode change gets a texture of its own size, and the window is
         // resized to match rather than scaling a smaller image up.
         let need_new =
-            !matches!(self.gfx, Some((tw, th, td, _)) if tw == w && th == h && td == direct);
+            !matches!(self.gfx, Some((tw, th, tl, _)) if tw == w && th == h && tl == layout);
 
         // The window asks for a frame as often as the host's monitor shows
         // one, which may be four times as often as the guest draws one. A
@@ -509,12 +566,13 @@ impl Display {
 
         if need_new {
             let tex = match self.texture_creator.create_texture_streaming(
-                if direct {
+                match layout {
                     // "RGB888" is SDL's name for a 32-bit word of spare,
                     // red, green, blue — little-endian, the bytes above.
-                    sdl2::pixels::PixelFormatEnum::RGB888
-                } else {
-                    sdl2::pixels::PixelFormatEnum::RGB24
+                    Layout::Bgrx => sdl2::pixels::PixelFormatEnum::RGB888,
+                    Layout::Converted => sdl2::pixels::PixelFormatEnum::RGB24,
+                    Layout::Nv12 => sdl2::pixels::PixelFormatEnum::NV12,
+                    Layout::I420 => sdl2::pixels::PixelFormatEnum::IYUV,
                 },
                 w,
                 h,
@@ -544,7 +602,7 @@ impl Display {
                 }
                 let _ = self.canvas.window_mut().set_size(ww.max(1), wh.max(1));
             }
-            self.gfx = Some((w, h, direct, tex));
+            self.gfx = Some((w, h, layout, tex));
             self.gfx_buf = if direct {
                 Vec::new()
             } else {

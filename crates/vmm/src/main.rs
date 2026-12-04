@@ -3929,6 +3929,7 @@ fn run_on_hardware(
             vram.len(),
             gpu.borrow().mode_share(),
         )
+        .with_ram(mem.as_ptr(), mem.len())
     });
     // The machine's controls, for a dashboard or anything else on this host
     // that wants to see the screen, type, or press the power button. Kept

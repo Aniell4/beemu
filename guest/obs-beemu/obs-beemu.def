@@ -1,0 +1,8 @@
+; What OBS looks for in a plugin, and nothing else. OBS's headers mark these
+; for export in a way only Microsoft's compiler honours; without this list
+; the DLL exports nothing and OBS passes it over without a word.
+EXPORTS
+    obs_module_load
+    obs_module_set_pointer
+    obs_module_ver
+    obs_module_description

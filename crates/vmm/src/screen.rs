@@ -76,6 +76,13 @@ pub struct Screen {
     waker: std::sync::OnceLock<beemu_kvm::VcpuWaker>,
     /// Whether the window is wanted on screen.
     want_window: AtomicBool,
+    /// All of the guest's memory, for finding frames a program in it sends
+    /// (see [`crate::stream`]). Nothing, for a machine that has none mapped.
+    ram: (*const u8, usize),
+    /// The region such a program keeps its frames in, once found.
+    stream: std::sync::Mutex<Option<Arc<crate::stream::Region>>>,
+    /// Whether a thread is out looking for one.
+    seeking: AtomicBool,
 }
 
 // SAFETY: `fb` points into a mapping that outlives both threads and is never
@@ -106,6 +113,73 @@ impl Screen {
             window_thread: AtomicBool::new(false),
             want_window: AtomicBool::new(false),
             waker: std::sync::OnceLock::new(),
+            ram: (std::ptr::null(), 0),
+            stream: std::sync::Mutex::new(None),
+            seeking: AtomicBool::new(false),
+        }
+    }
+
+    /// Say where the guest's memory is, so frames sent through it are found.
+    ///
+    /// # Safety
+    /// `ram` must be the host address of `len` bytes of guest memory, live
+    /// for as long as this value.
+    pub unsafe fn with_ram(mut self, ram: *const u8, len: usize) -> Self {
+        self.ram = (ram, len);
+        self
+    }
+
+    /// The region a program in the guest is sending frames through, if one
+    /// has been found.
+    fn stream(&self) -> Option<Arc<crate::stream::Region>> {
+        self.stream.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Forget the region: it has gone, or gone quiet.
+    fn drop_stream(&self) {
+        *self.stream.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Look for a region every couple of seconds for as long as there is a
+    /// window and no region, on a thread of its own.
+    ///
+    /// Looking means reading the first bytes of every page the guest has —
+    /// a tenth of a second for eight gigabytes. On the window's thread that
+    /// was a frame held for a tenth of a second, every time.
+    fn seek_streams(self: &Arc<Self>) {
+        if self.ram.1 == 0 || self.seeking.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let screen = self.clone();
+        let spawned = std::thread::Builder::new().name("stream-seek".into()).spawn(move || {
+            while !screen.quit.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                if !screen.want_window.load(Ordering::Acquire) || screen.stream().is_some() {
+                    continue;
+                }
+                // SAFETY: guest memory, mapped for as long as the screen is:
+                // see `with_ram`.
+                if let Some(r) = unsafe { crate::stream::Region::find(screen.ram.0, screen.ram.1) } {
+                    // Only one that is being written. A program that died
+                    // leaves its region behind, tags and last frame and
+                    // all, and it would be found again every time: its
+                    // last frame flashed up over the screen every two
+                    // seconds for as long as the memory went unused.
+                    let before = r.latest();
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    if r.latest() == before {
+                        continue;
+                    }
+                    eprintln!(
+                        "beemu: frames from the guest: {}x{} {:?}",
+                        r.width, r.height, r.format
+                    );
+                    *screen.stream.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(r));
+                }
+            }
+        });
+        if spawned.is_err() {
+            self.seeking.store(false, Ordering::Release);
         }
     }
 
@@ -197,6 +271,7 @@ pub fn run(
     if screen.window_thread.swap(true, Ordering::AcqRel) {
         return;
     }
+    screen.seek_streams();
     run_window(&screen, keys, frame_interval, owns_machine);
 }
 
@@ -224,6 +299,16 @@ fn run_window(
     let mut vga = beemu_gpu::VgaText::new();
     let mut visible = true;
     crate::audio::set_audible(true);
+    // The region frames are being taken from, the last frame taken, when,
+    // and somewhere to copy one to.
+    let mut stream: Option<Arc<crate::stream::Region>> = None;
+    let mut stream_last = 0u64;
+    let mut stream_seen = std::time::Instant::now();
+    let mut stream_frame: Vec<u8> = Vec::new();
+    // And for the account given when the frames stop: when they began and
+    // how many were shown.
+    let mut stream_began = stream_seen;
+    let mut stream_shown = 0u64;
     let mut sent = false;
 
     while !screen.quit.load(Ordering::Relaxed) {
@@ -245,10 +330,58 @@ fn run_window(
         // a drawing: see `Display::present_framebuffer`.
         let frame_interval = display.frame_interval().min(frame_interval);
 
+        // Frames a program in the guest is sending take the window over from
+        // the adapter for as long as they keep coming: they are the same
+        // picture sooner and more often. A second without one and the
+        // adapter has it back — the program was closed, or has stopped.
+        let mut streaming = false;
+        if let Some(r) = screen.stream() {
+            if !stream.as_ref().is_some_and(|s| Arc::ptr_eq(s, &r)) {
+                stream = Some(r.clone());
+                stream_last = 0;
+                stream_seen = frame_start;
+                stream_began = frame_start;
+                stream_shown = 0;
+            }
+            use crate::stream::{Format, Read};
+            match r.read(stream_last, &mut stream_frame) {
+                Read::Frame(n) => {
+                    stream_last = n;
+                    stream_seen = frame_start;
+                    stream_shown += 1;
+                    let layout = match r.format {
+                        Format::Bgrx => beemu_host_ui::Packed::Bgrx,
+                        Format::Nv12 => beemu_host_ui::Packed::Nv12,
+                        Format::I420 => beemu_host_ui::Packed::I420,
+                    };
+                    display.present_packed(&stream_frame, r.width, r.height, layout);
+                    streaming = true;
+                }
+                Read::Same | Read::Torn => {
+                    streaming = frame_start.duration_since(stream_seen)
+                        < std::time::Duration::from_secs(1);
+                }
+                Read::Gone => {}
+            }
+            if !streaming {
+                // How it went, for whoever is tuning the sending end: the
+                // rate shown is the lower of what was sent and what the
+                // host's monitor shows.
+                let took = stream_seen.duration_since(stream_began).as_secs_f64();
+                eprintln!(
+                    "beemu: frames from the guest have stopped: {stream_shown} shown in {took:.1} s ({:.0} a second), the last numbered {stream_last}",
+                    stream_shown as f64 / took.max(0.001)
+                );
+                screen.drop_stream();
+                stream = None;
+            }
+        }
+
         // Which of the two the adapter is doing is the guest's choice, and it
         // can change between any two frames — a bootloader draws text, the
         // kernel switches to a framebuffer, and a desktop never goes back.
         match screen.mode.get() {
+            _ if streaming => {}
             Some(m) => {
                 if let Some(px) = screen.pixels(&m) {
                     display.present_framebuffer(px, m.width, m.height, m.bpp, m.stride);
