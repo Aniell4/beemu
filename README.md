@@ -1,6 +1,11 @@
 # beemu
 
-<p align="center"><img src="docs/logo.webp" width="280" alt="The beemu logo: an angry bee in front of a gear, between the words BEE and EMU"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.webp">
+    <img src="docs/logo.webp" width="280" alt="The beemu logo: an angry bee in front of a gear, between the words BEE and EMU">
+  </picture>
+</p>
 
 **beemu** (bee emulator) is a from-scratch, full-system x86-64 virtual machine written in Rust.
 
