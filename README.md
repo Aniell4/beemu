@@ -28,7 +28,6 @@ The project page is [aniell4.dev/projects/beemu](https://aniell4.dev/projects/be
 - Paravirtualization (virtio devices are detectable and avoided).
 - Maximum performance at the cost of fidelity. The software engines stay as the reference; under KVM an exit is made cheaper only where the guest still sees the answers a bare processor gives.
 - Running as a Type-2 hypervisor on a host it does not own.
-- Tooling aimed at a particular product. beemu models a machine and is measured against open detectors; what runs in the guest is not its subject.
 
 ## Design summary
 
