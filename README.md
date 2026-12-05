@@ -10,15 +10,16 @@ The name is a homage to [Beemo](https://beemo.gg/), the Discord bot by
 ## Goals
 
 - **Full x86-64 emulation** — real mode → protected mode → long mode, capable of booting Linux and ultimately Windows.
-- **Lowest detectability** — a guest should not be able to tell it is running in a VM. Every fingerprint (CPUID, MSRs, SMBIOS/DMI, ACPI, PCI device IDs, MAC OUI, disk model strings, VBIOS, timing) is driven by a single coherent `MachineProfile` and hardened against deep timing/quirk analysis.
+- **Hardware fidelity** — a guest should not be able to tell beemu from the real PC it models. This is what malware analysis needs, since evasive samples look for a virtual machine before they do anything, and it is the hardest test of how well the hardware is modelled. Every fingerprint (CPUID, MSRs, SMBIOS/DMI, ACPI, PCI device IDs, MAC OUI, disk model strings, VBIOS, timing) is driven by a single coherent `MachineProfile` and checked against deep timing/quirk analysis; *Detection* has the measurements.
 - **No VM escape** — under the software engines the guest physically cannot touch host memory; the host is never a resource the guest can address. Under KVM, and with a passed-through card, the boundary is the processor's and the IOMMU's, as for any hardware-assisted VM.
 - **Learn systems architecture** — built ground-up, not derived from QEMU/Bochs/Hyper-V. Reference implementations are read for understanding, never copied.
 
 ## Non-goals
 
 - Paravirtualization (virtio devices are detectable and avoided).
-- Maximum performance at the cost of stealth. The software engines stay as the reference; under KVM an exit is made cheaper only where the guest still sees the answers a bare processor gives.
+- Maximum performance at the cost of fidelity. The software engines stay as the reference; under KVM an exit is made cheaper only where the guest still sees the answers a bare processor gives.
 - Running as a Type-2 hypervisor on a host it does not own.
+- Tooling aimed at a particular product. beemu models a machine and is measured against open detectors; what runs in the guest is not its subject.
 
 ## Design summary
 
@@ -30,7 +31,7 @@ The name is a homage to [Beemo](https://beemo.gg/), the Discord bot by
 | Target machine | Intel Q370 chipset / Coffee Lake (see `docs/MACHINE_PROFILE.md`) |
 | Firmware | beemu's own: a legacy BIOS, and a UEFI written from scratch in `crates/uefi` (KVM only) |
 | GPU | A VESA framebuffer via a `GpuBackend` trait seam, or the host's graphics card passed through with VFIO; Vulkan translation later |
-| Anti-detection | Deep timing/hardware-quirk evasion (research-grade) |
+| Fidelity | Timing and hardware quirks modelled deeply enough that open VM detectors find nothing, and measured (see *Detection*) |
 
 See `docs/` for the full plan:
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — subsystems, seams, crate layout
