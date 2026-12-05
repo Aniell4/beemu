@@ -7,6 +7,10 @@
 The name is a homage to [Beemo](https://beemo.gg/), the Discord bot by
 [ayubun](https://github.com/ayubun).
 
+The source lives at [rate.pp.ua/Aniell4/beemu](https://rate.pp.ua/Aniell4/beemu)
+and is mirrored at [github.com/Aniell4/beemu](https://github.com/Aniell4/beemu).
+The project page is [aniell4.dev/projects/beemu](https://aniell4.dev/projects/beemu/).
+
 ## Goals
 
 - **Full x86-64 emulation** — real mode → protected mode → long mode, capable of booting Linux and ultimately Windows.
