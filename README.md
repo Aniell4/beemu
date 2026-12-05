@@ -1,5 +1,7 @@
 # beemu
 
+<p align="center"><img src="docs/logo.webp" width="280" alt="The beemu logo: an angry bee in front of a gear, between the words BEE and EMU"></p>
+
 **beemu** (bee emulator) is a from-scratch, full-system x86-64 virtual machine written in Rust.
 
 The name is a homage to [Beemo](https://beemo.gg/), the Discord bot by
@@ -9,13 +11,13 @@ The name is a homage to [Beemo](https://beemo.gg/), the Discord bot by
 
 - **Full x86-64 emulation** — real mode → protected mode → long mode, capable of booting Linux and ultimately Windows.
 - **Lowest detectability** — a guest should not be able to tell it is running in a VM. Every fingerprint (CPUID, MSRs, SMBIOS/DMI, ACPI, PCI device IDs, MAC OUI, disk model strings, VBIOS, timing) is driven by a single coherent `MachineProfile` and hardened against deep timing/quirk analysis.
-- **No VM escape** — pure software emulation means the guest physically cannot touch host memory; the host is never a resource the guest can address.
+- **No VM escape** — under the software engines the guest physically cannot touch host memory; the host is never a resource the guest can address. Under KVM, and with a passed-through card, the boundary is the processor's and the IOMMU's, as for any hardware-assisted VM.
 - **Learn systems architecture** — built ground-up, not derived from QEMU/Bochs/Hyper-V. Reference implementations are read for understanding, never copied.
 
 ## Non-goals
 
 - Paravirtualization (virtio devices are detectable and avoided).
-- Maximum performance at the cost of stealth (a software JIT is preferred over VT-x for the stealthy fast path; VT-x is an optional less-stealthy toggle).
+- Maximum performance at the cost of stealth. The software engines stay as the reference; under KVM an exit is made cheaper only where the guest still sees the answers a bare processor gives.
 - Running as a Type-2 hypervisor on a host it does not own.
 
 ## Design summary
@@ -23,11 +25,11 @@ The name is a homage to [Beemo](https://beemo.gg/), the Discord bot by
 | Axis | Decision |
 |---|---|
 | Language | Rust (memory safety eliminates whole classes of VM-escape bugs in device emulation) |
-| Emulation | **Hybrid**: pure software interpreter first (reference + stealthiest), software JIT (cranelift) and VT-x as swappable `CpuBackend` implementations later |
+| Emulation | **Hybrid**, as swappable `CpuBackend` implementations: the software interpreter (the reference, and the definition of correct behaviour), beemu's own block translator, and the processor itself through KVM |
 | Target ISA | x86-64 (long-mode legacy path required for Windows) |
 | Target machine | Intel Q370 chipset / Coffee Lake (see `docs/MACHINE_PROFILE.md`) |
-| Firmware | BIOS (SeaBIOS) first; UEFI added in Phase 6 for modern Windows |
-| GPU | Framebuffer-only now via a `GpuBackend` trait seam; Vulkan translation later |
+| Firmware | beemu's own: a legacy BIOS, and a UEFI written from scratch in `crates/uefi` (KVM only) |
+| GPU | A VESA framebuffer via a `GpuBackend` trait seam, or the host's graphics card passed through with VFIO; Vulkan translation later |
 | Anti-detection | Deep timing/hardware-quirk evasion (research-grade) |
 
 See `docs/` for the full plan:
@@ -41,10 +43,20 @@ See `docs/` for the full plan:
 **Windows 10 runs under KVM, on beemu's own UEFI firmware, to the desktop and
 in daily use**: online through the emulated Intel 82574L, with sound, USB
 keyboard and an absolute USB pointer, a TPM 2.0 with measured boot, and
-hibernation. The host's graphics card can be given to it (see *Graphics card
-passthrough*). The detector [VMAware](https://github.com/kernelwernel/VMAware)
-2.8.2 finds 2 of its 84 checks and concludes "Running on bare metal"; see
-*Detection* for the two that remain.
+hibernation. **Windows 11 boots too**, with the chipset's DMA remapping unit
+fitted, and with `--vbs on` Windows' own hypervisor launches and VBS runs
+inside the guest (this needs the patched host KVM; see *Host KVM patches*).
+The host's graphics card can be given to it (see *Graphics card
+passthrough*), and a disk may be an NVMe drive the firmware boots from.
+
+Measured on 3 December 2026 with Windows 11, VBS and memory integrity running
+(properties {1,2,3,7}) and a GTX 1050 Ti passed through: Windows reaches
+logon in 82 s (170 to 250 s before the nested-exit work), `CPUID` costs about
+3,200 cycles in the guest (27,000 before), the guest clock is exact against
+the host, and the detector [VMAware](https://github.com/kernelwernel/VMAware)
+2.8.2 found 1 of its 84 checks. On 5 December, with the guest's display
+coming from the passed-through card itself, it finds none of the 84 and
+concludes "Running on bare metal"; see *Detection*.
 
 The software interpreter, the original engine, boots Linux; that milestone is
 below.
@@ -159,6 +171,17 @@ preferred mode. `--network beemu0` (the only interface used) or
 `--no-network`. `--passthrough 0000:01:00.0` gives the machine that host PCI
 device; `none` gives it none.
 
+Further options:
+
+| Option | What it does |
+|---|---|
+| `--nvme path[:size[:ro]]` | An NVMe drive in an M.2 slot, which is the disk the machine boots. `--sata` and `--disk` take the same form |
+| `--vbs on` | The guest runs Windows' hypervisor for VBS/HVCI. The host's CPUID timing compensation is switched off for it, because the secure kernel's TSC synchronisation does not survive the compensated clock |
+| `--monitor <edid file>` | A monitor for the passed-through card to find on its HDMI port, for a card with nothing plugged in or with dead ports. Without one its driver lights no display |
+| `--card-screen on` | Show what the passed-through card itself is showing, at the card's own resolution and rate, in place of the firmware display's picture |
+| `--pin-cpus on` | Give each guest processor a host processor of its own, in pairs that share a core as the guest is told they do |
+| `--keyboard-like vid:pid`, `--mouse-like vid:pid` | Model the machine's keyboard and mouse on ones plugged into this host: the same descriptors and reports, read from the host at each start |
+
 Saved machines are `key = value` files in `~/.local/share/beemu/machines/`.
 `beemu --dashboard` serves a page on `http://127.0.0.1:8642/` (`--port` to
 change it) that lists them, starts them, shows each running machine's screen
@@ -183,22 +206,56 @@ driver (NVIDIA's, for a GeForce). It sits behind a chipset root port at
 00:1B.0, on bus 04, with all of guest memory mapped for its DMA and its
 interrupts delivered by the kernel. The device must be bound to `vfio-pci` on
 the host before the machine starts, which means booting the host so that its
-own driver never takes it. The beemu window still shows the emulated display,
-not the card's outputs.
+own driver never takes it. By default the beemu window shows the emulated
+display.
+
+`--monitor <edid file>` gives a card with dead or empty ports a monitor to
+find. The driver looks for one by working the port's two data-channel wires
+through a register; beemu answers that register with a model of the monitor's
+end (`crates/vmm/src/ddc.rs`) and reads the hot-plug line as plugged. Nothing
+is installed in the guest. Worked out on a GTX 1050 Ti: with an EDID for
+1920x1080 at 240 Hz, Windows reports the card driving that mode.
+
+`--card-screen on` shows the card's own picture in the window. The frame on
+screen is copied off the card through a channel of beemu's own on the card's
+copy engine, in about three milliseconds, and the pointer is taken from the
+register the driver writes it to. It needs nothing in the guest, and it shows
+the screens nothing running in the guest may capture, such as a UAC prompt or
+the logon screen. NVIDIA cards only.
+
+### Frames from a program in the guest
+
+Without a passed-through card's picture, the guest's screen is the basic
+display adapter's, sixty frames a second however fast a program draws. A
+program in the guest that has frames sooner can hand them to the window:
+it keeps them in locked memory with a tag at the start of each page, and
+beemu, which maps all guest memory already, finds the pages by their tags.
+`guest/beemufb` is the writing end and a test picture; `guest/obs-beemu` is an
+OBS output plugin built on it. The sender also reports the pointer's place
+and shape, so the window draws the pointer over whatever frame it has.
 
 ### Detection
 
-What VMAware 2.8.2 still finds, and why:
+On 5 December 2026 VMAware 2.8.2 finds 0 of its 84 checks and concludes
+"Running on bare metal". That run was Windows 11 with VBS and memory
+integrity configured on, a GTX 1050 Ti passed through, the guest's display
+coming from the card (`--monitor`, `--card-screen`), and the patched host KVM
+loaded. It is a result for that configuration, not for every way of running
+beemu.
+
+The two checks it found on 2 December, and what became of them:
 
 - **Virtual GPU.** It asks whether the primary display supports gamma ramps;
   the emulated display runs Windows' Basic Display driver, which does not.
-  With a monitor on a passed-through card, the card would be primary.
+  With `--monitor` the passed-through card has a monitor and is the primary
+  display, so the real card's driver answers. Not found on 5 December. A
+  machine shown through the emulated display should still be found by it.
 - **Timing.** It times `CPUID` against a fence sequence, using a counting
-  thread on another processor as its clock. On Intel processors `CPUID`
-  always leaves the guest under VT-x, and the round trip alone costs more
-  than the check allows (measured: 25.8 times the reference, against a limit
-  of 2.75). Its clock is not the TSC, so adjusting the guest's TSC does not
-  hide it. Every hypervisor on Intel hardware is found by this check.
+  thread on another processor as its clock, so adjusting the guest's TSC does
+  not hide it. On 2 December the round trip measured 25.8 times the
+  reference, against a limit of 2.75. Every measurement in the commit log
+  since `db-passthrough.patch` (3 December) no longer finds it; `CPUID` in
+  the guest went from about 27,000 cycles to about 3,200 over the same work.
 
 A different form of the same probe — pairing `CPUID` with `RDTSC` — is what
 `scripts/host-kvm/cpuid-timing.patch` answers. The host TSC a nested guest
@@ -208,10 +265,43 @@ entry, not an accumulating correction, so the guest's clock still tracks
 wall time; the fixed part of the exit is a module parameter,
 `lab_cpuid_cost`, because the handler cannot measure the exit around itself.
 
-Two checks pass only with a patched host KVM: an Intel processor that
-single-steps onto a hardware breakpoint reports both causes in DR6, and the
-`CPUID`/`RDTSC` pairing has the round trip taken out of the guest's clock.
+Three checks pass only with a patched host KVM: an Intel processor that
+single-steps onto a hardware breakpoint reports both causes in DR6; the
+`CPUID`/`RDTSC` pairing has the round trip taken out of the guest's clock;
+and a single-stepped instruction, which VMAware times against a
+software-raised exception, costs the same as on a processor (ratio 1.01,
+from 6.5) because the guest's `#DB` is delivered natively.
 `scripts/host-kvm/build.sh` rebuilds the running Ubuntu kernel's KVM modules
 from Ubuntu's own source with those changes, and installs them for that
 kernel only. After a kernel update, run it again (`--load` reloads KVM when
 no machine is running; `--remove` returns to the stock modules).
+
+### Host KVM patches
+
+`scripts/host-kvm/` holds the changes `build.sh` applies:
+
+| Patch | What it is for |
+|---|---|
+| `00-mbec-backport.patch` | Nested MBEC (Paolo Bonzini's series, rebased onto Ubuntu's 7.0). Without it Hyper-V emulates MBEC for HVCI and every system call faults to it |
+| `singlestep-breakpoint.patch` | A single step onto a hardware breakpoint reports both causes in DR6 |
+| `cpuid-timing.patch` | The `CPUID` round trip taken out of a nested guest's clock. Switched off for a `--vbs` guest |
+| `db-passthrough.patch` | The guest's `#DB` delivered natively |
+| `tune-nested-exits.patch` | Under Windows' own hypervisor, L0 answers what L1 has been seen to answer the same way (`CPUID`, side-effect-free `RDMSR`, descriptor stores, one port read), keeps the guest's performance counters loaded between exits, and makes the round trip itself cheaper |
+
+**What these give up on the host.** Each is a module parameter, so each can
+be put back:
+
+- `db-passthrough.patch` removes the interception that guarded against
+  CVE-2015-8104, a hostile guest wedging a host core. `lab_db_passthrough=0`
+  restores it.
+- `tune-nested-exits.patch` leaves out the IBPB on each L2-to-L1 exit
+  (`lab_nested_ibpb`, off), which removes L1's branch-injection protection
+  from its own guest.
+- `build.sh` changes two host settings that persist across reboots:
+  `/etc/modprobe.d/beemu-kvm.conf` loads `kvm_intel` with
+  `enable_mediated_pmu=1`, and `/etc/sysctl.d/60-beemu-kvm.conf` turns the
+  NMI watchdog off, which gives up the host's hard-lockup detector. While a
+  machine runs, host `perf` cannot profile guest time.
+
+`build.sh --remove` returns to the stock modules and undoes both settings.
+Only run guests you trust on a host patched this way.
