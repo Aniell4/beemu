@@ -415,6 +415,7 @@ fn config_json(c: &MachineConfig) -> String {
                 js(match d.bus {
                     DiskBus::Sata => "sata",
                     DiskBus::Ide => "ide",
+                    DiskBus::Nvme => "nvme",
                 }),
                 d.read_only,
                 meta.is_some(),
@@ -890,7 +891,11 @@ fn save(state: &Mutex<State>, f: &HashMap<String, String>) -> Result<String, Str
             DiskSpec {
                 path: p.next().unwrap_or_default().trim().into(),
                 size_gib: p.next().and_then(|v| v.trim().parse().ok()).unwrap_or(crate::config::DEFAULT_DISK_GIB),
-                bus: if p.next() == Some("ide") { DiskBus::Ide } else { DiskBus::Sata },
+                bus: match p.next() {
+                    Some("ide") => DiskBus::Ide,
+                    Some("nvme") => DiskBus::Nvme,
+                    _ => DiskBus::Sata,
+                },
                 read_only: p.next() == Some("ro"),
             }
         })

@@ -56,6 +56,9 @@ pub mod disk;
 
 /// The SATA controller, which is what a machine of this decade actually has.
 pub mod ahci;
+/// An NVMe solid-state drive, which is where a machine of this decade keeps
+/// its system.
+pub mod nvme;
 
 /// The TPM: the chipset's firmware TPM behind its CRB interface, with a
 /// software engine answering, and the measurements a board makes at boot.

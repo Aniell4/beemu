@@ -14,7 +14,15 @@ use core::ffi::c_void;
 
 pub enum Backend {
     Port(usize),
+    /// The NVMe drive, when the machine has one.
+    Nvme,
     Part { parent: *mut BlockDev, start: u64 },
+}
+
+/// What a device's blocks are finally read from.
+enum Under {
+    Sata(&'static Port),
+    Nvme(&'static crate::nvme::Drive),
 }
 
 #[repr(C)]
@@ -35,21 +43,31 @@ struct DiskDev {
 }
 
 static PORTS: Global<Vec<Port>> = Global::new(Vec::new());
+static NVME: Global<Option<crate::nvme::Drive>> = Global::new(None);
 pub static DEVICES: Global<Vec<*mut BlockDev>> = Global::new(Vec::new());
 
 impl BlockDev {
-    fn port(&self) -> &'static Port {
+    fn under(&self) -> Under {
         match self.backend {
-            Backend::Port(i) => &PORTS.get()[i],
+            Backend::Port(i) => Under::Sata(&PORTS.get()[i]),
+            // Only ever made by `init_nvme`, once the drive is there.
+            Backend::Nvme => Under::Nvme(NVME.get().as_ref().expect("an NVMe device with no drive")),
             // SAFETY: a partition's parent outlives it.
-            Backend::Part { parent, .. } => unsafe { (*parent).port() },
+            Backend::Part { parent, .. } => unsafe { (*parent).under() },
+        }
+    }
+
+    fn flush(&self) -> Result<(), ()> {
+        match self.under() {
+            Under::Sata(p) => p.flush(),
+            Under::Nvme(d) => d.flush(),
         }
     }
 
     /// Where this device's block zero is on the drive.
     fn base(&self) -> u64 {
         match self.backend {
-            Backend::Port(_) => 0,
+            Backend::Port(_) | Backend::Nvme => 0,
             // SAFETY: as above.
             Backend::Part { parent, start } => (unsafe { (*parent).base() }) + start,
         }
@@ -62,7 +80,10 @@ impl BlockDev {
         if lba + n as u64 > self.media.last_block + 1 {
             return Err(());
         }
-        self.port().read(self.base() + lba, buf, n)
+        match self.under() {
+            Under::Sata(p) => p.read(self.base() + lba, buf, n),
+            Under::Nvme(d) => d.read(self.base() + lba, buf, n),
+        }
     }
 
     pub fn write(&self, lba: u64, buf: *const u8, n: usize) -> Result<(), ()> {
@@ -72,7 +93,10 @@ impl BlockDev {
         if lba + n as u64 > self.media.last_block + 1 {
             return Err(());
         }
-        self.port().write(self.base() + lba, buf, n)
+        match self.under() {
+            Under::Sata(p) => p.write(self.base() + lba, buf, n),
+            Under::Nvme(d) => d.write(self.base() + lba, buf, n),
+        }
     }
 
     /// Bytes at a byte offset, through whole blocks.
@@ -185,6 +209,44 @@ pub fn init(controller: &crate::pci::Function) {
         if p.blocks > 0 {
             partitions(dev);
         }
+    }
+}
+
+/// Bring up the NVMe drive and everything on it.
+///
+/// Before the SATA controller's drives, when a machine has both: the
+/// loader takes the first disk with something to boot on it, and a machine
+/// given an NVMe drive keeps its system there.
+pub fn init_nvme(controller: &crate::pci::Function) {
+    let Some(drive) = crate::nvme::init(controller) else {
+        return;
+    };
+    // Behind a root port, as an M.2 drive is: the port is part of its name.
+    let root = Builder::new().pci_root();
+    let root = match controller.parent {
+        Some((dev, fun)) => root.pci(dev, fun),
+        None => root,
+    };
+    let path = root.pci(controller.dev, controller.fun).nvme(1, drive.eui64).finish();
+    let media = BlockIoMedia {
+        media_id: 0,
+        removable_media: 0,
+        media_present: (drive.blocks > 0) as u8,
+        logical_partition: 0,
+        read_only: 0,
+        write_caching: 0,
+        block_size: drive.block_size,
+        io_align: 2,
+        last_block: drive.blocks.saturating_sub(1),
+        lowest_aligned_lba: 0,
+        logical_blocks_per_physical_block: 1,
+        optimal_transfer_length_granularity: 0,
+    };
+    let present = drive.blocks > 0;
+    *NVME.get() = Some(drive);
+    let dev = make(Backend::Nvme, media, path, false);
+    if present {
+        partitions(dev);
     }
 }
 
@@ -305,7 +367,7 @@ unsafe extern "efiapi" fn write_blocks(this: *mut BlockIo, media: u32, lba: u64,
 
 unsafe extern "efiapi" fn flush_blocks(this: *mut BlockIo) -> Status {
     let d = &*(this as *mut BlockDev);
-    match d.port().flush() {
+    match d.flush() {
         Ok(()) => SUCCESS,
         Err(()) => DEVICE_ERROR,
     }

@@ -12,6 +12,7 @@ pub const END: u8 = 0x7F;
 pub const HW_PCI: u8 = 1;
 pub const ACPI_DP: u8 = 1;
 pub const MSG_SATA: u8 = 0x12;
+pub const MSG_NVME: u8 = 0x17;
 pub const MEDIA_HARD_DRIVE: u8 = 1;
 pub const MEDIA_CDROM: u8 = 2;
 pub const MEDIA_FILE_PATH: u8 = 4;
@@ -63,6 +64,15 @@ impl Builder {
         d[..2].copy_from_slice(&port.to_le_bytes());
         d[2..4].copy_from_slice(&0xFFFFu16.to_le_bytes());
         self.node(MESSAGING, MSG_SATA, &d)
+    }
+
+    /// A namespace of an NVMe drive: its number, and the identifier the
+    /// drive gives it.
+    pub fn nvme(self, namespace: u32, eui64: [u8; 8]) -> Self {
+        let mut d = [0u8; 12];
+        d[..4].copy_from_slice(&namespace.to_le_bytes());
+        d[4..].copy_from_slice(&eui64);
+        self.node(MESSAGING, MSG_NVME, &d)
     }
 
     pub fn hard_drive(self, number: u32, start: u64, size: u64, sig: [u8; 16], mbr_type: u8, sig_type: u8) -> Self {

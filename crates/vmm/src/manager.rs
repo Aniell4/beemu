@@ -147,6 +147,7 @@ pub fn render(c: &MachineConfig) -> String {
             match d.bus {
                 DiskBus::Sata => "sata",
                 DiskBus::Ide => "ide",
+                DiskBus::Nvme => "nvme",
             },
             if d.read_only { ":ro" } else { "" }
         ));
@@ -250,6 +251,7 @@ fn parse_disk_line(spec: &str) -> DiskSpec {
         match p {
             "sata" => d.bus = DiskBus::Sata,
             "ide" => d.bus = DiskBus::Ide,
+            "nvme" => d.bus = DiskBus::Nvme,
             "ro" => d.read_only = true,
             n => {
                 if let Ok(v) = n.parse() {
@@ -319,6 +321,7 @@ pub fn launch_command(exe: &Path, c: &MachineConfig) -> Vec<String> {
             match d.bus {
                 DiskBus::Sata => "--sata",
                 DiskBus::Ide => "--disk",
+                DiskBus::Nvme => "--nvme",
             }
             .into(),
         );

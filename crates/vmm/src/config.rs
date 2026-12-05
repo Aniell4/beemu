@@ -55,6 +55,10 @@ pub enum DiskBus {
     /// when the machine had one; it is a SATA disk like the other now, and
     /// the name is what existing machine files say.
     Ide,
+    /// An NVMe drive in an M.2 slot: where the system disk of a machine
+    /// of this decade is, and much the quickest to reach. One, and it is
+    /// the disk the machine boots.
+    Nvme,
 }
 
 /// Which firmware the board starts.
@@ -206,6 +210,10 @@ impl MachineConfig {
             (DiskBus::Ide, "BEEMU_DISK", "BEEMU_DISK_GIB"),
         ] {
             if let Some(path) = var(path) {
+                // The first disk is the NVMe drive when the machine has one
+                // (`BEEMU_NVME`); its path is still the first disk's, which
+                // is what the machine's identity is drawn from.
+                let bus = if bus == DiskBus::Sata && var("BEEMU_NVME").is_some() { DiskBus::Nvme } else { bus };
                 c.disks.push(DiskSpec {
                     path: path.into(),
                     size_gib: num(size).unwrap_or(DEFAULT_DISK_GIB),
@@ -224,6 +232,8 @@ impl MachineConfig {
     pub fn apply_args<I: IntoIterator<Item = String>>(&mut self, args: I) -> Vec<String> {
         let mut rest = Vec::new();
         let mut it = args.into_iter();
+        // Whether a disk has been named here yet: see the disks below.
+        let mut disks_named = false;
         while let Some(a) = it.next() {
             match a.as_str() {
                 "--memory" | "-m" => {
@@ -271,13 +281,24 @@ impl MachineConfig {
                 "--network" => self.network = it.next(),
                 // `--disk path[:size][:bus]`, so a whole disk is one argument
                 // and the common case needs no more than a path.
-                "--disk" | "--sata" => {
+                "--disk" | "--sata" | "--nvme" => {
                     if let Some(spec) = it.next() {
-                        let bus = if a == "--sata" {
-                            DiskBus::Sata
-                        } else {
-                            DiskBus::Ide
+                        let bus = match a.as_str() {
+                            "--sata" => DiskBus::Sata,
+                            "--nvme" => DiskBus::Nvme,
+                            _ => DiskBus::Ide,
                         };
+                        // Disks named here are the machine's disks, in
+                        // place of any the environment named. A machine
+                        // its guest restarts runs again with the same
+                        // arguments and with the environment its first run
+                        // set from them: added together, the system disk
+                        // was there twice, and the second copy took the
+                        // second port — one image, written through two
+                        // drives.
+                        if !std::mem::replace(&mut disks_named, true) {
+                            self.disks.clear();
+                        }
                         self.disks.push(parse_disk(&spec, bus));
                     }
                 }
@@ -306,6 +327,7 @@ impl MachineConfig {
                         match d.bus {
                             DiskBus::Sata => "sata",
                             DiskBus::Ide => "ide",
+                            DiskBus::Nvme => "nvme",
                         }
                     )
                 })
@@ -393,7 +415,13 @@ impl MachineConfig {
         // `sata` disk used to be refused, which left a Windows 11 machine's
         // answer-file disk unattached and its unattended setup reading
         // nothing.
-        let mut slots = self.disks_on(DiskBus::Sata).chain(self.disks_on(DiskBus::Ide));
+        // The NVMe drive first: it takes the first disk's place, name and
+        // all, and a flag says which kind of drive that disk is.
+        flag("BEEMU_NVME", self.disks_on(DiskBus::Nvme).next().is_some());
+        let mut slots = self
+            .disks_on(DiskBus::Nvme)
+            .chain(self.disks_on(DiskBus::Sata))
+            .chain(self.disks_on(DiskBus::Ide));
         for (var, size) in [("BEEMU_SATA", "BEEMU_SATA_GIB"), ("BEEMU_DISK", "BEEMU_DISK_GIB")] {
             match slots.next() {
                 Some(d) => {
@@ -525,6 +553,21 @@ mod tests {
         // would be a disk with no room on it.
         assert_eq!(c.disks[1].size_gib, DEFAULT_DISK_GIB);
         assert_eq!(c.disks[1].bus, DiskBus::Ide);
+    }
+
+    /// A machine its guest restarts is run again with the arguments it was
+    /// given and the environment its first run made of them. Its disks are
+    /// the arguments', once: counted from both, the system disk was
+    /// attached a second time on the next port.
+    #[test]
+    fn a_restarted_machine_has_each_disk_once() {
+        let mut c = MachineConfig {
+            disks: vec![DiskSpec { path: "/tmp/a.img".into(), size_gib: 32, bus: DiskBus::Nvme, read_only: false }],
+            ..MachineConfig::default()
+        };
+        c.apply_args(["--nvme", "/tmp/a.img:32"].map(String::from));
+        assert_eq!(c.disks.len(), 1);
+        assert_eq!(c.disks[0].bus, DiskBus::Nvme);
     }
 
     /// Read-only is part of the disk, not a separate flag that could drift

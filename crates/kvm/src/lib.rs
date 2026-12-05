@@ -1425,6 +1425,30 @@ fn stay_on(cpus: &[usize]) {
     }
 }
 
+/// How many processors the host has running, whatever this thread is
+/// allowed on.
+///
+/// Not `available_parallelism`, which counts the ones this thread may use.
+/// A machine its guest restarts is run again in the same process, and the
+/// thread that does it is the one that ran the first guest processor — on
+/// the one host processor it was pinned to. Counted that way the host had
+/// one processor, the restarted machine was given one, and a Windows
+/// installed on twenty came up on one and stopped with
+/// DPC_WATCHDOG_VIOLATION a minute or two into every boot that followed a
+/// restart.
+pub fn host_processors() -> usize {
+    // SAFETY: takes a constant and returns a count, or -1.
+    let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    usize::try_from(n).ok().filter(|&n| n > 0).unwrap_or(1)
+}
+
+/// Let the calling thread run on any of the host's processors again: undo
+/// what a pinned thread hands on to the program run in its place.
+pub fn roam() {
+    let all: Vec<usize> = (0..host_processors()).collect();
+    stay_on(&all);
+}
+
 /// Give each of `cpus` guest processors a host processor of its own, and
 /// keep everything else this process runs off those. Says what it did, or
 /// why it could not.
@@ -1445,7 +1469,7 @@ fn stay_on(cpus: &[usize]) {
 /// left-over cores. Each guest processor's thread then calls
 /// [`pin_processor`].
 pub fn plan_pinning(cpus: u32) -> Result<String, String> {
-    let host = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let host = host_processors();
     let mut cores: Vec<Vec<usize>> = Vec::new();
     for c in 0..host {
         let list = std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list"))

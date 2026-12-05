@@ -772,6 +772,30 @@ const PIN_CARD: u8 = 1;
 /// delivered — whenever a redirection entry, the remapping table, or the
 /// card's MSI changes. Delivered first, a level interrupt acknowledged before
 /// its route arrived left its pin's remote IRR set for good.
+/// Send the messages the NVMe drive has raised: each is its own write to
+/// the interrupt window, so it goes through the remapping unit under the
+/// drive's name, as the card's does. Looked at after every access and not
+/// only after a command, because unmasking a vector that is owed a message
+/// sends it, and that is a register write with no command in it.
+fn send_drive_messages(
+    drive: &RefCell<beemu_devices::nvme::Nvme>,
+    bus: &dyn beemu_mem::Bus,
+    iommu: &RefCell<beemu::iommu::Iommu>,
+    irq: &beemu_kvm::IrqHandle,
+) {
+    for (address, data) in drive.borrow_mut().take_messages() {
+        let remapped = iommu.borrow_mut().remap(bus, address, data, beemu::iommu::RID_NVME);
+        if beemu_mem::debug_flag!("BEEMU_IRQDBG") {
+            eprintln!("beemu: nvme message {address:#x}/{data:#x} -> {remapped:x?}");
+        }
+        if let Some((address, data)) = remapped {
+            if let Err(e) = irq.signal_msi(address, data) {
+                eprintln!("beemu: the drive could not interrupt: {e}");
+            }
+        }
+    }
+}
+
 struct SplitIrq {
     ioapic: Rc<RefCell<beemu::ioapic::IoApic>>,
     irq: beemu_kvm::IrqHandle,
@@ -1451,13 +1475,26 @@ fn machine_description(
         // is behind the chipset's root port, so the port's whole hierarchy
         // is the scope. The passed-through GPU is not here (see
         // `acpi::dmar`).
-        dma_devices: vec![
+        dma_devices: [
             beemu::acpi::DmaDevice { devfn: 0x10, behind_bridge: false }, // 00:02.0 display
             beemu::acpi::DmaDevice { devfn: 0xA0, behind_bridge: false }, // 00:14.0 xHCI
             beemu::acpi::DmaDevice { devfn: 0xB8, behind_bridge: false }, // 00:17.0 SATA
             beemu::acpi::DmaDevice { devfn: 0xFB, behind_bridge: false }, // 00:1F.3 audio
             beemu::acpi::DmaDevice { devfn: 0xE0, behind_bridge: true },  // 00:1C.0 port to 02:00.0
-        ],
+        ]
+        .into_iter()
+        // And the port the NVMe drive is behind, when there is one. The
+        // drive's reads go through the unit like every other device's
+        // here; left out of this list, Windows took the drive for one the
+        // unit does not guard, gave it no tables, and every read the drive
+        // made of its own command queue was refused. It read a queue of
+        // zeroes, answered nothing Windows had asked, and Windows restarted
+        // at the spinning logo for want of its system disk.
+        .chain(
+            env::var_os("BEEMU_NVME")
+                .map(|_| beemu::acpi::DmaDevice { devfn: 0xE8, behind_bridge: true }), // 00:1D.0 port to 03:00.0
+        )
+        .collect(),
         hardware_signature: signature.0,
     }
 }
@@ -1741,8 +1778,11 @@ fn main() {
     // fifteen years, and the count every check for a virtual machine looks at
     // first. Only the hardware path has more than one; the interpreter runs
     // one processor.
+    // A restarted machine starts on the one processor its first run was
+    // pinned to: let go of that before anything is counted or made.
+    beemu_kvm::roam();
     let cpus: u32 = if kvm_requested {
-        let host = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+        let host = beemu_kvm::host_processors() as u32;
         env::var("BEEMU_CPUS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -2372,6 +2412,10 @@ fn main() {
     // before the controller takes ownership of the disk, which is the last
     // point at which anything here can ask.
     let sata_sectors = first.as_ref().map(|d| d.sectors()).unwrap_or(0);
+    // The disk the machine boots, on an NVMe drive in an M.2 slot instead
+    // of the SATA controller's first port (`BEEMU_NVME`): where a machine
+    // of this decade keeps its system, and several times quicker to reach.
+    let (first, nvme_disk) = if env::var_os("BEEMU_NVME").is_some() { (None, first) } else { (first, None) };
     let mut ports: Vec<Option<Drive>> = vec![first, None];
     ports.extend(disks.into_iter().map(Some));
     let ahci = Rc::new(RefCell::new(
@@ -2413,6 +2457,33 @@ fn main() {
         beemu_devices::ahci::BAR_LEN,
         ahci.clone(),
     );
+    // The NVMe drive, in the slot behind the chipset's root port at
+    // 00:1D.0: a card on a bus of its own, as an M.2 drive is.
+    let nvme = nvme_disk.map(|disk| {
+        use beemu_devices::nvme::{Nvme, NvmePci, BAR_LEN, DEFAULT_BAR, DEFAULT_IRQ};
+        use beemu_devices::pci::{RootPort, Windows};
+        let seed = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            env::var("BEEMU_SATA").ok().hash(&mut h);
+            "nvme".hash(&mut h);
+            h.finish()
+        };
+        let drive = Rc::new(RefCell::new(
+            Nvme::new(3 << 16, disk).with_serial_from(seed).with_irq(pic.clone(), DEFAULT_IRQ),
+        ));
+        let port = RootPort::new(0x1D << 11, 0xA330, 3, 9);
+        pci_hb.borrow_mut().register(Box::new(port.with_card(
+            Box::new(NvmePci(drive.clone())),
+            Windows {
+                // The megabyte the drive's registers are in.
+                memory: Some((DEFAULT_BAR as u32 & 0xFFF0_0000, DEFAULT_BAR as u32 | 0x000F_FFFF)),
+                ..Windows::default()
+            },
+        )));
+        bus.register_mmio(DEFAULT_BAR, BAR_LEN, drive.clone());
+        drive
+    });
 
     // A20 gate / System Control port A (port 0x92).
     // Uses shared Cell<bool> for A20 state and reset request.
@@ -2956,6 +3027,7 @@ fn main() {
             usb.clone(),
             hda.clone(),
             ahci.clone(),
+            nvme.clone(),
             acpi_pm.clone(),
             rtc.clone(),
             hpet.clone(),
@@ -3767,6 +3839,7 @@ fn run_on_hardware(
     usb: Rc<RefCell<beemu_devices::xhci::Xhci>>,
     hda: Rc<RefCell<beemu_devices::hda::Hda>>,
     ahci: Rc<RefCell<beemu_devices::ahci::Ahci>>,
+    nvme: Option<Rc<RefCell<beemu_devices::nvme::Nvme>>>,
     acpi_pm: Rc<RefCell<beemu_devices::AcpiPm>>,
     rtc: Rc<RefCell<Rtc>>,
     hpet: Rc<RefCell<Hpet>>,
@@ -3931,6 +4004,7 @@ fn run_on_hardware(
     let lines = Rc::new(Cell::new(0u32));
     let held = lines.clone();
     let irq_view = vm.irq_handle();
+    let drive_irq = vm.irq_handle();
     let sink_ioapic = split.then(|| ioapic.clone());
     pic.borrow_mut().set_line_sink(Box::new(move |line, level| {
         let bit = 1u32 << u32::from(line & 31);
@@ -4155,6 +4229,9 @@ fn run_on_hardware(
     // The disks read and write on threads of their own from here on, and
     // bring this thread round when they have finished something.
     ahci.borrow().set_notify(Box::new(move || this_thread.wake()));
+    if let Some(n) = &nvme {
+        n.borrow().set_notify(Box::new(move || this_thread.wake()));
+    }
     for (i, v) in others.into_iter().enumerate() {
         if let Err(e) =
             beemu_kvm::machine::processors::start(
@@ -4653,6 +4730,8 @@ fn run_on_hardware(
         let nic_for_service = std::rc::Rc::clone(&nic);
         let usb_for_service = std::rc::Rc::clone(&usb);
         let ahci_for_service = std::rc::Rc::clone(&ahci);
+        let nvme_for_service = nvme.clone();
+        let drive_irq_for_service = drive_irq.clone();
         let hda_for_service = std::rc::Rc::clone(&hda);
         let iommu_for_service = iommu.clone();
         let split_for_service = split_irq.clone();
@@ -4700,6 +4779,17 @@ fn run_on_hardware(
                     beemu::iommu::RID_AHCI,
                 );
                 ahci_for_service.borrow_mut().service(&mut dma);
+            }
+            // The NVMe drive likewise: its doorbell is the only thing a
+            // command costs the guest, and a doorbell not answered here is
+            // a command that waits for the next thing to bring the machine
+            // round.
+            if let Some(n) = nvme_for_service.as_ref().filter(|n| n.borrow().wants_service()) {
+                let mut dma = beemu::iommu::DmaBus::new(bus, iommu_for_service.clone(), beemu::iommu::RID_NVME);
+                n.borrow_mut().service(&mut dma);
+            }
+            if let Some(n) = &nvme_for_service {
+                send_drive_messages(n, bus, &iommu_for_service, &drive_irq_for_service);
             }
             // And the sound card, which owes samples whenever a stream is
             // running — that is a debt to the wall clock rather than to
@@ -4927,6 +5017,13 @@ fn run_on_hardware(
         if ahci.borrow().wants_service() {
             let mut dma = beemu::iommu::DmaBus::new(bus, iommu.clone(), beemu::iommu::RID_AHCI);
             ahci.borrow_mut().service(&mut dma);
+        }
+        if let Some(n) = nvme.as_ref().filter(|n| n.borrow().wants_service()) {
+            let mut dma = beemu::iommu::DmaBus::new(bus, iommu.clone(), beemu::iommu::RID_NVME);
+            n.borrow_mut().service(&mut dma);
+        }
+        if let Some(n) = &nvme {
+            send_drive_messages(n, bus, &iommu, &drive_irq);
         }
         // The wire has been drained, so whoever is watching it may wait again.
         if let Some(t) = &net_waker {

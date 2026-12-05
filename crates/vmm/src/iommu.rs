@@ -42,6 +42,7 @@ pub const RID_XHCI: u16 = 0x00A0; // 00:14.0
 pub const RID_AHCI: u16 = 0x00B8; // 00:17.0
 pub const RID_HDA: u16 = 0x00FB; // 00:1F.3
 pub const RID_E1000: u16 = 0x0200; // 02:00.0, behind 00:1C.0
+pub const RID_NVME: u16 = 0x0300; // 03:00.0, behind 00:1D.0
 
 // Register offsets, from the VT-d specification's register file.
 const VER: u64 = 0x00;

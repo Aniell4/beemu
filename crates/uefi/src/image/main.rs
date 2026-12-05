@@ -14,6 +14,7 @@ extern crate alloc;
 #[macro_use]
 mod serial;
 mod ahci;
+mod nvme;
 mod arch;
 mod block;
 mod boot;
@@ -151,6 +152,9 @@ pub unsafe extern "efiapi" fn _start(handoff: *const Handoff, image_base: u64, r
         tpm::measure_secure_boot_policy();
     }
     connect_consoles(&functions);
+    if let Some(nvme) = functions.iter().find(|f| f.class == 0x01_08_02) {
+        block::init_nvme(nvme);
+    }
     if let Some(sata) = functions.iter().find(|f| f.class == 0x01_06_01) {
         block::init(sata);
     }

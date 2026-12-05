@@ -676,7 +676,7 @@ function settingsHTML(m) {
     disks: () => `<h2>Hard Disks</h2><div class="field"><div class="lbl">Disk images</div>${d.disks.map((x, i) => `<div class="disk">
         <input type="text" value="${esc(x.path)}" data-disk="${i}" data-k="path" list="imgs" placeholder="/path/to/disk.img">
         <input type="number" value="${x.size_gib}" data-disk="${i}" data-k="size_gib" title="Size in GB, used when the image is created">
-        <select data-disk="${i}" data-k="bus"><option value="sata" ${x.bus === "sata" ? "selected" : ""}>Port 0</option><option value="ide" ${x.bus === "ide" ? "selected" : ""}>Port 1</option></select>
+        <select data-disk="${i}" data-k="bus"><option value="nvme" ${x.bus === "nvme" ? "selected" : ""}>NVMe (M.2)</option><option value="sata" ${x.bus === "sata" ? "selected" : ""}>Port 0</option><option value="ide" ${x.bus === "ide" ? "selected" : ""}>Port 1</option></select>
         <button class="btn" data-rmdisk="${i}" title="Detach (the image is kept)">${ICON.x}</button></div>`).join("")}
       <button class="btn" id="adddisk">${ICON.plus} Add a disk</button>
       <div class="help">Raw images. A missing one is created sparse at the size given. Detaching never deletes an image.</div></div>`,

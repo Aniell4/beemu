@@ -114,7 +114,17 @@ const PORT_RESET_CHANGE: u32 = 1 << 21;
 /// The bits software clears by writing one to them. Treating these as ordinary
 /// read/write bits means an acknowledgement sets them again, and the driver
 /// services the same change for ever.
-const PORT_CHANGE_BITS: u32 = PORT_CONNECT_CHANGE | PORT_RESET_CHANGE;
+const PORT_CHANGE_BITS: u32 = PORT_CONNECT_CHANGE | PORT_RESET_CHANGE | PORT_LINK_CHANGE;
+/// The link's state changed without software asking: a suspended device
+/// woke, or a resume finished.
+const PORT_LINK_CHANGE: u32 = 1 << 22;
+/// Written with a link state to say the state is to be taken: without it
+/// the field is ignored.
+const PORT_LINK_WRITE: u32 = 1 << 16;
+/// U3: the port is suspended, and the device on it with it.
+const PORT_LINK_SUSPENDED: u32 = 3 << 5;
+/// Resume: the device, or software, has asked for the link back.
+const PORT_LINK_RESUME: u32 = 15 << 5;
 /// Speed, in bits 13:10. Full speed is what a boot HID device runs at.
 const PORT_SPEED_FULL: u32 = 1 << 10;
 /// The link's state, in bits 8:5.
@@ -1053,7 +1063,8 @@ impl Xhci {
             // A likeness of a real device has several endpoints and reports
             // on one: a buffer queued on any other waits, as it would for
             // the real device with nothing to say there.
-            let here = self.devices[port].input_endpoint().is_none_or(|e| usize::from(e) * 2 + 1 == dci);
+            let here = self.devices[port].input_endpoint().is_none_or(|e| usize::from(e) * 2 + 1 == dci)
+                && self.listening(port);
             let Some(report) = here.then(|| self.devices[port].take_report()).flatten() else {
                 if let Some(ep) = self.endpoint(id, dci) {
                     ep.ring.dequeue = mark.0;
@@ -1100,11 +1111,13 @@ impl Xhci {
         if !self.running() {
             return;
         }
+        self.wake_ports();
         self.announce_ports(bus);
         for id in 1..self.slots.len() {
             let Some(slot) = &self.slots[id] else { continue };
             let port = slot.port;
-            if !self.devices[port].has_report() {
+            // Nothing is delivered through a link that is not up.
+            if !self.devices[port].has_report() || !self.listening(port) {
                 continue;
             }
             let dcis: Vec<usize> = (2..32)
@@ -1289,7 +1302,61 @@ impl Xhci {
             return;
         }
         let acknowledged = v & PORT_CHANGE_BITS;
-        self.portsc[port] = (cur & !acknowledged) | (v & PORT_POWER);
+        let mut next = (cur & !acknowledged) | (v & PORT_POWER);
+        // A link state the driver asks for. A device that says it can wake
+        // the host — and a real keyboard or mouse says so — is one Windows
+        // suspends when it has been idle: it writes U3 here, and waits for
+        // the port to read back suspended. This used to take no notice of
+        // the write. The port read back active for ever, the driver's wait
+        // for it ran on inside a deferred call, and Windows stopped with
+        // DPC_WATCHDOG_VIOLATION, at logon as often as not. The plain
+        // devices never met it: they do not offer to wake anything, so they
+        // are never suspended.
+        if v & PORT_LINK_WRITE != 0 && cur & PORT_ENABLED != 0 {
+            let (was, wanted) = (cur & PORT_LINK_STATE, v & PORT_LINK_STATE);
+            let now = match wanted {
+                PORT_LINK_SUSPENDED => PORT_LINK_SUSPENDED,
+                PORT_LINK_RESUME if was == PORT_LINK_SUSPENDED => PORT_LINK_RESUME,
+                PORT_LINK_ACTIVE => PORT_LINK_ACTIVE,
+                _ => was,
+            };
+            next = (next & !PORT_LINK_STATE) | now;
+            // A resume that has finished is a change the driver is told of.
+            if was == PORT_LINK_RESUME && now == PORT_LINK_ACTIVE {
+                next |= PORT_LINK_CHANGE;
+                self.usbsts |= STS_PORT_CHANGE;
+                self.port_changed[port] = true;
+            }
+        }
+        self.portsc[port] = next;
+    }
+
+    /// Whether the port a device is on is suspended.
+    fn suspended(&self, port: usize) -> bool {
+        self.portsc.get(port).is_some_and(|p| p & PORT_LINK_STATE == PORT_LINK_SUSPENDED)
+    }
+
+    /// Whether a device's reports may go through its port: not while the
+    /// port is suspended, or on its way back from that.
+    fn listening(&self, port: usize) -> bool {
+        self.portsc
+            .get(port)
+            .is_some_and(|p| !matches!(p & PORT_LINK_STATE, PORT_LINK_SUSPENDED | PORT_LINK_RESUME))
+    }
+
+    /// A suspended device with something to say wakes its port: the link
+    /// goes to resume and the driver is told, as a key pressed on a sleeping
+    /// keyboard does it. The driver brings the link up and collects the
+    /// report then; delivered to a suspended port it would be lost on a
+    /// driver that has stopped listening.
+    fn wake_ports(&mut self) {
+        for port in 0..NUM_PORTS.min(self.devices.len()) {
+            if self.suspended(port) && self.devices[port].has_report() {
+                self.portsc[port] = (self.portsc[port] & !PORT_LINK_STATE) | PORT_LINK_RESUME | PORT_LINK_CHANGE;
+                self.usbsts |= STS_PORT_CHANGE;
+                self.port_changed[port] = true;
+            }
+        }
     }
 }
 
@@ -1647,6 +1714,37 @@ mod tests {
         assert_eq!(sc & PORT_ENABLED, PORT_ENABLED, "enabled");
         assert_eq!(sc & PORT_RESET, 0, "the reset has finished");
         assert_ne!(sc & PORT_RESET_CHANGE, 0, "with the change flagged");
+    }
+
+    /// A port the driver suspends reads back suspended, a key pressed on the
+    /// sleeping keyboard starts a resume and flags the change, and the
+    /// driver bringing the link up finishes it. A port that never read back
+    /// suspended is what stopped Windows with a watchdog violation.
+    #[test]
+    fn a_suspended_port_is_woken_by_its_device() {
+        let mut c = controller();
+        let at = CAP_LENGTH + PORT_REGS;
+        c.mmio_write(at, 4, u64::from(PORT_RESET));
+        c.mmio_write(at, 4, u64::from(PORT_RESET_CHANGE | PORT_CONNECT_CHANGE));
+        let link = |c: &Xhci| c.mmio_read(at, 4) as u32 & PORT_LINK_STATE;
+        assert_eq!(link(&c), PORT_LINK_ACTIVE);
+
+        // Without the strobe the field is not a request.
+        c.mmio_write(at, 4, u64::from(PORT_POWER | PORT_LINK_SUSPENDED));
+        assert_eq!(link(&c), PORT_LINK_ACTIVE, "not asked for");
+        c.mmio_write(at, 4, u64::from(PORT_POWER | PORT_LINK_WRITE | PORT_LINK_SUSPENDED));
+        assert_eq!(link(&c), PORT_LINK_SUSPENDED);
+
+        c.keyboard().push_keyboard(0, &[4]);
+        c.wake_ports();
+        assert_eq!(link(&c), PORT_LINK_RESUME, "the device asked for the link back");
+        assert_ne!(c.mmio_read(at, 4) as u32 & PORT_LINK_CHANGE, 0, "and the driver is told");
+        assert!(c.keyboard().has_report(), "the key is kept for when the link is up");
+
+        c.mmio_write(at, 4, u64::from(PORT_POWER | PORT_LINK_CHANGE));
+        c.mmio_write(at, 4, u64::from(PORT_POWER | PORT_LINK_WRITE | PORT_LINK_ACTIVE));
+        assert_eq!(link(&c), PORT_LINK_ACTIVE);
+        assert_ne!(c.mmio_read(at, 4) as u32 & PORT_LINK_CHANGE, 0, "the resume finishing is a change too");
     }
 
     /// A running controller with a command ring at 0xB000 and an event ring at
